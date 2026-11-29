@@ -1242,13 +1242,6 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || goalNode == nil || goalNode.Kind != db.KindGoal {
 				return actool.Errorf("goal_id 必须是本任务的目标节点（关联任务目标只读）"), nil
 			}
-			// Idempotent: repeated prove_goal on an already-met goal must not
-			// re-link evidence, re-write state, or re-trigger planner wakeups.
-			// Callers previously produced a storm of no-op rounds after the
-			// task was already complete.
-			if strings.EqualFold(strings.TrimSpace(goalNode.State), "met") {
-				return actool.Text(fmt.Sprintf("goal %d already marked met", goal)), nil
-			}
 			// Proof is strictly task-local: source-task views are read-only and
 			// must not be usable as evidence for this task's goal.
 			evidenceNode, err := t.ts.GetNode(ev)
@@ -1260,6 +1253,18 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// delta or tool output) before they may prove a goal.
 			if gerr := gateGoalEvidence(ctx, evidenceNode, t.evidenceVerifier, t.taskID); gerr != nil {
 				return actool.Errorf("prove_goal denied: " + gerr.Error()), nil
+			}
+			// Idempotent without a one-way door: repeating prove_goal with the
+			// SAME evidence on an already-met goal is a no-op (this was the
+			// source of post-completion storms). A call with DIFFERENT, gated
+			// evidence may still attach additional proof, but the goal stays met
+			// and no planner wakeup is triggered.
+			if strings.EqualFold(strings.TrimSpace(goalNode.State), "met") {
+				if linked, lerr := t.ts.HasEdge(ev, db.RelProves, goal); lerr == nil && linked {
+					return actool.Text(fmt.Sprintf("goal %d already marked met", goal)), nil
+				}
+				_ = t.ts.Link(ev, db.RelProves, goal)
+				return actool.Text(fmt.Sprintf("goal %d already met; evidence %d linked as additional proof", goal, ev)), nil
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
