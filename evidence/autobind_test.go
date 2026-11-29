@@ -2,6 +2,7 @@ package evidence
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,6 +18,45 @@ func seedAutobindExchange(t *testing.T, s *Store, id string, status int) {
 		id, "GET /api/products HTTP/1.1\nHost: 127.0.0.1:3000\n", []byte(""), "HTTP 401\n", []byte(`{"error":"UnauthorizedError: No Authorization header was found"}`))
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func seedAutobindExchangeLen(t *testing.T, s *Store, id, rawURL string, status, respLen int) {
+	t.Helper()
+	_, err := s.Traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,'127.0.0.1','GET','/rest/products/search',?,?,?,0,?,'')`,
+		id, time.Now().Unix(), rawURL, status, "application/json", respLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Traffic.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body) VALUES(?,?,?,?,?)`,
+		id, "GET /rest/products/search HTTP/1.1\nHost: 127.0.0.1:3000\n", []byte(""), "HTTP 200\n", []byte(strings.Repeat("x", respLen)))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A differential probe records baseline, true and false payloads with the same
+// method/path/status. Binding must not fall back to "newest" and attach the
+// false-payload exchange; it must prefer the exchange whose measured response
+// length matches the proof length cited in the evidence.
+func TestAutoBindPrefersMeasuredProofLength(t *testing.T) {
+	store, in, _ := evidenceFixture(t)
+	store.AutoBind = true
+	seedAutobindExchangeLen(t, store, "ab-base", "http://127.0.0.1:3000/rest/products/search?q=1", 200, 12805)
+	seedAutobindExchangeLen(t, store, "ab-true", "http://127.0.0.1:3000/rest/products/search?q=%27+OR+%271%27%3D%271", 200, 26978)
+	seedAutobindExchangeLen(t, store, "ab-false", "http://127.0.0.1:3000/rest/products/search?q=%27+AND+%271%27%3D%272", 200, 30)
+
+	in.Name = t.Name()
+	in.Evidence = "ARTEX Probe oracle=sqli_boolean CONFIRMED on GET http://127.0.0.1:3000/rest/products/search param=q -> HTTP/1.1 200. Measurements: baseline(1): status=200 len=12805; true(' OR '1'='1): status=200 len=26978; false(' AND '1'='2): status=200 len=30."
+	got, err := store.Record(context.Background(), in, nil)
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	if len(got.Traffic.Bindings) != 1 {
+		t.Fatalf("want 1 binding, got %d", len(got.Traffic.Bindings))
+	}
+	if got.Traffic.Bindings[0].Snapshot.SourceTrafficID != "ab-true" {
+		t.Fatalf("bound wrong exchange: %s (want ab-true)", got.Traffic.Bindings[0].Snapshot.SourceTrafficID)
 	}
 }
 

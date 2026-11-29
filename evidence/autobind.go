@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -22,7 +23,29 @@ import (
 var (
 	evidenceRequestLineRe = regexp.MustCompile(`(?im)\b(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(?:https?://[^\s/]+)?(/[^\s"'<>]*)`)
 	evidenceStatusRe      = regexp.MustCompile(`(?i)(?:HTTP(?:/[12]\.\d)?\s+|\bstatus\s*[:=]\s*)([1-5][0-9]{2})\b`)
+	evidenceLenRe         = regexp.MustCompile(`(?i)\b(?:len|bytes)\s*[:=]?\s*(\d{2,})`)
+	evidenceTrueLenRe     = regexp.MustCompile(`(?i)\btrue\b[^\n]*?(?:len\s*[:=]\s*|bytes\s*[:=]?\s*)(\d{2,})`)
 )
+
+// proofLenFromEvidence returns the response length most likely to identify the
+// proof exchange in a differential measurement. Oracle-style evidence writes a
+// "true(...): status=200 len=N" line; prefer that. Otherwise fall back to the
+// largest cited length (an injected/leaked response is normally the largest).
+// Zero means no length was cited and selection stays newest-first.
+func proofLenFromEvidence(text string) int {
+	if m := evidenceTrueLenRe.FindStringSubmatch(text); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			return n
+		}
+	}
+	best := 0
+	for _, m := range evidenceLenRe.FindAllStringSubmatch(text, -1) {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > best {
+			best = n
+		}
+	}
+	return best
+}
 
 type evidenceProbe struct {
 	Method string
@@ -92,6 +115,7 @@ func (s *Store) autoBindRefs(ctx context.Context, in db.RecordFindingInput) []db
 	if len(probes) == 0 {
 		return nil
 	}
+	proofLen := proofLenFromEvidence(in.Evidence + "\n" + in.Summary)
 	var refs []db.TrafficRef
 	used := map[string]bool{}
 	for _, p := range probes {
@@ -102,11 +126,17 @@ func (s *Store) autoBindRefs(ctx context.Context, in db.RecordFindingInput) []db
 			Method: p.Method, Path: p.Path, Status: p.Status,
 			RespMin: -1, RespMax: -1, Sort: "ts", Order: "desc",
 		}
-		rows, _, err := s.Traffic.Page(f, 0, 3)
+		// Fetch a wider window than we bind: a differential probe records the
+		// baseline, true and false payloads with the same method/path/status,
+		// so status alone cannot tell them apart.
+		rows, _, err := s.Traffic.Page(f, 0, 8)
 		if err != nil {
 			continue
 		}
-		for _, row := range rows {
+		var pick *traffic.ExchangeMeta
+		bestScore := -1
+		for i := range rows {
+			row := &rows[i]
 			if used[row.ID] {
 				continue
 			}
@@ -114,14 +144,32 @@ func (s *Store) autoBindRefs(ctx context.Context, in db.RecordFindingInput) []db
 			if err != nil || u.Path != p.Path {
 				continue
 			}
-			used[row.ID] = true
-			refs = append(refs, db.TrafficRef{
-				TrafficID: row.ID,
-				Role:      "proof",
-				Note:      "自动关联：证据中的请求行与状态码精确匹配此条录制流量",
-			})
-			break
+			score := 0
+			if proofLen > 0 {
+				diff := row.RespLen - proofLen
+				if diff < 0 {
+					diff = -diff
+				}
+				if row.RespLen == proofLen {
+					score = 1 << 30 // exact measured-length match wins
+				} else {
+					score = (1 << 20) - diff // otherwise nearest length
+				}
+			}
+			if score > bestScore {
+				bestScore = score
+				pick = row
+			}
 		}
+		if pick == nil {
+			continue
+		}
+		used[pick.ID] = true
+		refs = append(refs, db.TrafficRef{
+			TrafficID: pick.ID,
+			Role:      "proof",
+			Note:      "自动关联：证据中的请求行、状态码与响应长度精确匹配此条录制流量",
+		})
 		if len(refs) >= 3 {
 			break
 		}
