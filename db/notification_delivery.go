@@ -398,9 +398,15 @@ JOIN notification_events e ON e.id = d.event_id`+where, args...).Scan(&total); e
 		return nil, 0, err
 	}
 
+	// (page-1)*pageSize is computed in int; a page near MaxInt64 overflows to a
+	// NEGATIVE offset, which PostgreSQL rejects ("OFFSET must not be negative")
+	// and which surfaces as a 500 with a raw driver error. Clamp instead: a page
+	// past the end simply has nothing to show, and the sentinel total tells the
+	// caller the real bound.
+	offset := deliveryOffset(page, pageSize, total)
 	q := fmt.Sprintf("%s%s ORDER BY d.id DESC LIMIT $%d OFFSET $%d",
 		joinedDeliveryQuery, where, len(args)+1, len(args)+2)
-	rows, err := d.QueryContext(ctx, q, append(args, pageSize, (page-1)*pageSize)...)
+	rows, err := d.QueryContext(ctx, q, append(args, pageSize, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -101,44 +101,6 @@ func (s *AssetStore) upsertTaskScope(ts TaskScope) error {
 	return err
 }
 
-// AddAutoScope records the conservative task scope implied by ONE explicitly-inserted
-// asset item (source='auto'). MUST be called only from insertAssets' top-level loop —
-// never from a db-layer side effect (linkHostAssets), so派生资产不会盲目扩大范围。
-// Rule: scope granularity follows the asset's own type. taskID<=0 → no-op.
-func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip string) error {
-	if taskID <= 0 {
-		return nil
-	}
-	switch assetType {
-	case "root_domain":
-		if d := DomainKey(domain); d != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "root_domain", Domain: d})
-		}
-	case "subdomain":
-		if d := DomainKey(domain); d != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: d})
-		}
-	case "service", "endpoint":
-		host := domain
-		if host == "" && rawURL != "" {
-			host, _, _ = parseURL(normalizeURL(rawURL))
-		}
-		host = DomainKey(host)
-		if host != "" && net.ParseIP(host) == nil {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "subdomain", Domain: host})
-		}
-		// IP-literal host or no host → fall back to ip scope if we have one.
-		if c := ipToHostCIDR(ip); c != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
-		}
-	case "ip":
-		if c := ipToHostCIDR(ip); c != "" {
-			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
-		}
-	}
-	return nil
-}
-
 // AddAgentScope parses a (kind,value) pair and records it as task scope.
 // source is "agent" when called from an LLM tool, "manual" from the UI.
 // company: value = company name or id (must already exist). root_domain/subdomain:

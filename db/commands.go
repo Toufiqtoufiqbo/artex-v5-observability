@@ -84,13 +84,7 @@ ORDER BY total DESC, tool ASC`, args...)
 // explorations, with optional filtering and pagination. Covers every tool, not
 // just Bash; q matches the tool name or its input.
 func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandRecord, int, error) {
-	if size <= 0 {
-		size = 50
-	}
-	if page < 0 {
-		page = 0
-	}
-	offset := page * size
+	page, size, offset := clampCommandPaging(page, size)
 
 	where, args, argN := commandFilter(expID, q)
 
@@ -252,13 +246,8 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 
 // ListLLMRecords returns paginated LLM records with optional filters.
 func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMRecord, int, error) {
-	if size <= 0 {
-		size = 50
-	}
-	if page < 0 {
-		page = 0
-	}
-	offset := page * size
+	page, size, offset := clampCommandPaging(page, size)
+	_ = page // page itself is unused below; the clamped offset is what matters
 
 	where := `WHERE true`
 	args := []any{}
@@ -269,8 +258,10 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 		argN++
 	}
 	if session != "" {
+		// ESCAPE '\' + escaped wildcards: an unescaped '%' or '_' in a filter
+		// silently widens the match (a "no results" filter returning everything).
 		where += fmt.Sprintf(` AND session_id ILIKE $%d`, argN)
-		args = append(args, "%"+session+"%")
+		args = append(args, "%"+escapeLikeWildcards(session)+"%")
 		argN++
 	}
 	if task != "" {

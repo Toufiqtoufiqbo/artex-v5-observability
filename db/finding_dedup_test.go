@@ -58,6 +58,32 @@ func TestFindingDedupSequential_v921(t *testing.T) {
 	}
 }
 
+// Taskless reports (no task context) must still dedup within their exploration;
+// otherwise a goalless/main-agent re-report creates a twin finding with no
+// task-scoped fingerprint to collide on.
+func TestFindingDedupTasklessWithinExploration_v921(t *testing.T) {
+	d, task, es, marker := newDedupFixture(t, "taskless")
+	ctx := context.Background()
+	in := RecordFindingInput{ExplorationID: task.ExplorationID, VulnClass: marker, Name: "Reflected XSS (taskless)", Severity: SeverityHigh, Summary: "s", Evidence: "poc", Worker: "w"}
+	fp := FindingFingerprintV2(0, in.VulnClass, in.Name, in.Summary, in.Evidence, in.AssetIDs)
+
+	first, err := es.RecordFinding(ctx, in)
+	if first == nil || err != nil || first.Outcome != "new" {
+		t.Fatalf("first: recorded=%+v err=%v", first, err)
+	}
+	t.Cleanup(func() { d.Exec(`DELETE FROM findings WHERE id=$1`, first.FindingID) }) //nolint:errcheck
+	second, err := es.RecordFinding(ctx, in)
+	if second == nil || err != nil || second.Outcome != "duplicate" {
+		t.Fatalf("second: recorded=%+v err=%v", second, err)
+	}
+	if first.FindingID != second.FindingID {
+		t.Fatalf("taskless duplicate created a new finding: %d != %d", second.FindingID, first.FindingID)
+	}
+	if got := countByFingerprint(t, d, fp); got != 1 {
+		t.Fatalf("rows for identity: want 1, got %d", got)
+	}
+}
+
 func TestFindingDedupConcurrent_v921(t *testing.T) {
 	_, task, es, marker := newDedupFixture(t, "concurrent")
 	ctx := context.Background()

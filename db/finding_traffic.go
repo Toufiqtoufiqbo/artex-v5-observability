@@ -395,11 +395,27 @@ SELECT $1,$2,$3,$4 WHERE NOT EXISTS (
 		return out, err
 	}
 
-	// Fast path: the logical finding already exists in this task.
-	if in.TaskID > 0 {
+	// findExisting resolves the first row carrying this identity. Task scope is
+	// authoritative when present; taskless findings (TaskID==0) are deduped
+	// within their exploration so a goalless re-report cannot spawn a twin.
+	findExisting := func() (int64, int64, error) {
 		var existingID, existingNodeID int64
-		err := tx.QueryRow(`SELECT id, COALESCE(node_id,0) FROM findings
+		var err error
+		if in.TaskID > 0 {
+			err = tx.QueryRow(`SELECT id, COALESCE(node_id,0) FROM findings
 WHERE task_id=$1 AND finding_fingerprint=$2 ORDER BY id LIMIT 1`, in.TaskID, fp).Scan(&existingID, &existingNodeID)
+		} else {
+			err = tx.QueryRow(`SELECT f.id, COALESCE(f.node_id,0) FROM findings f
+JOIN exploration_nodes n ON n.id=f.node_id
+WHERE n.exploration_id=$1 AND f.task_id IS NULL AND f.finding_fingerprint=$2
+ORDER BY f.id LIMIT 1`, in.ExplorationID, fp).Scan(&existingID, &existingNodeID)
+		}
+		return existingID, existingNodeID, err
+	}
+
+	// Fast path: the logical finding already exists for this identity.
+	if in.TaskID > 0 || in.ExplorationID > 0 {
+		existingID, existingNodeID, err := findExisting()
 		if err == nil {
 			return attachDuplicate(existingID, existingNodeID)
 		}
@@ -425,7 +441,7 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 	// ON CONFLICT yields no row when another writer won the same identity.
 	var newID int64
 	err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,finding_fingerprint)
-VALUES(NULLIF($1::bigint,0),$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $1::bigint>0 THEN $10 ELSE NULL END)
+VALUES(NULLIF($1::bigint,0),$2,$3,$4,$5,$6,$7,$8,$9,$10)
 ON CONFLICT (task_id, finding_fingerprint)
   WHERE task_id IS NOT NULL AND finding_fingerprint IS NOT NULL DO NOTHING
 RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), fp).Scan(&newID)
@@ -436,9 +452,8 @@ RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Sum
 		if _, delErr := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1`, out.NodeID); delErr != nil {
 			return nil, delErr
 		}
-		var existingID, existingNodeID int64
-		if e := tx.QueryRow(`SELECT id, COALESCE(node_id,0) FROM findings
-WHERE task_id=$1 AND finding_fingerprint=$2 ORDER BY id LIMIT 1`, in.TaskID, fp).Scan(&existingID, &existingNodeID); e != nil {
+		existingID, existingNodeID, e := findExisting()
+		if e != nil {
 			return nil, e
 		}
 		return attachDuplicate(existingID, existingNodeID)
