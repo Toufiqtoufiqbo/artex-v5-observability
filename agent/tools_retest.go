@@ -72,6 +72,11 @@ func runOracleFor(ctx context.Context, t probeTarget, kind string) (actool.Resul
 	}
 }
 
+// maxRetestFindings bounds one Retest call. A retest is expensive by design
+// (differential + repeats + read-back), so a bounded batch keeps the target and
+// the run healthy; the caller re-calls for the rest.
+const maxRetestFindings = 25
+
 func runRetest(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 	var a struct {
 		Findings []rtFinding `json:"findings"`
@@ -81,6 +86,12 @@ func runRetest(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 	}
 	if len(a.Findings) == 0 {
 		return actool.Errorf("Retest: findings is empty"), nil
+	}
+	// Each finding runs a full multi-request oracle (probes + repeats), so an
+	// unbounded findings array is an unbounded request burst against the target —
+	// one call could re-run every finding the task ever produced.
+	if len(a.Findings) > maxRetestFindings {
+		return actool.Errorf(fmt.Sprintf("Retest: %d findings exceed the per-call budget of %d; split the batch", len(a.Findings), maxRetestFindings)), nil
 	}
 
 	var b strings.Builder

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -41,6 +42,11 @@ func fsWithinLex(root, cand string) bool {
 	}
 	if cand == root {
 		return true
+	}
+	if runtime.GOOS == "windows" {
+		// Windows paths are case-insensitive; a case-only difference is inside.
+		lr, lc := strings.ToLower(root), strings.ToLower(cand)
+		return strings.HasPrefix(lc, lr+string(os.PathSeparator))
 	}
 	return strings.HasPrefix(cand, root+string(os.PathSeparator))
 }
@@ -123,11 +129,75 @@ func (t fsContainedTool) Call(ctx context.Context, in json.RawMessage, tc *actoo
 	return t.CoreTool.Call(ctx, in, tc)
 }
 
+// fsSecretToolFields maps the read tools to the input fields that can name a
+// file or glob root. Reads stay broader than writes (sessions legitimately read
+// skills and reference material outside the task dir), but the server's own
+// credential-bearing files must never be readable by an LLM-invoked tool.
+var fsSecretToolFields = map[string][]string{
+	"Read": {"file_path", "path"},
+	"LS":   {"path", "dir"},
+	"Glob": {"path", "pattern"},
+	"Grep": {"path"},
+}
+
+// fsSecretNames are refused wherever they appear as a path component.
+var fsSecretNames = map[string]bool{
+	"jwt.key":     true,
+	"config.json": true,
+	"pgdata":      true,
+}
+
+func fsSecretTarget(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	for _, part := range strings.Split(filepath.ToSlash(strings.ToLower(p)), "/") {
+		if fsSecretNames[part] || part == ".env" || strings.HasPrefix(part, ".env.") {
+			return true
+		}
+	}
+	return false
+}
+
+// fsSecretGuardTool refuses reads/globs that name ARTEX's secret files.
+type fsSecretGuardTool struct {
+	actool.CoreTool
+}
+
+func (t fsSecretGuardTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	var m map[string]json.RawMessage
+	if len(in) > 0 {
+		if err := json.Unmarshal(in, &m); err != nil {
+			return actool.Result{}, err
+		}
+	}
+	for _, k := range fsSecretToolFields[t.Name()] {
+		raw, ok := m[k]
+		if !ok || len(raw) == 0 {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			continue
+		}
+		if fsSecretTarget(s) {
+			return actool.Errorf(fmt.Sprintf("secret file access denied: %q", s)), nil
+		}
+	}
+	return t.CoreTool.Call(ctx, in, tc)
+}
+
 // ContainFileTools installs fsContainedTool wrappers on the file tools that
-// WRITE files (Write/Edit/MultiEdit) (VIII.5 Gate B).
+// WRITE files (Write/Edit/MultiEdit) (VIII.5 Gate B), and a secret-file guard
+// on the read tools (Read/LS/Glob/Grep).
 func ContainFileTools(ts []actool.CoreTool) []actool.CoreTool {
 	out := make([]actool.CoreTool, 0, len(ts))
 	for _, t := range ts {
+		if _, guarded := fsSecretToolFields[t.Name()]; guarded {
+			out = append(out, fsSecretGuardTool{CoreTool: t})
+			continue
+		}
 		if _, wrap := fsContainToolNames[t.Name()]; wrap {
 			out = append(out, fsContainedTool{CoreTool: t})
 		} else {

@@ -79,6 +79,13 @@ func apFindingSchema() map[string]any {
 	})
 }
 
+// Per-call budgets for AttackPath: the graph is O(n²) in findings and the chain
+// enumeration is exponential in path length, so both inputs are bounded.
+const (
+	maxAttackPathChains   = 100
+	maxAttackPathFindings = 200
+)
+
 func runAttackPath(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 	var a struct {
 		Findings []apFinding `json:"findings"`
@@ -93,6 +100,16 @@ func runAttackPath(ctx context.Context, in json.RawMessage) (actool.Result, erro
 	maxPaths := a.MaxPaths
 	if maxPaths <= 0 {
 		maxPaths = 12
+	}
+	// The BFS queue below is bounded by `out`, not by the caller's number: with a
+	// big graph the queue can grow to millions of simple paths (each a slice copy)
+	// before any of them reaches `out`. Cap what is actually requested, so one
+	// call cannot turn into an unbounded enumeration of a densely connected graph.
+	if maxPaths > maxAttackPathChains {
+		return actool.Errorf(fmt.Sprintf("AttackPath: max_paths=%d exceeds the per-call budget of %d", maxPaths, maxAttackPathChains)), nil
+	}
+	if len(a.Findings) > maxAttackPathFindings {
+		return actool.Errorf(fmt.Sprintf("AttackPath: %d findings exceed the per-call budget of %d", len(a.Findings), maxAttackPathFindings)), nil
 	}
 
 	nodes := make([]apNode, len(a.Findings))

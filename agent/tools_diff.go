@@ -190,6 +190,11 @@ var fuzzPayloads = map[string][]string{
 	},
 }
 
+// maxFuzzPayloads bounds one Fuzz call: the built-in classes carry ~12 payloads,
+// so ~500 leaves generous room for custom lists while keeping a single call from
+// issuing thousands of scoped requests against one parameter.
+const maxFuzzPayloads = 500
+
 func newFuzzTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"url":        str("Absolute target URL."),
@@ -229,6 +234,13 @@ func runFuzz(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 	}
 	set := append([]string{}, fuzzPayloads[a.Class]...)
 	set = append(set, a.Payloads...)
+	// One tool call must not become a request flood: the payload list is
+	// caller-supplied and unbounded, and every entry costs a full scoped request
+	// (2 MiB read each). Cap it and say so, so the model splits the work instead of
+	// hammering the target (and the run) in one shot.
+	if len(set) > maxFuzzPayloads {
+		return actool.Errorf(fmt.Sprintf("Fuzz: %d payloads exceed the per-call budget of %d; split the list across calls (the built-in classes stay well under it)", len(set), maxFuzzPayloads)), nil
+	}
 	if len(set) == 0 {
 		return actool.Errorf("Fuzz: no payloads (pass class=sql_injection or payloads=[...])"), nil
 	}

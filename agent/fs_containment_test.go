@@ -89,10 +89,47 @@ func TestContainFileToolsWrapsWriteTools(t *testing.T) {
 				t.Errorf("surface tool %q must be the containment wrapper", tl.Name())
 			}
 		case "Read":
-			if _, ok := tl.(fsContainedTool); ok {
-				t.Error("Read is read-only and must not be wrapped")
+			if _, ok := tl.(fsSecretGuardTool); !ok {
+				t.Error("Read must carry the secret-file guard")
 			}
 		}
+	}
+}
+
+func TestSecretFileReadDenied(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"jwt.key", ".env", filepath.Join("pgdata", "postgresql.conf")} {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("SECRET"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "notes.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var read actool.CoreTool
+	for _, tl := range ContainFileTools(actool.DefaultTools()) {
+		if tl.Name() == "Read" {
+			read = tl
+			break
+		}
+	}
+	if read == nil {
+		t.Skip("Read tool not present in default surface")
+	}
+	tc := &actool.ToolContext{WorkingDir: root}
+	for _, name := range []string{"jwt.key", ".env", filepath.Join("pgdata", "postgresql.conf")} {
+		res := callContained(t, read, map[string]any{"file_path": name}, tc)
+		if !res.IsError || !strings.Contains(res.Flatten(), "secret file access denied") {
+			t.Fatalf("reading %q must be denied: %+v", name, res)
+		}
+	}
+	if res := callContained(t, read, map[string]any{"file_path": "notes.txt"}, tc); res.IsError {
+		t.Fatalf("ordinary read must stay allowed: %v", res.Flatten())
 	}
 }
 
