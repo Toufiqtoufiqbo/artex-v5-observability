@@ -1,0 +1,309 @@
+package traffic
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Z2 — authenticated front door for the recording proxy.
+//
+// go-mitmproxy v1.9.2 binds its own listener and exposes no request hook that
+// runs before it answers (its internal authProxy field has no setter), so the
+// public port is served here and every client request is forwarded to mproxy on
+// a private loopback listener.
+//
+// Why authentication at all, when the proxy already binds loopback:
+//
+//   - The proxy is a MITM holding the operator's CA: any client connecting to it
+//     gets a certificate for whatever host it asks for, signed by ARTEX's CA.
+//     Any local program that trusts that CA file (the ARTEX toolchain does, for
+//     its own traffic) can therefore be transparently intercepted by anything
+//     else that reaches the port.
+//   - The proxy is also an egress amplifier: it forwards to the operator's
+//     allowlisted destinations with the proxy's own identity.
+//   - On a single-user host, "loopback only" still means "every other process of
+//     that user" — another app, a hook script, a malicious package post-install.
+//   - Port squatting: anything binding 8788 before ARTEX boots would receive the
+//     agents' traffic (and the CA) instead of the real proxy.
+//
+// The credential is generated per process run and delivered to the runtime
+// through ProxyAuthAddr (in-process HTTP clients via http.ProxyURL, bash env via
+// HTTP_PROXY userinfo — both understood without extra configuration). It is only
+// presented on authenticated client connections; it is never logged, never placed
+// in agent prompts, and never returned by the API.
+
+// proxyAuthUser is the fixed, non-secret username the ARTEX runtime presents.
+const proxyAuthUser = "artex"
+
+// ProxyAuthMode selects how strictly the gate enforces the credential.
+//
+// ARTEX_PROXY_AUTH=required (default) — every client must present the per-run
+// credential. This is what the in-process HTTP clients and the agents' bash
+// subprocesses do automatically (Go's transport reads the credential out of the
+// proxy URL's userinfo; curl/python/node read it out of HTTP_PROXY).
+//
+// ARTEX_PROXY_AUTH=optional — accept authenticated and unauthenticated clients
+// alike. Required for clients that cannot send a Proxy-Authorization header at
+// all: @playwright/mcp hands its --proxy-server to Chromium, which has no way to
+// carry proxy credentials. An operator who turns that seeded MCP on needs this
+// mode; the exposure is then bounded by the per-run ephemeral port.
+//
+// ARTEX_PROXY_AUTH=off — no gate; the proxy answers directly on its public port
+// (legacy behavior, for regression bisecting only).
+const (
+	proxyAuthEnv     = "ARTEX_PROXY_AUTH"
+	proxyAuthRequired = "required"
+	proxyAuthOptional = "optional"
+	proxyAuthOff      = "off"
+)
+
+// proxyAuthMode reads ARTEX_PROXY_AUTH, defaulting to required. An unknown value
+// fails closed (required), never open.
+func proxyAuthMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(proxyAuthEnv))) {
+	case proxyAuthOptional:
+		return proxyAuthOptional
+	case proxyAuthOff:
+		return proxyAuthOff
+	default:
+		return proxyAuthRequired
+	}
+}
+
+// proxyAuthUser is the fixed, non-secret username the ARTEX runtime presents.
+
+// proxyGuardMaxHead bounds the first request head read from a client. A proxy
+// client always opens with one request line; a head that never terminates is
+// garbage (or an attack), not a client to serve.
+const proxyGuardMaxHead = 64 << 10
+
+// proxyGuardReadTimeout bounds how long a client may take to send its first
+// request head, so idle connections cannot pin a goroutine forever.
+const proxyGuardReadTimeout = 30 * time.Second
+
+// proxyDialTimeout bounds the connect to the private mproxy listener.
+const proxyDialTimeout = 10 * time.Second
+
+type proxyGuard struct {
+	pub       net.Listener
+	backend   string // "host:port" mproxy actually listens on (loopback, private)
+	token     string // per-run secret, compared in constant time
+	require   bool   // false = ARTEX_PROXY_AUTH=optional (clients that cannot authenticate)
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+// newProxyGuard serves pubAddr and forwards authenticated requests to backend.
+// It returns the guard already accepting, so callers can learn the resolved
+// address (":0" / empty host → OS-chosen port) before mproxy starts.
+func newProxyGuard(pubAddr, backend, token string, require bool) (*proxyGuard, error) {
+	if pubAddr == "" {
+		return nil, errors.New("proxy guard: empty public address")
+	}
+	ln, err := net.Listen("tcp", pubAddr)
+	if err != nil {
+		return nil, err
+	}
+	g := &proxyGuard{pub: ln, backend: backend, token: token, require: require, closed: make(chan struct{})}
+	go g.serve()
+	return g, nil
+}
+
+// Addr returns the resolved public address ("host:port"). With pubAddr
+// ":0"-style the kernel chose the port; this is what makes the per-run
+// ephemeral-port default possible.
+func (g *proxyGuard) Addr() string { return g.pub.Addr().String() }
+
+// Close stops accepting and drops idle connections. The listener lives for the
+// whole process, so this only runs at shutdown.
+func (g *proxyGuard) Close() error {
+	g.closeOnce.Do(func() {
+		close(g.closed)
+		_ = g.pub.Close()
+	})
+	return nil
+}
+
+func (g *proxyGuard) serve() {
+	for {
+		c, err := g.pub.Accept()
+		if err != nil {
+			select {
+			case <-g.closed:
+				return
+			default:
+				continue // transient accept error; keep serving
+			}
+		}
+		go g.handle(c)
+	}
+}
+
+// handle reads the client's first request head, checks the proxy credential,
+// and then pipes the connection verbatim to the mproxy backend. Replaying the
+// original bytes (instead of re-encoding) keeps CONNECT tunnels, HTTP/2 preface
+// bytes and pipelined data intact.
+func (g *proxyGuard) handle(client net.Conn) {
+	defer client.Close()
+
+	// A proxy client always opens by sending a request head; request bodies and
+	// tunneled data follow only after it is accepted.
+	if tc, ok := client.(*net.TCPConn); ok {
+		_ = tc.SetReadDeadline(time.Now().Add(proxyGuardReadTimeout))
+	}
+	br := bufio.NewReader(client)
+	head, err := readRequestHead(br)
+	if tc, ok := client.(*net.TCPConn); ok {
+		_ = tc.SetReadDeadline(time.Time{})
+	}
+	if err != nil {
+		// Anything that is not a complete request head is not a proxy client.
+		return
+	}
+	if !g.authorized(head) {
+		writeProxyAuthRequired(client)
+		return
+	}
+	backend, err := net.DialTimeout("tcp", g.backend, proxyDialTimeout)
+	if err != nil {
+		// The proxy is starting up or dying; say so without leaking internals.
+		writeProxyUnavailable(client)
+		return
+	}
+	defer backend.Close()
+	if _, err := backend.Write(head); err != nil {
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(backend, br) // br owns bytes already buffered past the head
+		done <- struct{}{}
+		if tc, ok := backend.(*net.TCPConn); ok {
+			_ = tc.CloseWrite() // let mproxy observe client EOF
+		}
+	}()
+	go func() {
+		_, _ = io.Copy(client, backend)
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+// readRequestHead reads one request head, terminated by a blank line, without
+// consuming anything past it. It fails closed on an unterminated or oversized
+// head.
+func readRequestHead(br *bufio.Reader) ([]byte, error) {
+	var head []byte
+	for {
+		line, err := br.ReadSlice('\n')
+		if err != nil {
+			return nil, err
+		}
+		head = append(head, line...)
+		if len(head) > proxyGuardMaxHead {
+			return nil, fmt.Errorf("request head exceeds %d bytes", proxyGuardMaxHead)
+		}
+		if strings.TrimRight(string(line), "\r\n") == "" {
+			return head, nil
+		}
+	}
+}
+
+// authorized parses the head and validates Proxy-Authorization against the
+// per-run token. Both the Basic and Bearer schemes are accepted: Basic is what
+// bash tools send when the proxy URL carries user:pass@host, Bearer is what
+// in-process clients that set the header directly use. A guard configured with
+// require=false accepts any credential-less client (see proxyAuthMode).
+func (g *proxyGuard) authorized(head []byte) bool {
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
+	if err != nil {
+		return false
+	}
+	if proxyCredentialOK(req.Header.Get("Proxy-Authorization"), g.token) {
+		return true
+	}
+	return !g.require && strings.TrimSpace(req.Header.Get("Proxy-Authorization")) == ""
+}
+
+func proxyCredentialOK(header, token string) bool {
+	v := strings.TrimSpace(header)
+	if v == "" || token == "" {
+		return false
+	}
+	if rest, ok := strings.CutPrefix(v, "Bearer "); ok {
+		return constEq(rest, token)
+	}
+	if rest, ok := strings.CutPrefix(v, "Basic "); ok {
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest))
+		if err != nil {
+			return false
+		}
+		user, pass, found := strings.Cut(string(raw), ":")
+		if !found {
+			return false
+		}
+		return constEq(user, proxyAuthUser) && constEq(pass, token)
+	}
+	return false
+}
+
+func constEq(a, b string) bool {
+	return len(a) == len(b) && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func writeProxyAuthRequired(c net.Conn) {
+	_, _ = io.WriteString(c, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
+		"Proxy-Authenticate: Basic realm=\"artex-recording-proxy\"\r\n"+
+		"Content-Length: 0\r\n"+
+		"Connection: close\r\n\r\n")
+}
+
+func writeProxyUnavailable(c net.Conn) {
+	_, _ = io.WriteString(c, "HTTP/1.1 503 Service Unavailable\r\n"+
+		"Content-Length: 0\r\n"+
+		"Connection: close\r\n\r\n")
+}
+
+// newProxyToken returns a 128-bit per-run secret in hex (URL- and header-safe:
+// no escaping is needed when it appears in HTTP_PROXY userinfo).
+func newProxyToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// proxyAuthAddr returns addr with the credential embedded as proxy-URL userinfo
+// (http://user:token@host:port). Empty addr → empty result.
+func proxyAuthAddr(addr, token string) string {
+	if strings.TrimSpace(addr) == "" {
+		return ""
+	}
+	if token == "" {
+		return addr
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return addr
+	}
+	if u.User != nil {
+		return addr
+	}
+	u.User = url.UserPassword(proxyAuthUser, token)
+	return u.String()
+}

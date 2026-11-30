@@ -58,7 +58,10 @@ func TestTrafficProxyEgressAllowlist(t *testing.T) {
 		t.Fatalf("AllowedEgressHosts = %v", got)
 	}
 
-	proxyURL, err := url.Parse(tr.ProxyAddr())
+	// The public port authenticates (Z2): in-process clients get the credentialed
+	// form from ProxyAuthAddr, which Go's transport turns into
+	// Proxy-Authorization on both the plain and the CONNECT path.
+	proxyURL, err := url.Parse(tr.ProxyAuthAddr())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +207,36 @@ func reqTo(u string) *http.Request {
 		panic(err)
 	}
 	return req
+}
+
+// TestEgressDestHostUsesRequestURIAuthority — a plain-HTTP proxy request can
+// name one host in the request line and another in the Host: header. mproxy dials
+// the request-line authority, so the allowlist must judge THAT value; keeping
+// req.Host priority let a mismatch steer the decision.
+func TestEgressDestHostUsesRequestURIAuthority(t *testing.T) {
+	// CONNECT-style (no absolute URL): req.Host is the authority, unchanged.
+	connect := reqTo("http://placeholder.invalid/")
+	connect.URL = &url.URL{}
+	connect.Host = "host-in-connect:443"
+	if got := egressDestHost(connect); got != "host-in-connect:443" {
+		t.Fatalf("CONNECT host = %q, want host-in-connect:443", got)
+	}
+
+	// Absolute-form: the request line wins even when Host: says otherwise.
+	spoofed := reqTo("http://real.example/x")
+	spoofed.Host = "attacker-chosen.example"
+	if got := egressDestHost(spoofed); got != "real.example" {
+		t.Fatalf("absolute-form host = %q, want real.example (request-line authority)", got)
+	}
+	// And the allowlist decision follows the same value.
+	tr := &Traffic{}
+	tr.SetEgressAllowlist([]string{"real.example"}, true)
+	if !tr.EgressAllowed(spoofed) {
+		t.Fatal("request aimed at an allowlisted host must be allowed")
+	}
+	if got := egressDestHost(reqTo("http://real.example:8443/x")); got != "real.example:8443" {
+		t.Fatalf("port must survive: %q", got)
+	}
 }
 
 // waitForListener blocks until host:port accepts a TCP connection.

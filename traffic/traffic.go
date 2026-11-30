@@ -180,6 +180,30 @@ type Traffic struct {
 	// forwarder that performs the pinned upstream dial when sealed.
 	egressPrefixes atomic.Value // []netip.Prefix
 	forwarder      *egressForwarder
+
+	// Z2 — authenticated public gate. publicAddr is the RESOLVED public listen
+	// address (matters when the configured addr is ":0"-style ephemeral);
+	// proxyAddr() below reports it instead of the configured value. proxyToken
+	// never leaves this process unauthenticated (see ProxyAuthAddr).
+	guard      *proxyGuard
+	publicAddr string
+	proxyToken string
+}
+
+// freeLoopbackAddr returns an OS-chosen loopback "host:port". The socket is
+// closed immediately: it only needs to reserve a port for mproxy's own bind a
+// moment later, which — together with the gate already holding the public port
+// — keeps the proxy off any interface the operator did not name.
+func freeLoopbackAddr() (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		return "", err
+	}
+	return addr, nil
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -215,8 +239,29 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, err
 	}
 
-	p, err := mproxy.NewProxy(&mproxy.Options{
-		Addr:        addr,
+	// Z2 — the public port is served by the authenticated gate (proxy_guard.go);
+	// mproxy listens on a private loopback listener so nothing else can reach it
+	// directly, and the gate binds the public port before mproxy starts, so a
+	// squatter cannot hold it while ARTEX is down.
+	mproxyAddr := addr
+	if addr != "" {
+		mproxyAddr, err = freeLoopbackAddr()
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("traffic proxy: private listener: %w", err)
+		}
+	}
+	// SslInsecure stays true on purpose: this proxy intercepts ASSESSED targets,
+	// which routinely present self-signed/expired certificates, and refusing to
+	// connect would silently exclude exactly the systems an engagement covers. The
+	// attacks that setting opens (a third party impersonating a target to the
+	// proxy) are bounded instead by: the authenticated gate (proxy_guard.go), the
+	// sealed egress allowlist, the pinned dialer that rejects mixed/metadata DNS
+	// answers (egress_dial.go), and the private mproxy listener only the gate can
+	// reach. A deployment that needs upstream verification should get an env
+	// switch, not a flipped default.
+p, err := mproxy.NewProxy(&mproxy.Options{
+		Addr:        mproxyAddr,
 		SslInsecure: true,
 		CaRootPath:  filepath.Join(dir, "_ca"),
 	})
@@ -259,6 +304,26 @@ func Open(dir, addr string) (*Traffic, error) {
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
+	if addr == "" {
+		// No public port requested: the gate and the private listener both go
+		// away with the caller's decision not to open a proxy.
+		return t, nil
+	}
+	// Z2 — public port served by the authenticated gate.
+	token, err := newProxyToken()
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	require := proxyAuthMode() == proxyAuthRequired
+	gate, err := newProxyGuard(addr, mproxyAddr, token, require)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	t.guard = gate
+	t.publicAddr = gate.Addr()
+	t.proxyToken = token
 	return t, nil
 }
 
@@ -331,13 +396,41 @@ func hostOnly(hostport string) string {
 	return hostport
 }
 
-// ProxyAddr returns the address workers should set as HTTP(S)_PROXY. A bare
-// ":port" means "bind all interfaces" (legacy default), so map it to loopback.
+// ProxyAddr returns the address (URL form, no credentials) that is safe to
+// display, log, and put in agent prompts: it is where the recording proxy
+// listens, not how to authenticate to it. A bare ":port" means "bind all
+// interfaces", so map it to loopback; a resolved gate address wins over the
+// configured one because it reflects the port actually chosen for an ephemeral
+// ("…:0") request.
 func (t *Traffic) ProxyAddr() string {
-	if strings.HasPrefix(t.addr, ":") {
-		return "http://127.0.0.1" + t.addr
+	addr := t.publicAddr
+	if addr == "" {
+		addr = t.addr
 	}
-	return "http://" + t.addr
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+	if addr == "" {
+		return ""
+	}
+	return "http://" + addr
+}
+
+// ProxyAuthAddr returns ProxyAddr with the per-run proxy credential embedded as
+// proxy-URL userinfo (http://user:token@host:port). Give this — and only this —
+// to HTTP clients and subprocesses that talk to the proxy: Go's http.Transport
+// turns the userinfo into Proxy-Authorization on both the plain and the CONNECT
+// path, and curl/python/node do the same for HTTP_PROXY. Never log it, never put
+// it in a prompt, never return it from an API.
+func (t *Traffic) ProxyAuthAddr() string {
+	return proxyAuthAddr(t.ProxyAddr(), t.proxyToken)
+}
+
+// proxyTokenRequired reports whether unauthenticated clients are rejected. It is
+// true only for a live gate, so a Traffic that was opened without a public port
+// (or in a unit test constructed directly) keeps working without credentials.
+func (t *Traffic) proxyTokenRequired() bool {
+	return t.guard != nil && t.proxyToken != ""
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy
@@ -395,6 +488,11 @@ func (t *Traffic) Start() error { return t.proxy.Start() }
 // it holds a whole minutes-long budget, and finishing it is never worth delaying
 // shutdown for — the next deletion resumes it.
 func (t *Traffic) Close() error {
+	// Z2 — stop accepting public connections first, so no half-served client
+	// outlives the index it would be recording into.
+	if t.guard != nil {
+		_ = t.guard.Close()
+	}
 	if t.forwarder != nil {
 		_ = t.forwarder.close()
 	}
@@ -915,7 +1013,11 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		add("method=?", strings.ToUpper(m))
 	}
 	if p := strings.TrimSpace(f.Path); p != "" {
-		add("url_template LIKE ?", "%"+p+"%")
+		// ESCAPE '\' + escaped wildcards: a literal '%' or '_' in a filter is a
+		// search term, not a wildcard — otherwise a filter that should match
+		// nothing silently returns everything (and DeleteHost-style paths would
+		// act on the widened set).
+		add("url_template LIKE ? ESCAPE '\\'", likeSubstring(p))
 	}
 	if cond, sargs, ok := statusFilter(f.Status); ok {
 		add(cond, sargs...)
@@ -927,8 +1029,8 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		add("resp_len<=?", f.RespMax)
 	}
 	if s := strings.TrimSpace(f.Query); s != "" {
-		like := "%" + s + "%"
-		const meta = "host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
+		like := likeSubstring(s)
+		const meta = "host LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR url_template LIKE ? ESCAPE '\\' OR method LIKE ? ESCAPE '\\' OR content_type LIKE ? ESCAPE '\\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\\'"
 		// Metadata match OR full-text match: one search box, widest recall. Terms
 		// too short for trigram silently fall back to metadata only.
 		if cond, arg, ok := t.ftsFilter(s); ok {

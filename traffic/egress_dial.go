@@ -58,6 +58,9 @@ func (d *egressDialer) dialPinned(ctx context.Context, host, port string) (net.C
 		if !trafficPrefixAllowed(ip, d.prefixList()) {
 			return nil, fmt.Errorf("traffic egress: literal %s outside allowed prefixes (DENY)", ip)
 		}
+		if trafficForbiddenIP(ip) {
+			return nil, fmt.Errorf("traffic egress: literal %s is a metadata/link-local address (DENY)", ip)
+		}
 		return dial(ctx, "tcp", net.JoinHostPort(ip.String(), port))
 	}
 	resolve := d.resolve
@@ -81,6 +84,11 @@ func (d *egressDialer) dialPinned(ctx context.Context, host, port string) (net.C
 		if !trafficPrefixAllowed(a.IP, d.prefixList()) {
 			return nil, fmt.Errorf("traffic egress: DNS answer %s for %q is not authorized (DENY: mixed answer set)", a.IP, host)
 		}
+		// An allowlisted name must not smuggle the cloud metadata endpoint past
+		// the hostname policy (169.254/16, Alibaba/AWS/Azure metadata).
+		if trafficForbiddenIP(a.IP) {
+			return nil, fmt.Errorf("traffic egress: DNS answer %s for %q is a metadata/link-local address (DENY)", a.IP, host)
+		}
 		if selected == nil {
 			selected = a.IP
 		}
@@ -98,6 +106,31 @@ func trafficPrefixAllowed(ip net.IP, prefixes []netip.Prefix) bool {
 	}
 	a = a.Unmap()
 	for _, p := range prefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// trafficForbiddenIPs are never valid assessment targets: link-local (which
+// carries the EC2/GCP/Azure instance metadata service) and the Alibaba/AWS
+// metadata addresses. Blocked even when a name is allowlisted, because the
+// hostname would otherwise be enough to reach cloud credentials.
+var trafficForbiddenIPs = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("192.0.0.192/32"),
+	netip.MustParsePrefix("fd00:ec2::254/128"),
+}
+
+func trafficForbiddenIP(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	a = a.Unmap()
+	for _, p := range trafficForbiddenIPs {
 		if p.Contains(a) {
 			return true
 		}

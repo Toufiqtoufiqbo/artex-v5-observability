@@ -112,13 +112,21 @@ func (t *Traffic) EgressAllowed(req *http.Request) bool {
 
 // egressDestHost extracts the destination host:port from a proxy request,
 // tolerating both "host:port" (CONNECT) and full-URL forms.
+//
+// For an absolute-form request the authority in the REQUEST LINE wins over
+// req.Host: Go's HTTP server fills req.Host from the client's Host: header even
+// when the URI is absolute, so a client could name an allowlisted host in the
+// URL and a different one in the header. mproxy dials the URL authority, so that
+// is what the allowlist must judge too.
 func egressDestHost(req *http.Request) string {
 	if req == nil {
 		return ""
 	}
 	h := strings.TrimSpace(req.Host)
-	if h == "" && req.URL != nil {
-		h = strings.TrimSpace(req.URL.Host)
+	if req.URL != nil && req.URL.IsAbs() {
+		if u := strings.TrimSpace(req.URL.Host); u != "" {
+			h = u
+		}
 	}
 	if h == "" {
 		return ""
