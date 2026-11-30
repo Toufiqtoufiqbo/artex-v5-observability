@@ -27,6 +27,12 @@ services:
       ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
       ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
       ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
+      # 容器内进程必须监听 0.0.0.0，外面的 "8787:8787" / "127.0.0.1:8788:8788"
+      # 端口映射才转得进来（容器里的 127.0.0.1 属于另一个网络命名空间，
+      # Dockerfile 的 CMD 因此带着 -addr :8787 -proxy :8788）。
+      # ARTEX 默认拒绝宽于环回的监听(见 cmd/artex/bind_policy.go)：这里显式
+      # 放开容器内的一次性决定，对外暴露面仍由下面的 ports 决定。
+      ARTEX_ALLOW_NONLOOPBACK_BIND: "1"
     ports:
       - "8787:8787"
       - "127.0.0.1:8788:8788"

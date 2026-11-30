@@ -74,6 +74,8 @@ func TestDoJSONClassifiesHTTPStatus(t *testing.T) {
 // TestDoJSONIncludesResponseSnippet 覆盖 snippet：对端返回的错误说明要带回来，
 // 否则用户只知道「失败了」，不知道对端为什么拒绝。
 func TestDoJSONIncludesResponseSnippet(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	t.Setenv(notifyErrorBodyEnv, "1")
 	srv := replyServer(t, 400, `{"error":"invalid webhook token"}`)
 	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
 	if err == nil {
@@ -82,6 +84,24 @@ func TestDoJSONIncludesResponseSnippet(t *testing.T) {
 	if !strings.Contains(err.Error(), "invalid webhook token") {
 		t.Errorf("错误信息应带回对端的说明，得到 %v", err)
 	}
+}
+
+// The default is the opposite: no body, only the status (the body is a
+// half-blind read primitive when the destination is a private service).
+func TestDoJSONWithholdsSnippetByDefault(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	srv := replyServer(t, 400, `{"error":"invalid webhook token"}`)
+	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "invalid webhook token") {
+		t.Errorf("the default must not persist the target body: %v", err)
+	}
+	if !strings.Contains(err.Error(), "400") {
+		t.Errorf("the status must still identify the failure: %v", err)
+	}
+
 }
 
 // TestDoJSONSnippetIsSingleLineAndBounded 约束 snippet 的形态：

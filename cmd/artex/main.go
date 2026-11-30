@@ -54,11 +54,24 @@ func main() {
 
 func run() int {
 	var (
-		addr    = flag.String("addr", ":8787", "HTTP listen address")
+		addr    = flag.String("addr", "127.0.0.1:8787", "HTTP listen address (loopback by default; a wider bind needs ARTEX_ALLOW_NONLOOPBACK_BIND=1)")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
-		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable; a wider bind needs ARTEX_ALLOW_NONLOOPBACK_BIND=1)")
 	)
 	flag.Parse()
+
+	// Z1 — least privilege: neither listener is exposed past loopback without an
+	// explicit operator decision (see bind_policy.go).
+	if err := checkBindPolicy("API server", *addr); err != nil {
+		fmt.Fprintln(os.Stderr, "startup refused:", err)
+		return 1
+	}
+	if *proxy != "" {
+		if err := checkBindPolicy("traffic recording proxy", *proxy); err != nil {
+			fmt.Fprintln(os.Stderr, "startup refused:", err)
+			return 1
+		}
+	}
 
 	// The data dir is served by the workspace file manager. It must never be
 	// the base dir itself, or config.json / jwt.key become browsable.

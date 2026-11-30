@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -52,8 +53,26 @@ func isBlockedDialIP(ip net.IP) bool {
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
 	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	// Non-RFC1918 cloud metadata / special-use addresses: never a delivery target.
+	if a, ok := netip.AddrFromSlice(ip); ok {
+		a = a.Unmap()
+		for _, p := range notifyForbiddenPrefixes {
+			if p.Contains(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var notifyForbiddenPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
+	netip.MustParsePrefix("192.0.0.192/32"),     // Oracle Cloud metadata
+	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDS (IPv6)
 }
 
 // blockInternalDial 是 http.Transport 拨号器的 Control 钩子，在**连接建立时**
@@ -90,6 +109,11 @@ var notifyTransport = func() *http.Transport {
 		return &http.Transport{}
 	}
 	clone := t.Clone()
+	// Deliberately direct (see httpClient): an env HTTP(S)_PROXY would move the
+	// destination check onto the proxy address and let the real target through
+	// unvalidated. Operators who need a proxy must configure a local relay that
+	// enforces its own egress policy.
+	clone.Proxy = nil
 	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
 	return clone
 }()
@@ -173,18 +197,50 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	}
 	// 429（限流）与 408（超时）值得重试；其余 4xx 是配置或权限问题，重试无意义。
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("对方限流或超时 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方限流或超时 (HTTP %d): %s", resp.StatusCode, errorBodySnippet(raw))
 	}
 	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("对方服务异常 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("对方服务异常 (HTTP %d): %s", resp.StatusCode, errorBodySnippet(raw))
 	}
-	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d): %s", resp.StatusCode, snippet(raw)))
+	return nil, Permanent(fmt.Errorf("对方拒绝请求 (HTTP %d): %s", resp.StatusCode, errorBodySnippet(raw)))
 }
 
 // snippet 把响应体压成一行短文本，用于错误信息。响应里可能带换行与大量空白，
 // 直接塞进 last_error 会让投递历史页面排版崩掉。
 func snippet(raw []byte) string {
 	return OneLine(string(raw), 200)
+}
+
+// notifyErrorBodyEnv gates whether a delivery target's response BODY may be
+// quoted in last_error (and therefore returned by the delivery-history API).
+//
+// Default: withheld. The reason is the read primitive, not the noise: webhook
+// destinations are operator-configured and may legitimately be private (an
+// internal SMTP relay, a Mattermost on 10.x, a self-hosted hook), so the dial
+// policy allows RFC1918. Quoting up to 200 bytes of whatever that internal
+// service answered turns the delivery history into a half-blind reader for it —
+// anyone who can write a channel (or ride a borrowed admin session) points the
+// URL at http://10.x/secret and reads the answer back out of last_error. The
+// status code, the content type and the body length are enough to operate a
+// delivery channel; the bytes themselves are a capability, and one that belongs
+// behind an explicit opt-in.
+const notifyErrorBodyEnv = "ARTEX_NOTIFY_INCLUDE_ERROR_BODY"
+
+func notifyErrorBodyAllowed() bool {
+	switch strings.TrimSpace(os.Getenv(notifyErrorBodyEnv)) {
+	case "1", "true", "TRUE", "True", "yes":
+		return true
+	}
+	return false
+}
+
+// errorBodySnippet renders the response body for an error message, or the
+// withheld marker when the operator has not opted in.
+func errorBodySnippet(raw []byte) string {
+	if !notifyErrorBodyAllowed() {
+		return fmt.Sprintf("<%d bytes withheld; set %s=1 to include target response bodies in delivery errors>", len(raw), notifyErrorBodyEnv)
+	}
+	return snippet(raw)
 }
 
 // redactRequestTarget 把投递地址压成「scheme://host/…」，用于错误信息。

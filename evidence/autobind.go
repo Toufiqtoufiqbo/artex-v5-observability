@@ -27,6 +27,39 @@ var (
 	evidenceTrueLenRe     = regexp.MustCompile(`(?i)\btrue\b[^\n]*?(?:len\s*[:=]\s*|bytes\s*[:=]?\s*)(\d{2,})`)
 )
 
+// evidenceHostRe finds absolute URLs in the agent's own evidence text.
+var evidenceHostRe = regexp.MustCompile(`https?://([^/\s:]+)`)
+
+// maxEvidenceHosts bounds how many hosts one evidence text may name: enough for a
+// finding measured across the write host and a separate read-back endpoint, small
+// enough that a copy-pasted transcript cannot turn into a whole-index scan.
+const maxEvidenceHosts = 4
+
+// evidenceHosts returns the distinct lowercased hosts the evidence names via
+// absolute URLs. This is the attribution boundary for auto-binding: the recorder
+// is process-wide, so only exchanges on a host the finding itself cites count as
+// that finding's proof (see autoBindRefs).
+func evidenceHosts(text string) []string {
+	matches := evidenceHostRe.FindAllStringSubmatch(text, 16)
+	out := make([]string, 0, len(matches))
+	seen := map[string]bool{}
+	for _, m := range matches {
+		if len(m) != 2 {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSpace(m[1]))
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+		if len(out) >= maxEvidenceHosts {
+			break
+		}
+	}
+	return out
+}
+
 // proofLenFromEvidence returns the response length most likely to identify the
 // proof exchange in a differential measurement. Oracle-style evidence writes a
 // "true(...): status=200 len=N" line; prefer that. Otherwise fall back to the
@@ -105,74 +138,105 @@ func probesFromEvidence(text string) []evidenceProbe {
 }
 
 // autoBindRefs resolves the evidence's own request lines against the recorded
-// traffic index. Every candidate must match method, exact URL path and status;
-// at most one exchange per probe is attached, newest first.
+// traffic index. Every candidate must match method, exact URL path and status AND
+// live on a host the finding's own evidence names; at most one exchange per probe
+// is attached, newest first.
+//
+// The host restriction is what keeps attribution honest: the recorder is
+// process-wide, so an unrestricted method/path/status search matches exchanges
+// from ANY task. A finding in task A could otherwise be "proven" by an exchange
+// task B happened to record on the same path — fabricated proof, and exactly the
+// cross-task attribution that prove_goal's ActivityCitesTrafficID check exists to
+// prevent. When the evidence names no host at all there is nothing to restrict
+// to, and we bind nothing rather than guess.
 func (s *Store) autoBindRefs(ctx context.Context, in db.RecordFindingInput) []db.TrafficRef {
 	if s.Traffic == nil {
 		return nil
 	}
-	probes := probesFromEvidence(in.Evidence + "\n" + in.Summary)
+	text := in.Evidence + "\n" + in.Summary
+	probes := probesFromEvidence(text)
 	if len(probes) == 0 {
 		return nil
 	}
-	proofLen := proofLenFromEvidence(in.Evidence + "\n" + in.Summary)
+	hosts := evidenceHosts(text)
+	if len(hosts) == 0 {
+		return nil
+	}
+	proofLen := proofLenFromEvidence(text)
 	var refs []db.TrafficRef
 	used := map[string]bool{}
 	for _, p := range probes {
 		if err := ctx.Err(); err != nil {
 			return refs
 		}
-		f := traffic.PageQuery{
-			Method: p.Method, Path: p.Path, Status: p.Status,
-			RespMin: -1, RespMax: -1, Sort: "ts", Order: "desc",
-		}
-		// Fetch a wider window than we bind: a differential probe records the
-		// baseline, true and false payloads with the same method/path/status,
-		// so status alone cannot tell them apart.
-		rows, _, err := s.Traffic.Page(f, 0, 8)
-		if err != nil {
-			continue
-		}
-		var pick *traffic.ExchangeMeta
-		bestScore := -1
-		for i := range rows {
-			row := &rows[i]
-			if used[row.ID] {
+		bound := false
+		for _, host := range hosts {
+			if bound {
+				break
+			}
+			f := traffic.PageQuery{
+				Host:    host,
+				Method:  p.Method,
+				Path:    p.Path,
+				Status:  p.Status,
+				RespMin: -1, RespMax: -1, Sort: "ts", Order: "desc",
+			}
+			// Fetch a wider window than we bind: a differential probe records the
+			// baseline, true and false payloads with the same method/path/status,
+			// so status alone cannot tell them apart.
+			rows, _, err := s.Traffic.Page(f, 0, 8)
+			if err != nil {
 				continue
 			}
-			u, err := url.Parse(row.URL)
-			if err != nil || u.Path != p.Path {
-				continue
-			}
-			score := 0
-			if proofLen > 0 {
-				diff := row.RespLen - proofLen
-				if diff < 0 {
-					diff = -diff
-				}
-				if row.RespLen == proofLen {
-					score = 1 << 30 // exact measured-length match wins
-				} else {
-					score = (1 << 20) - diff // otherwise nearest length
-				}
-			}
-			if score > bestScore {
-				bestScore = score
-				pick = row
-			}
+			bound = s.pickAutoBind(rows, p, proofLen, used, &refs)
 		}
-		if pick == nil {
-			continue
-		}
-		used[pick.ID] = true
-		refs = append(refs, db.TrafficRef{
-			TrafficID: pick.ID,
-			Role:      "proof",
-			Note:      "自动关联：证据中的请求行、状态码与响应长度精确匹配此条录制流量",
-		})
 		if len(refs) >= 3 {
 			break
 		}
 	}
 	return refs
+}
+
+// pickAutoBind attaches at most one unused exchange from rows for probe p,
+// preferring the exact measured proof length, then the nearest. It reports
+// whether a binding was attached.
+func (s *Store) pickAutoBind(rows []traffic.ExchangeMeta, p evidenceProbe, proofLen int, used map[string]bool, refs *[]db.TrafficRef) bool {
+	var pick *traffic.ExchangeMeta
+	bestScore := -1
+	for i := range rows {
+		row := &rows[i]
+		if used[row.ID] {
+			continue
+		}
+		u, err := url.Parse(row.URL)
+		if err != nil || u.Path != p.Path {
+			continue
+		}
+		score := 0
+		if proofLen > 0 {
+			diff := row.RespLen - proofLen
+			if diff < 0 {
+				diff = -diff
+			}
+			if row.RespLen == proofLen {
+				score = 1 << 30 // exact measured-length match wins
+			} else {
+				score = (1 << 20) - diff // otherwise nearest length
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			pick = row
+		}
+	}
+	if pick == nil {
+		return false
+	}
+	used[pick.ID] = true
+	*refs = append(*refs, db.TrafficRef{
+		TrafficID: pick.ID,
+		Role:      "proof",
+		Note:      "该引用由本次证据文本自动匹配（method/path/status/host 一致）得到，作为参考证据附加",
+	})
+	return true
 }

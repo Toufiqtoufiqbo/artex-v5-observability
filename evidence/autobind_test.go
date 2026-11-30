@@ -65,7 +65,10 @@ func TestAutoBindFromEvidenceExactMatch(t *testing.T) {
 	store.AutoBind = true
 	seedAutobindExchange(t, store, "autobind-exact-1", 401)
 	in.Name = t.Name()
-	in.Evidence = "HTTP 401 response: 'UnauthorizedError: No Authorization header was found' from GET /api/products"
+	// The evidence names its own target by absolute URL: that host is the
+	// attribution boundary (the recorder is process-wide, so host-less evidence
+	// has nothing to bind to).
+	in.Evidence = "HTTP 401 response: 'UnauthorizedError: No Authorization header was found' from GET http://127.0.0.1:3000/api/products"
 
 	got, err := store.Record(context.Background(), in, nil)
 	if err != nil {
@@ -130,5 +133,41 @@ func TestProbesFromEvidence(t *testing.T) {
 	}
 	if got := probesFromEvidence("vulnerability looks likely but nothing was triggered"); got != nil {
 		t.Fatalf("suspicion-only text produced probes: %+v", got)
+	}
+}
+
+// The recorder is process-wide, so an unrestricted method/path/status search used
+// to bind a finding in one task to an exchange recorded by another (identical path
+// on a different host = fabricated proof). Auto-binding must now refuse evidence
+// that names another host, or names none at all.
+func TestAutoBindRefusesForeignHost(t *testing.T) {
+	store, in, _ := evidenceFixture(t)
+	store.AutoBind = true
+	seedAutobindExchange(t, store, "ab-foreign", 401)
+
+	in.Name = t.Name()
+	in.Evidence = "HTTP 401 from GET http://some-other-host.example/api/products (no exchange recorded here)"
+	got, err := store.Record(context.Background(), in, nil)
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	if len(got.Traffic.Bindings) != 0 {
+		t.Fatalf("evidence naming another host must not bind: %d binding(s)", len(got.Traffic.Bindings))
+	}
+}
+
+func TestAutoBindRefusesHostlessEvidence(t *testing.T) {
+	store, in, _ := evidenceFixture(t)
+	store.AutoBind = true
+	seedAutobindExchange(t, store, "ab-hostless", 401)
+
+	in.Name = t.Name()
+	in.Evidence = "HTTP 401 response from GET /api/products"
+	got, err := store.Record(context.Background(), in, nil)
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	if len(got.Traffic.Bindings) != 0 {
+		t.Fatalf("host-less evidence has no attribution boundary and must not bind: %d binding(s)", len(got.Traffic.Bindings))
 	}
 }

@@ -71,6 +71,7 @@ func TestIsBlockedDialIP(t *testing.T) {
 		"127.0.0.1", "127.1.2.3", "::1",
 		"169.254.169.254", // 云元数据端点——本函数存在的主要理由
 		"169.254.1.1", "fe80::1",
+		"100.100.100.200", "192.0.0.192", "fd00:ec2::254",
 		"0.0.0.0", "::",
 		"224.0.0.1", "ff02::1",
 		"::ffff:127.0.0.1", // IPv4-mapped 形式必须还原后再判，否则是绕过口
@@ -189,5 +190,43 @@ func TestEmailDialGuardAllowsLoopbackWhenOptedIn(t *testing.T) {
 	}
 	if !f.sawCommand("EHLO") {
 		t.Fatal("未看到 EHLO——会话没真正建立")
+	}
+}
+
+// The delivery target's response body used to be quoted in last_error, and
+// last_error is returned by the delivery-history API - so an operator-configured
+// (possibly RFC1918, deliberately allowed) webhook destination doubled as a
+// half-blind reader for that internal service. The body must now be withheld
+// unless the operator opts in.
+func TestDoJSONWithholdsTargetResponseBodyByDefault(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	t.Setenv(notifyErrorBodyEnv, "") // default: withheld
+
+	const sentinel = "INTERNAL-SECRET-9f3a1c"
+	srv := replyServer(t, 400, sentinel)
+	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
+	if err == nil {
+		t.Fatal("expected an error for a 4xx response")
+	}
+	if strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("the internal service's response leaked into the delivery error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "400") {
+		t.Fatalf("the status code must still be reported: %v", err)
+	}
+}
+
+func TestDoJSONErrorBodyOptIn(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	t.Setenv(notifyErrorBodyEnv, "1")
+
+	const sentinel = "provider said: chat not found"
+	srv := replyServer(t, 403, sentinel)
+	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
+	if err == nil {
+		t.Fatal("expected an error for a 403 response")
+	}
+	if !strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("with the opt-in the body must be included: %v", err)
 	}
 }
