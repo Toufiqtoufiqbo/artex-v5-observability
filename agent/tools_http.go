@@ -254,12 +254,17 @@ func newSessionTool() actool.CoreTool {
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("Session get: host is required"), nil
 			}
-			h := getSessionHeaders(sessionKey(a.Host))
-			raw, _ := json.Marshal(map[string]any{"host": sessionKey(a.Host), "headers": h})
+			// Names only: the pinned values ARE credentials, and a tool result is
+			// persisted verbatim (transcript + activity + worker trace), so echoing
+			// them hands the token to everything that can read a trace later.
+			raw, _ := json.Marshal(map[string]any{
+				"host":         sessionKey(a.Host),
+				"header_names": sessionHeaderNames(getSessionHeaders(sessionKey(a.Host))),
+				"note":         "header values are secrets and are never echoed back",
+			})
 			return actool.Text(string(raw)), nil
 		case "list":
-			all := allSessionHosts()
-			raw, _ := json.Marshal(all)
+			raw, _ := json.Marshal(allSessionHostNames())
 			return actool.Text(string(raw)), nil
 		case "clear":
 			if strings.TrimSpace(a.Host) == "" {

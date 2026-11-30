@@ -165,10 +165,15 @@ func TestProbeXSSStoredWriteOnlyReflection(t *testing.T) {
 }
 
 func TestProbeSSTI(t *testing.T) {
+	// The fixture evaluates BOTH expressions, as a template engine would: a single
+	// "49" in the body is not proof of evaluation (it is also a price, a count, an
+	// id or a byte length), so the oracle requires the control value too.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("name")
 		q = strings.ReplaceAll(q, "${7*7}", "49")
 		q = strings.ReplaceAll(q, "{{7*7}}", "49")
+		q = strings.ReplaceAll(q, "${1337*1337}", "1787569")
+		q = strings.ReplaceAll(q, "{{1337*1337}}", "1787569")
 		fmt.Fprint(w, "<html>"+q+"</html>")
 	}))
 	defer srv.Close()
@@ -177,6 +182,22 @@ func TestProbeSSTI(t *testing.T) {
 	out := probe(t, map[string]any{"kind": "ssti_eval", "url": srv.URL + "/greet", "param": "name"})
 	if !strings.Contains(out, "VERDICT: CONFIRMED") {
 		t.Fatalf("expected SSTI confirmed:\n%s", out)
+	}
+}
+
+func TestProbeSSTICoincidentalNumberOnly(t *testing.T) {
+	// A page that returns 49 without evaluating anything must NOT confirm — the
+	// old oracle confirmed this, which is how a "record 49 of 1337" page became a
+	// reported SSTI.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "<html>showing record 49 of 1337</html>")
+	}))
+	defer srv.Close()
+	seedLoopbackScope(t, srv.URL)
+
+	out := probe(t, map[string]any{"kind": "ssti_eval", "url": srv.URL + "/greet", "param": "name"})
+	if strings.Contains(out, "VERDICT: CONFIRMED") {
+		t.Fatalf("a coincidental 49 must not confirm SSTI:\n%s", out)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -263,6 +264,7 @@ func oracleSQLiBoolean(ctx context.Context, t probeTarget) (actool.Result, error
 	trObs, faObs := observation{}, observation{}
 	truShown, falShown := pairs[0].tru, pairs[0].fal
 	nTrue, nFalse := 0, 0
+	nondeterministic := ""
 	for i, p := range pairs {
 		tr := observeRepeat(ctx, t, p.tru, probeSQLiRepeats)
 		fa := observeRepeat(ctx, t, p.fal, probeSQLiRepeats)
@@ -281,12 +283,30 @@ func oracleSQLiBoolean(ctx context.Context, t probeTarget) (actool.Result, error
 			}
 		}
 		if hit {
-			confirmed = true
-			trObs, faObs = last(tr), last(fa)
-			truShown, falShown = p.tru, p.fal
-			nTrue, nFalse = len(trueSet), len(falseSet)
-			break
+			// A differential is only meaningful on reproducible responses: a
+			// target that varies per request (nonce/timestamp/CSRF token) or
+			// echoes the offending query in an error page yields several distinct
+			// true bodies, any one of which trivially "is not in the false set".
+			// That used to read as CONFIRMED injection; now it cannot.
+			if len(trueSet) == 1 && len(falseSet) == 1 && len(baseSet) == 1 {
+				confirmed = true
+				trObs, faObs = last(tr), last(fa)
+				truShown, falShown = p.tru, p.fal
+				nTrue, nFalse = len(trueSet), len(falseSet)
+				break
+			}
 		}
+		if nondeterministic == "" {
+			switch {
+			case len(trueSet) > 1:
+				nondeterministic = fmt.Sprintf("true responses are not reproducible (%d distinct bodies in %d runs)", len(trueSet), probeSQLiRepeats)
+			case len(falseSet) > 1:
+				nondeterministic = fmt.Sprintf("false responses are not reproducible (%d distinct bodies in %d runs)", len(falseSet), probeSQLiRepeats)
+			}
+		}
+	}
+	if len(baseSet) > 1 && nondeterministic == "" {
+		nondeterministic = fmt.Sprintf("baseline responses are not reproducible (%d distinct bodies in %d runs)", len(baseSet), probeSQLiRepeats)
 	}
 
 	var b strings.Builder
@@ -297,6 +317,9 @@ func oracleSQLiBoolean(ctx context.Context, t probeTarget) (actool.Result, error
 	fmt.Fprintf(&b, "distinct_responses: baseline=%d true=%d false=%d\n", len(baseSet), nTrue, nFalse)
 	if trObs.Status == 0 {
 		fmt.Fprintf(&b, "note: true-payload request failed: %s\n", trObs.Snippet)
+	}
+	if !confirmed && nondeterministic != "" {
+		fmt.Fprintf(&b, "note: %s; a differential over varying responses proves nothing, so this is not reported as injection.\n", nondeterministic)
 	}
 	if confirmed {
 		fmt.Fprintf(&b, "VERDICT: CONFIRMED — some true response differs from every false and baseline response (SQL logic changes with this input).\n")
@@ -317,7 +340,29 @@ func last(os []observation) observation {
 
 func oracleSQLiTime(ctx context.Context, t probeTarget) (actool.Result, error) {
 	base := runOne(ctx, t, "1")
+	// The baseline is measured the same number of times as the payload: an
+	// absolute "slow = injected SLEEP" threshold fires on any slow endpoint
+	// (big page, cold cache, overloaded target), and on a target whose NORMAL
+	// response time is already above the threshold. The verdict is therefore a
+	// DIFFERENTIAL that must clear the baseline's own noise floor.
 	const reps = 3
+	baseObs := observeRepeat(ctx, t, "1", reps)
+	base = last(baseObs)
+	var minElapsed, maxBaseElapsed time.Duration
+	for i, o := range baseObs {
+		if i == 0 || o.Elapsed < minElapsed {
+			minElapsed = o.Elapsed
+		}
+		if o.Elapsed > maxBaseElapsed {
+			maxBaseElapsed = o.Elapsed
+		}
+	}
+	jitter := maxBaseElapsed - minElapsed
+	margin := probeTimeThreshold / 2
+	if jitter*3 > margin {
+		margin = jitter * 3
+	}
+
 	payloadObs := make([]observation, 0, reps)
 	for i := 0; i < reps; i++ {
 		payloadObs = append(payloadObs, runOne(ctx, t, "' OR SLEEP(3)-- -"))
@@ -329,8 +374,12 @@ func oracleSQLiTime(ctx context.Context, t probeTarget) (actool.Result, error) {
 			maxElapsed = o.Elapsed
 		}
 	}
-	confirmed := base.Status > 0 && len(payloadObs) > 0 && payloadObs[0].Status > 0 && maxElapsed >= probeTimeThreshold
-	delay := maxElapsed - base.Elapsed
+	delay := maxElapsed - minElapsed
+	// Both must hold: an absolute floor (so a 3s injection on a 100ms endpoint
+	// still qualifies) AND a differential above baseline noise (so a flat 3s
+	// endpoint cannot confirm itself).
+	confirmed := base.Status > 0 && len(payloadObs) > 0 && payloadObs[0].Status > 0 &&
+		maxElapsed >= probeTimeThreshold && delay >= margin
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "oracle=sqli_time param=%s baseline_status=%d\n", t.Param, base.Status)
@@ -338,7 +387,12 @@ func oracleSQLiTime(ctx context.Context, t probeTarget) (actool.Result, error) {
 	for i, o := range payloadObs {
 		fmt.Fprintf(&b, "SLEEP(3) payload#%d: status=%d elapsed=%s\n", i+1, o.Status, o.Elapsed.Round(time.Millisecond))
 	}
-	fmt.Fprintf(&b, "max_payload_elapsed=%s threshold=%s delay=%s\n", maxElapsed.Round(time.Millisecond), probeTimeThreshold, delay.Round(time.Millisecond))
+	fmt.Fprintf(&b, "max_payload_elapsed=%s threshold=%s delay=%s margin=%s baseline_jitter=%s\n",
+		maxElapsed.Round(time.Millisecond), probeTimeThreshold, delay.Round(time.Millisecond), margin.Round(time.Millisecond), jitter.Round(time.Millisecond))
+	if !confirmed && maxElapsed >= probeTimeThreshold {
+		fmt.Fprintf(&b, "note: the payload run was slow, but the baseline itself is that slow (delay %s < margin %s) — a flat wall-clock threshold is not evidence of injected SLEEP.\n",
+			delay.Round(time.Millisecond), margin.Round(time.Millisecond))
+	}
 	if confirmed {
 		fmt.Fprintf(&b, "VERDICT: CONFIRMED — a payload run added %s over baseline, consistent with injected SLEEP.\n", delay.Round(time.Millisecond))
 		fmt.Fprintf(&b, "evidence: %s %s param=%s baseline=%s payload=%s\n", t.Method, t.URL, t.Param, base.Elapsed.Round(time.Millisecond), maxElapsed.Round(time.Millisecond))
@@ -356,14 +410,18 @@ func oracleXSSReflect(ctx context.Context, t probeTarget) (actool.Result, error)
 		return actool.Errorf("Probe xss_reflect: " + err.Error()), nil
 	}
 	body := string(res.Body)
-	rawHit := strings.Contains(body, payload)
+	reflectedRaw := strings.Contains(body, payload)
 	partialHit := strings.Contains(body, marker)
-	encoded := !rawHit && strings.Contains(body, htmlEscape(payload))
+	encoded := !reflectedRaw && strings.Contains(body, htmlEscape(payload))
+	// Only confirm when the raw payload comes back in an HTML-executable context.
+	// Reflection into JSON / text/plain / other non-HTML is not XSS in an HTML context.
+	htmlCtx := htmlExecutableContext(res.Header)
+	rawHit := reflectedRaw && htmlCtx
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "oracle=xss_reflect param=%s status=%d len=%d\n", t.Param, res.Status, len(res.Body))
 	fmt.Fprintf(&b, "payload=%s\n", payload)
-	fmt.Fprintf(&b, "raw_reflected=%t marker_present=%t html_encoded=%t\n", rawHit, partialHit, encoded)
+	fmt.Fprintf(&b, "raw_reflected=%t marker_present=%t html_encoded=%t html_context=%t\n", reflectedRaw, partialHit, encoded, htmlCtx)
 	if rawHit {
 		fmt.Fprintf(&b, "VERDICT: CONFIRMED — the payload returned unencoded, so it executes in an HTML context.\n")
 		fmt.Fprintf(&b, "evidence: %s %s param=%s reflected payload=%s (status %d)\n", t.Method, t.URL, t.Param, payload, res.Status)
@@ -414,10 +472,14 @@ func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) 
 	rawHit := strings.Contains(body, payload)
 	markerHit := strings.Contains(body, marker)
 	encoded := !rawHit && strings.Contains(body, htmlEscape(payload))
+	// Same rule as the reflected oracle: an unencoded payload only executes where
+	// the response renders HTML. A marker persisted into a JSON API, a text/plain
+	// log endpoint or an RSS feed is not an executable stored XSS.
+	htmlCtx := htmlExecutableContext(read.Header)
 
-	fmt.Fprintf(&b, "read_raw_payload=%t read_marker_present=%t read_html_encoded=%t\n", rawHit, markerHit, encoded)
+	fmt.Fprintf(&b, "read_raw_payload=%t read_marker_present=%t read_html_encoded=%t read_html_context=%t\n", rawHit, markerHit, encoded, htmlCtx)
 	switch {
-	case rawHit:
+	case rawHit && htmlCtx:
 		fmt.Fprintf(&b, "VERDICT: CONFIRMED — the unique script payload was persisted and rendered unencoded by a separate GET (no payload on that request).\n")
 		fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%s -> GET %s returned the unchanged payload (status %d)\n", t.Method, t.URL, t.Param, payload, readURL, read.Status)
 	case markerHit:
@@ -432,29 +494,49 @@ func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) 
 
 func oracleSSTI(ctx context.Context, t probeTarget) (actool.Result, error) {
 	base := runOne(ctx, t, "artex")
-	results := map[string]observation{}
-	for _, p := range []string{"${7*7}", "{{7*7}}", "<%= 7*7 %>"} {
-		results[p] = runOne(ctx, t, p)
+	type syntax struct{ open, close string }
+	syntaxes := []syntax{{"${", "}"}, {"{{", "}}"}, {"<%=", "%>"}}
+	small := map[string]observation{}
+	big := map[string]observation{}
+	payloadOf := map[string]string{}
+	for _, s := range syntaxes {
+		payloadOf[s.open] = s.open + "7*7" + s.close
+		small[s.open] = runOne(ctx, t, payloadOf[s.open])
+		big[s.open] = runOne(ctx, t, s.open+"1337*1337"+s.close)
 	}
 
+	// Confirmed only when, for the SAME syntax, the small payload turns into 49
+	// AND a control payload with a DIFFERENT arithmetic result also evaluates:
+	// "49" appears in prices, counts, ids, byte lengths, timestamps and version
+	// strings, so a page that merely contains 49 is not an SSTI proof. Two
+	// computed values that track the expression are.
 	confirmedBy := ""
-	for p, o := range results {
-		if o.Status > 0 && !strings.Contains(o.Snippet, p) && containsToken(o, "49") && !containsToken(base, "49") {
-			confirmedBy = p
+	for _, s := range syntaxes {
+		oSmall, oBig := small[s.open], big[s.open]
+		if oSmall.Status <= 0 || oBig.Status <= 0 {
+			continue
+		}
+		if strings.Contains(oSmall.Snippet, payloadOf[s.open]) || strings.Contains(oBig.Snippet, payloadOf[s.open]) {
+			continue // payload echoed, not evaluated
+		}
+		if containsToken(oSmall, "49") && !containsToken(base, "49") &&
+			containsToken(oBig, sstiControlValue) && !containsToken(base, sstiControlValue) {
+			confirmedBy = payloadOf[s.open]
 			break
 		}
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "oracle=ssti_eval param=%s\n", t.Param)
-	fmt.Fprintf(&b, "baseline(artex): status=%d len=%d has49=%t\n", base.Status, base.Len, containsToken(base, "49"))
-	for _, p := range []string{"${7*7}", "{{7*7}}", "<%= 7*7 %>"} {
-		o := results[p]
-		fmt.Fprintf(&b, "payload %-12s status=%d len=%d has49=%t\n", p, o.Status, o.Len, containsToken(o, "49"))
+	fmt.Fprintf(&b, "baseline(artex): status=%d len=%d has49=%t has_control=%t\n", base.Status, base.Len, containsToken(base, "49"), containsToken(base, sstiControlValue))
+	for _, s := range syntaxes {
+		fmt.Fprintf(&b, "payload %-14s status=%d len=%d has49=%t control_evaluated=%t\n",
+			payloadOf[s.open], small[s.open].Status, small[s.open].Len, containsToken(small[s.open], "49"), containsToken(big[s.open], sstiControlValue))
 	}
 	if confirmedBy != "" {
 		fmt.Fprintf(&b, "VERDICT: CONFIRMED — %s evaluated to 49 on the server.\n", confirmedBy)
-		fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%s -> response contains 49\n", t.Method, t.URL, t.Param, confirmedBy)
+		fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%s -> 49, and the control payload 1337*1337 -> %s\n",
+			t.Method, t.URL, t.Param, confirmedBy, sstiControlValue)
 	} else {
 		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no payload evaluated.\n")
 	}
@@ -492,6 +574,25 @@ func oracleTraversal(ctx context.Context, t probeTarget) (actool.Result, error) 
 		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no file signature observed.\n")
 	}
 	return actool.Text(b.String()), nil
+}
+
+// sstiControlValue is the arithmetic result of the control payload. Two
+// DIFFERENT computed values are required to call it evaluation: "49" also appears
+// in prices, counts, ids, byte lengths, timestamps and version strings, so a page
+// that simply contains 49 is not an SSTI proof.
+const sstiControlValue = "1787569" // 1337*1337
+
+// htmlExecutableContext reports whether a response declares a content type an
+// unencoded payload would actually run in. Reflection into JSON / text/plain /
+// a log endpoint or an RSS feed is NOT XSS in an HTML context, so no XSS oracle
+// may confirm without this check — it applies to stored XSS exactly as it does
+// to reflected XSS.
+func htmlExecutableContext(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	ct := strings.ToLower(header.Get("Content-Type"))
+	return strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml+xml")
 }
 
 func containsToken(o observation, tok string) bool { return strings.Contains(string(o.Body), tok) }

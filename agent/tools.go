@@ -1395,7 +1395,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			EvidenceStatus string `json:"evidence_status"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
 			Verified       bool   `json:"verified"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", Verified: true}
+			// VerifiedBy names what backs `verified`: "traffic_binding" when a
+			// recorded exchange is attached to this finding, "text_only" when the
+			// claim rests on the model's own words.
+			VerifiedBy string `json:"verified_by"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", Verified: len(recorded.Traffic.Bindings) > 0, VerifiedBy: "text_only"}
+		if len(recorded.Traffic.Bindings) > 0 {
+			result.VerifiedBy = "traffic_binding"
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"

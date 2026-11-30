@@ -12,6 +12,7 @@ import (
 	"net/http/cookiejar"
 	"net/textproto"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +78,30 @@ func getSessionHeaders(host string) map[string]string {
 	out := make(map[string]string, len(src))
 	for k, v := range src {
 		out[k] = v
+	}
+	return out
+}
+
+// sessionHeaderNames copies only the header NAMES of a host's pinned session.
+// Values are secrets (Bearer tokens, API keys, cookies): the Session tool can
+// report what is pinned without ever echoing the credential into a transcript,
+// an activity row, or a worker trace — where the LLM could not un-read it.
+func sessionHeaderNames(h map[string]string) []string {
+	names := make([]string, 0, len(h))
+	for k := range h {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// allSessionHostNames maps host → sorted pinned header names (never values).
+func allSessionHostNames() map[string][]string {
+	sessMu.RLock()
+	defer sessMu.RUnlock()
+	out := make(map[string][]string, len(sessHeaders))
+	for k, v := range sessHeaders {
+		out[k] = sessionHeaderNames(v)
 	}
 	return out
 }
