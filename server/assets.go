@@ -314,6 +314,10 @@ func (s *Server) reattribute(w http.ResponseWriter, r *http.Request) {
 const (
 	defaultAssetPageSize = 50
 	maxAssetPageSize     = 200
+	// maxAssetPageWindow bounds the offset: offset past this many pages is
+	// clamped, so a caller-supplied huge value cannot turn into a multi-billion
+	// row skip (strconv.Atoi returns MaxInt, not 0, for an out-of-range value).
+	maxAssetPageWindow = 1_000_000
 )
 
 func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
@@ -333,6 +337,12 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	if offset < 0 {
 		offset = 0
+	}
+	// Atoi returns MaxInt (not 0) when the value is out of range, so a huge
+	// ?offset= used to become a billion-row skip. Bound it: a page past the end
+	// is simply empty.
+	if offset > maxAssetPageSize*maxAssetPageWindow {
+		offset = maxAssetPageSize * maxAssetPageWindow
 	}
 
 	assets := []*db.Asset{}

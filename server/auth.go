@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -140,7 +143,7 @@ func verifyJWT(tokenStr string, key []byte) bool {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
-	})
+	}, jwt.WithValidMethods([]string{"HS256"})) // pin HS256; reject alg confusion / none
 	return err == nil && t.Valid
 }
 
@@ -205,6 +208,12 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/auth/init — sets the password for the first time; rejected if already set.
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
+	// This route is unauthenticated by design (first-run setup). Without a
+	// same-origin/JSON check a malicious page could win the race and set the
+	// admin password before the operator does (login CSRF / pre-hijack).
+	if !requireSameOriginJSON(w, r) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -317,11 +326,18 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
+	key := loginClientKey(r)
+	if remain, blocked := s.loginBlocked(key); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(int(remain.Seconds())+1))
+		writeErr(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+		return
+	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
 	if req.Username != "ARTEX" {
+		s.recordLoginFailure(key)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
@@ -335,13 +351,124 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+		s.recordLoginFailure(key)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
+	s.clearLoginFailures(key)
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": tok})
+}
+
+// ---------- unauthenticated-route hardening ----------
+
+// requireSameOriginJSON defends unauthenticated state-changing endpoints from
+// browser CSRF. HTML forms can only send urlencoded/multipart/text-plain bodies,
+// so requiring JSON blocks them outright; Origin and Sec-Fetch-Site catch the
+// fetch()-based variant. Non-browser clients that send no Content-Type stay
+// supported. Loopback origins are tolerated for local dev (different port).
+func requireSameOriginJSON(w http.ResponseWriter, r *http.Request) bool {
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mt := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+		if mt != "application/json" {
+			writeErr(w, 415, "Content-Type 必须为 application/json")
+			return false
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		writeErr(w, 403, "跨站请求被拒绝")
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !originAllowedForHost(origin, r.Host) {
+			writeErr(w, 403, "跨站请求被拒绝")
+			return false
+		}
+	}
+	return true
+}
+
+func originAllowedForHost(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
+}
+
+const (
+	loginMaxFailures = 5
+	loginLockout     = 30 * time.Second
+)
+
+type loginAttempt struct {
+	count int
+	until time.Time
+}
+
+func loginClientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || host == "" {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// loginBlocked reports whether key is inside an active lockout window.
+func (s *Server) loginBlocked(key string) (time.Duration, bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	a, ok := s.authFails[key]
+	if !ok || a.until.IsZero() {
+		return 0, false
+	}
+	if remain := time.Until(a.until); remain > 0 {
+		return remain, true
+	}
+	delete(s.authFails, key)
+	return 0, false
+}
+
+// recordLoginFailure counts one failed attempt and opens a lockout once the
+// threshold is reached. Expired windows restart from zero.
+func (s *Server) recordLoginFailure(key string) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if s.authFails == nil {
+		s.authFails = make(map[string]loginAttempt)
+	}
+	a := s.authFails[key]
+	if !a.until.IsZero() && !time.Now().Before(a.until) {
+		a = loginAttempt{}
+	}
+	a.count++
+	if a.count >= loginMaxFailures {
+		a.until = time.Now().Add(loginLockout)
+	}
+	s.authFails[key] = a
+	if len(s.authFails) > 4096 {
+		now := time.Now()
+		for k, v := range s.authFails {
+			if !v.until.IsZero() && now.After(v.until) {
+				delete(s.authFails, k)
+			}
+		}
+	}
+}
+
+func (s *Server) clearLoginFailures(key string) {
+	s.authMu.Lock()
+	delete(s.authFails, key)
+	s.authMu.Unlock()
 }

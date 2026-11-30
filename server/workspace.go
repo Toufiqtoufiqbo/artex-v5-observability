@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -25,16 +26,59 @@ const (
 
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
 // dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root.
+// rooted copy collapses any ".." so nothing can climb above the root; symlinks are
+// then resolved so a link pointing outside the workspace cannot escape either.
 func (s *Server) wsResolve(rel string) (string, bool) {
 	base := filepath.Clean(s.m.dir)
 	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
 	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
 	abs := filepath.Clean(filepath.Join(base, clean))
-	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
+	if !wsWithinBase(abs, base) {
+		return "", false
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		realBase = base
+	}
+	realAbs, ok := evalDeepestExisting(abs)
+	if !ok || !wsWithinBase(realAbs, realBase) {
 		return "", false
 	}
 	return abs, true
+}
+
+// wsWithinBase reports whether p is base or lives under it. Windows paths are
+// compared case-insensitively because the filesystem is.
+func wsWithinBase(p, base string) bool {
+	if p == base {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		lp, lb := strings.ToLower(p), strings.ToLower(base)
+		return strings.HasPrefix(lp, lb+string(os.PathSeparator))
+	}
+	return strings.HasPrefix(p, base+string(os.PathSeparator))
+}
+
+// evalDeepestExisting resolves symlinks on the longest existing prefix of abs and
+// re-appends the still-missing remainder lexically (write/mkdir targets may not
+// exist yet). Returns ok=false if no component resolves.
+func evalDeepestExisting(abs string) (string, bool) {
+	cur, rest := abs, ""
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			if rest == "" {
+				return resolved, true
+			}
+			return filepath.Clean(filepath.Join(resolved, rest)), true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
 }
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).

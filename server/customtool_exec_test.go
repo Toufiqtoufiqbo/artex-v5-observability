@@ -18,6 +18,10 @@ import (
 // not blocked by the guard (defect). After the fix it is rejected.
 
 func TestCustomToolCommandNetworkBlockedByGuard(t *testing.T) {
+	// Custom command tools inherit the local-shell opt-in (Gate E3). Open it so
+	// this test reaches the network guard instead of passing vacuously on the
+	// shell gate.
+	t.Setenv("ARTEX_ALLOW_LOCAL_SHELL", "1")
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)

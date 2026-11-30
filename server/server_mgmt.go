@@ -79,7 +79,13 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+// maxJSONBodyBytes caps JSON request bodies to prevent unbounded memory reads.
+const maxJSONBodyBytes = 4 << 20
+
+func decode(r *http.Request, v any) error {
+	// io.LimitReader bounds how much is read; truncated JSON then fails to decode.
+	return json.NewDecoder(io.LimitReader(r.Body, maxJSONBodyBytes)).Decode(v)
+}
 
 // ---------- tasks (delete) ----------
 
@@ -2014,6 +2020,10 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	// Resolve API key: form input > profile stored key.
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" && req.ProfileID != nil {
+		if s.m.pg == nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			apiKey = p.APIKey
 		}
@@ -2025,6 +2035,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	provider := strings.TrimSpace(req.Provider)
+
+	// VIII.4.7 Gate A — the same gate applyLLM and /api/llm/test use. This handler
+	// was the only one that took a caller-supplied URL, dialed it with a bare
+	// transport and attached the STORED profile key to it, which made it a
+	// credential-exfiltrating SSRF (127.0.0.1, RFC1918, cloud metadata: the
+	// response body's first 512 bytes came back to the caller). A destination that
+	// trusted configuration does not name is refused before any connection is
+	// attempted, so the key above can only leave for a host the operator trusts.
+	if _, ok := agent.ProviderPolicyForBaseURL(baseURL); !ok {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "该 BaseURL 未被受信配置授权，已拒绝请求"})
+		return
+	}
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2072,14 +2094,22 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
+	// Build HTTP client with optional proxy. Redirects are NOT followed: a 302 to
+	// an internal address would replay this handler's Authorization header to a
+	// destination the policy above never authorized.
 	transport := &http.Transport{}
 	if p := strings.TrimSpace(req.Proxy); p != "" {
 		if pu, err := url.Parse(p); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
 		}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("model-list probe does not follow redirects")
+		},
+	}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -96,6 +97,16 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		dest := uniqueUploadPath(dir, name)
+		// The destination directory is built from validated components, but the
+		// FINAL name is chosen for uniqueness against the filesystem — so a
+		// symlink planted at that exact name (another upload racing, or an
+		// agent-written artifact) would be followed by os.Create and write
+		// outside the work dir. Re-check the resolved path the same way the
+		// workspace API does.
+		if !s.uploadDestInside(dir, dest) {
+			writeErr(w, 400, "上传目标路径不在允许目录内")
+			return
+		}
 		if err := saveUpload(hdr, dest); err != nil {
 			writeErr(w, 500, "保存失败: "+err.Error())
 			return
@@ -104,6 +115,29 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
+}
+
+// uploadDestInside reports whether dest stays inside dir once symlinks are
+// resolved on the deepest existing component (the same rule wsResolve applies to
+// the workspace API). A destination whose parent chain contains a link pointing
+// outside the work dir is refused: os.Create would follow it.
+func (s *Server) uploadDestInside(dir, dest string) bool {
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		realDir = dir
+	}
+	real, ok := evalDeepestExisting(dest)
+	if !ok {
+		return false
+	}
+	if real == realDir {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		lr, ld := strings.ToLower(real), strings.ToLower(realDir)
+		return strings.HasPrefix(lr, ld+string(os.PathSeparator))
+	}
+	return strings.HasPrefix(real, realDir+string(os.PathSeparator))
 }
 
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,

@@ -456,7 +456,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
 		}
 	}
-	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	// Credentialed (Z2): the recording proxy authenticates its clients, and the
+	// engine's HTTP client picks the credential up from the proxy URL's userinfo.
+	m.enrich = enrich.New(m.assets, m.ProxyAuthAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
@@ -671,6 +673,11 @@ func (m *Manager) syncBrowserMCPProxy() {
 		return // user removed/renamed it — leave it alone
 	}
 
+	// Plain (credential-free) address on purpose: @playwright/mcp forwards this
+	// string to Chromium's --proxy-server, which cannot carry a
+	// Proxy-Authorization header, so this client is served only when the gate
+	// runs with ARTEX_PROXY_AUTH=optional. Note this address is persisted in the
+	// MCP row — it must never contain the per-run proxy credential (Z2).
 	proxy := m.ProxyAddr()  // "" when capture off
 	cert := m.ProxyCACert() // "" when capture off
 
@@ -793,6 +800,23 @@ func (m *Manager) WriteEgressAudit(host string, allowed bool, reason string) {
 func (m *Manager) ProxyAddr() string {
 	if m.traffic != nil && m.TrafficEnabled() {
 		return m.traffic.ProxyAddr()
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.globalProxy
+}
+
+// ProxyAuthAddr is ProxyAddr with the recording proxy's per-run credential
+// embedded (Z2). Give this — and only this — to HTTP clients and subprocesses
+// that talk to the proxy (Go's http.Transport reads Proxy-Authorization from the
+// userinfo; curl/python/node read it from HTTP_PROXY). Never log it, never put it
+// in a prompt or an API response, never persist it.
+//
+// When traffic capture is off there is no gate and no secret: this equals
+// ProxyAddr (the operator's global proxy authenticates itself).
+func (m *Manager) ProxyAuthAddr() string {
+	if m.traffic != nil && m.TrafficEnabled() {
+		return m.traffic.ProxyAuthAddr()
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()

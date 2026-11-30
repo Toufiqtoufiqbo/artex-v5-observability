@@ -52,6 +52,10 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
+	// authMu guards the per-client login failure window (brute-force floor).
+	authMu    sync.Mutex
+	authFails map[string]loginAttempt
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -465,7 +469,9 @@ func providerPolicyForProfile(baseURL string) (agent.ProviderEgressPolicy, bool)
 func (s *Server) syncCaptureProxy() {
 	addr, ca := "", ""
 	if s.m.TrafficEnabled() {
-		addr, ca = s.m.ProxyAddr(), s.m.ProxyCACert()
+		// Credentialed form (Z2): the recording proxy authenticates its clients,
+		// and Go's transport turns the userinfo into Proxy-Authorization.
+		addr, ca = s.m.ProxyAuthAddr(), s.m.ProxyCACert()
 	}
 	if err := agent.SetCaptureProxy(addr, ca); err != nil {
 		log.Printf("[evidence] capture proxy wiring skipped: %v", err)
@@ -525,7 +531,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. 对话始终用激活配置。
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
-	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyAuthAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
@@ -671,7 +677,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
-	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyAuthAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
@@ -1001,10 +1007,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // 兜底审批累计 token 用量
 
-	// /api/* goes through CORS + JWT; everything else is served by the embedded
+
+// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	//
+	// limitBody runs inside requireAuth so only an authenticated request pays for
+	// it: every API body gets an http.MaxBytesReader unless the route manages its
+	// own (larger) limit for file uploads. Per-handler `decode()` calls already
+	// did this — this middleware covers the handlers that were missed, so a
+	// single multi-gigabyte JSON body can no longer OOM the process.
+	api := cors(s.requireAuth(limitBodyRoutes(mux)))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
@@ -1025,6 +1038,12 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		c, _ := tr.Count()
 		out["traffic"] = c
 		out["traffic_enabled"] = true
+	}
+	// s.m.pg(w) exists for exactly this case: with the data source unavailable a
+	// dashboard endpoint must answer 503, not panic on the nil store.
+	if s.m.PG() == nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
 	}
 	if counts, err := s.m.Assets().CountsByType(); err == nil {
 		total := 0
@@ -1108,6 +1127,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		active = t.ID
 	}
 	list := s.m.List()
+	if s.m.PG() == nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
 	metrics, _ := s.m.PG().TaskListMetricsAll()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, len(list))
@@ -3174,8 +3197,18 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// so the client reconnects and retries from its last id (broadcast is lossy — the
 	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
 	// the id<=since skip below drops any that this replay already covered.
-	const replayBatch = 500
-	for {
+	//
+	// Bounded: the loop used to end only on a SHORT page, so a request with
+	// since=0 on a busy task could hold this goroutine — and the write — for the
+	// whole table. It now replays at most maxReplayBatches full batches and then
+	// closes; the client reconnects from the last id it got and continues, so the
+	// total work is the same but no single request monopolizes the handler.
+	const (
+		replayBatch    = 500
+		maxReplayBatch = 20 // 10k rows per connect, then reconnect for more
+	)
+	caughtUp := false
+	for batch := 0; batch < maxReplayBatch && !caughtUp; batch++ {
 		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
 		if err != nil {
 			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
@@ -3188,10 +3221,17 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			since = cursor
 		}
 		if len(items) < replayBatch {
-			break
+			caughtUp = true
 		}
 	}
 	flusher.Flush()
+	if !caughtUp {
+		// Replay budget spent: close so the client resumes from its last id
+		// instead of this handler streaming an unbounded history in one
+		// connection (the rest arrives on reconnect).
+		log.Printf("[activity/stream] task=%s replay budget spent at id=%d; closing for reconnect", t.ID, since)
+		return
+	}
 
 	ctx := r.Context()
 	ping := time.NewTicker(20 * time.Second)

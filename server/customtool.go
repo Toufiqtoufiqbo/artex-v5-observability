@@ -9,11 +9,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -66,6 +70,15 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
 		return
 	}
+	if req.Kind == "command" {
+		var ce commandExec
+		if err := json.Unmarshal(req.Exec, &ce); err == nil {
+			if err := validateCommandTemplate(ce.Command); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+	}
 	if exist, _ := pg.GetTool(req.Key); exist != nil {
 		writeErr(w, 409, "该 key 已存在(内置或自定义工具)")
 		return
@@ -107,6 +120,15 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
 		return
+	}
+	if req.Kind == "command" {
+		var ce commandExec
+		if err := json.Unmarshal(req.Exec, &ce); err == nil {
+			if err := validateCommandTemplate(ce.Command); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
 	}
 	if err := pg.UpdateCustomTool(&db.Tool{
 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
@@ -313,7 +335,9 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 		case "script":
 			return s.runScriptTool(ctx, key, execRaw, params, tc)
 		case "http":
-			return s.runHTTPTool(ctx, execRaw, params, tc)
+			// Agent-facing path: never let an LLM-parameterised URL reach
+			// loopback, RFC1918 or cloud-metadata endpoints (SSRF).
+			return s.runHTTPToolWith(ctx, execRaw, params, tc, httpToolOptions{maxBody: 1 << 20, blockInternal: true})
 		default:
 			return actool.Errorf("未知自定义工具类型: " + kind), nil
 		}
@@ -368,7 +392,15 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 	if strings.TrimSpace(spec.Command) == "" {
 		return actool.Errorf("command 为空"), nil
 	}
-	cmd := renderTemplate(spec.Command, params, shellQuote)
+	// Gate E3: a custom command tool is a shell, so it inherits the same
+	// operator opt-in as Bash. Without ARTEX_ALLOW_LOCAL_SHELL=1 it never runs.
+	if !agent.LocalShellAllowed() {
+		return actool.Errorf("blocked: custom command tools require ARTEX_ALLOW_LOCAL_SHELL=1"), nil
+	}
+	if err := validateCommandTemplate(spec.Command); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	cmd := renderTemplate(spec.Command, params, shellQuoteForPlatform)
 	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
 	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
@@ -390,6 +422,11 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code 为空"), nil
+	}
+	// Gate E3: script tools execute arbitrary Python; require the same explicit
+	// operator opt-in as a local shell.
+	if !agent.LocalShellAllowed() {
+		return actool.Errorf("blocked: custom script tools require ARTEX_ALLOW_LOCAL_SHELL=1"), nil
 	}
 	interp := s.pythonInterpreter()
 	if interp == "" {
@@ -434,8 +471,8 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	defer cancel()
 	c := exec.CommandContext(runCtx, interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // 会话代理 env
-	for k, v := range params {                  // 标量参数镜像成 TOOL_<NAME>
+	c.Env = append(scriptChildEnv(), sessionEnv...) // runtime env only, never secrets
+	for k, v := range params {                      // 标量参数镜像成 TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
 			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
@@ -461,6 +498,10 @@ type httpToolOptions struct {
 	maxBody       int
 	sanitizeBody  bool
 	genericErrors bool
+	// blockInternal refuses private/loopback/link-local/metadata destinations
+	// (literal or DNS-resolved). Set on the agent-facing path; the operator
+	// dry-run keeps using its explicit allowlist instead.
+	blockInternal bool
 }
 
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
@@ -483,6 +524,11 @@ func (s *Server) runHTTPToolWith(ctx context.Context, execRaw json.RawMessage, p
 			return actool.Errorf("请求目标未被允许"), nil
 		}
 	}
+	if opts.blockInternal {
+		if err := checkCustomToolHTTPRuntimeTarget(ctx, rawURL); err != nil {
+			return actool.Errorf("请求目标未被允许"), nil
+		}
+	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
 		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
@@ -500,8 +546,18 @@ func (s *Server) runHTTPToolWith(ctx context.Context, execRaw json.RawMessage, p
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
+	if opts.blockInternal {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return checkCustomToolHTTPRuntimeTarget(req.Context(), req.URL.String())
+		}
+	}
 	if tr := s.httpProxyTransport(spec); tr != nil {
 		client.Transport = tr
+	} else if opts.blockInternal {
+		client.Transport = newGuardedHTTPTransport()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -531,12 +587,20 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
-		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
+		// ProxyAuthAddr (Z2) already carries the credential go-mitmproxy's gate
+		// requires; Manager.ProxyAddr returns a full URL, so never prefix another
+		// scheme onto it (that produced "http://http://host:port").
+		if addr := s.m.ProxyAuthAddr(); addr != "" {
+			proxyStr = addr
 			caFile = s.m.ProxyCACert()
 		}
 	}
-	if proxyStr == "" {
+	// Operators may write the proxy config either way ("host:port" or
+	// "http://host:port"); normalize so http.ProxyURL never sees a bare host.
+	if !strings.Contains(proxyStr, "://") {
+		proxyStr = "http://" + proxyStr
+	}
+	if proxyStr == "http://" {
 		return nil
 	}
 	pu, err := url.Parse(proxyStr)
@@ -559,8 +623,172 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 
 func identity(s string) string { return s }
 
-// shellQuote single-quotes a value for safe shell interpolation.
+// shellQuote single-quotes a value for POSIX shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// shellQuoteForPlatform quotes a value for the shell this process will spawn
+// (norma uses PowerShell on Windows, bash elsewhere). Inventory:
+//   - POSIX: close, escaped quote, reopen → '\''
+//   - PowerShell: single quotes are escaped by doubling them → ''
+//
+// Using the POSIX form on PowerShell is an injection: `x'; whoami; '` escapes.
+func shellQuoteForPlatform(s string) string {
+	if runtime.GOOS == "windows" {
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	return shellQuote(s)
+}
+
+var commandPlaceholderRe = regexp.MustCompile(`\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+// validateCommandTemplate rejects placeholders that sit inside a quoted region.
+// The value is quoted for the shell, then embedded in the template's own quotes;
+// an attacker-controlled value can therefore terminate the surrounding quote
+// and inject statements. Bare (unquoted) placeholders are safe.
+func validateCommandTemplate(tmpl string) error {
+	var quote byte
+	for i := 0; i < len(tmpl); i++ {
+		c := tmpl[i]
+		switch {
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		case quote != 0 && c == quote:
+			quote = 0
+		case c == '{' && quote != 0:
+			if loc := commandPlaceholderRe.FindStringIndex(tmpl[i:]); loc != nil && loc[0] == 0 {
+				return fmt.Errorf("命令模板中的占位符不得位于引号内")
+			}
+		}
+	}
+	return nil
+}
+
+// sensitiveEnvKey reports whether an environment variable may carry a
+// credential. Script tools are LLM-invoked; their child must not inherit the
+// server's provider keys, DB DSN or admin secrets.
+func sensitiveEnvKey(k string) bool {
+	u := strings.ToUpper(k)
+	for _, p := range []string{"ARTEX_", "NVAPI_", "AWS_", "AZURE_", "GCP_", "GOOGLE_",
+		"OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "TAVILY_", "BRAVE_", "GITHUB_", "GITLAB_"} {
+		if strings.HasPrefix(u, p) {
+			return true
+		}
+	}
+	if u == "PGPASSWORD" || u == "DATABASE_URL" || u == "REDIS_URL" || u == "MONGODB_URI" {
+		return true
+	}
+	for _, s := range []string{"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "APIKEY"} {
+		if strings.Contains(u, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// scriptChildEnv keeps only the runtime essentials so a script can start an
+// interpreter and write temp files, without seeing the parent's secrets.
+func scriptChildEnv() []string {
+	allow := map[string]bool{
+		"PATH": true, "PATHEXT": true, "HOME": true, "USERPROFILE": true,
+		"HOMEDRIVE": true, "HOMEPATH": true, "USERNAME": true, "USER": true, "LOGNAME": true,
+		"SHELL": true, "COMSPEC": true, "SYSTEMROOT": true, "WINDIR": true,
+		"TEMP": true, "TMP": true, "TMPDIR": true, "APPDATA": true, "LOCALAPPDATA": true,
+		"PROGRAMDATA": true, "PROGRAMFILES": true, "PROGRAMFILES(X86)": true,
+		"SYSTEMDRIVE": true, "NUMBER_OF_PROCESSORS": true, "PROCESSOR_ARCHITECTURE": true,
+		"LANG": true, "LANGUAGE": true, "TZ": true, "PWD": true,
+		"PYTHONPATH": true, "PYTHONHOME": true, "PYTHONIOENCODING": true,
+		"VIRTUAL_ENV": true, "CONDA_PREFIX": true,
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "REQUESTS_CA_BUNDLE": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+		"http_proxy": true, "https_proxy": true, "no_proxy": true,
+		"ALL_PROXY": true, "all_proxy": true,
+	}
+	out := make([]string, 0, 32)
+	for _, kv := range os.Environ() {
+		k := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			k = kv[:i]
+		}
+		lookup := k
+		if runtime.GOOS == "windows" {
+			lookup = strings.ToUpper(k) // Windows env names are case-insensitive
+		}
+		if allow[lookup] || strings.HasPrefix(lookup, "LC_") || strings.HasPrefix(lookup, "PYTHON") {
+			if !sensitiveEnvKey(k) {
+				out = append(out, kv)
+			}
+		}
+	}
+	return out
+}
+
+var errCustomToolTargetBlocked = fmt.Errorf("target address is not allowed")
+
+// resolveAllowedHTTPIP resolves host and refuses the whole answer set if any
+// address is private/loopback/link-local/metadata (mixed answers are a rebinding
+// signal). A literal IP is checked directly. Returns the pinned address.
+func resolveAllowedHTTPIP(ctx context.Context, host string) (string, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if policyIPForbidden(ip) {
+			return "", errCustomToolTargetBlocked
+		}
+		return ip.Unmap().String(), nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(rctx, host)
+	if err != nil {
+		return "", err
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("no addresses for host")
+	}
+	chosen := ""
+	for _, a := range addrs {
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok || policyIPForbidden(ip) {
+			return "", errCustomToolTargetBlocked
+		}
+		if chosen == "" {
+			chosen = ip.Unmap().String()
+		}
+	}
+	return chosen, nil
+}
+
+// checkCustomToolHTTPRuntimeTarget validates an agent-supplied URL before any
+// request bytes go out: http(s) only, no userinfo, and no internal destination.
+func checkCustomToolHTTPRuntimeTarget(ctx context.Context, rawURL string) error {
+	host, _, _, err := policyHostParts(rawURL)
+	if err != nil || policyHostForbidden(host) {
+		return errCustomToolTargetBlocked
+	}
+	_, err = resolveAllowedHTTPIP(ctx, host)
+	return err
+}
+
+// newGuardedHTTPTransport dials only the pre-resolved, allowed address, so a
+// DNS answer cannot change between the check and the connect (no rebinding).
+func newGuardedHTTPTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			ip, err := resolveAllowedHTTPIP(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			d := &net.Dialer{Timeout: 10 * time.Second}
+			return d.DialContext(ctx, network, net.JoinHostPort(ip, port))
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     false,
+	}
+}
 
 // renderTemplate replaces {name} placeholders with each param's rendered value.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {

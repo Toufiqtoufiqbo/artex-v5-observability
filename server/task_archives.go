@@ -435,9 +435,26 @@ func validateArchivePath(dataDir, candidate string) error {
 	return nil
 }
 
+// queryIntDefault parses a positive-int query parameter. It returns def when the
+// value is absent, non-numeric, non-positive or out of int range — and caps it at
+// max. Two distinct traps this closes: strconv.Atoi reports ErrRange by returning
+// MaxInt (NOT 0), so ?page=9223372036854775807 used to slip through, and MaxInt64
+// itself is a *valid* int on 64-bit, so even a successful parse could deliver a
+// billion-row OFFSET. A clamped page just shows the last page instead.
+func queryIntDefault(raw string, def, max int) int {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v <= 0 {
+		return def
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
 func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+	page := queryIntDefault(r.URL.Query().Get("page"), 1, 1_000_000)
+	size := queryIntDefault(r.URL.Query().Get("size"), 50, 200)
 	result, err := s.m.pg.ListTaskArchives(r.URL.Query().Get("q"), r.URL.Query().Get("state"), page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())

@@ -170,6 +170,12 @@ func (s *Server) applyEvidenceValidity(ctx context.Context, f *db.DBFinding, dto
 	case v.State == evidence.EvidenceInvalid:
 		dto.CurrentVerification = "invalid"
 		log.Printf("[evidence-integrity] finding=%d state=invalid bindings=%v detail=%s", f.ID, v.InvalidBindingIDs, v.Detail)
+	case v.State == evidence.EvidenceNoEvidence || v.Bindings == 0:
+		// "verified" is a claim about an artifact: no bound traffic means the
+		// finding rests on its own text, however polished. Report bookkeeping
+		// (evidence_version == report_version) only says the numbers agree.
+		dto.CurrentVerification = "unverified"
+		log.Printf("[evidence-integrity] finding=%d claims agreement with zero bound evidence; reported as unverified", f.ID)
 	case f.Report == "":
 		dto.CurrentVerification = "unverified"
 	case f.EvidenceVersion != f.ReportEvidenceVersion:

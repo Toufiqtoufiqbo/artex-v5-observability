@@ -16,6 +16,10 @@ import (
 // spec. A command payload that would create a marker file is ignored unless a
 // matching saved custom tool is referenced by key.
 func TestCustomToolTestRequiresSavedTool(t *testing.T) {
+	// The feature under test is "unsaved exec specs are ignored", so the
+	// local-shell opt-in (Gate E3) must be open; otherwise the saved-tool case
+	// is refused by the shell gate before reaching the behavior under test.
+	t.Setenv("ARTEX_ALLOW_LOCAL_SHELL", "1")
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
