@@ -1565,7 +1565,10 @@ func skillRelPath(file string) (string, string) {
 	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", "invalid path"
 	}
-	return clean, ""
+	// Return slash-normalized paths. On Windows filepath.Clean rewrites '/' to
+	// the OS separator '\', but a skill-relative path must stay platform-neutral
+	// (and '\' is a blocked character); callers and skill files expect '/'.
+	return filepath.ToSlash(clean), ""
 }
 
 // walkSkillFiles returns all files under root (relative to root), sorted,
