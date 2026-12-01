@@ -155,6 +155,58 @@ func TestSSTIRealEvaluationConfirms(t *testing.T) {
 	}
 }
 
+// --- path_traversal: a target-specific sentinel must confirm, an echo must not ---
+
+func TestTraversalSentinelConfirms(t *testing.T) {
+	// A fixture that serves its own canary instead of /etc/passwd used to be a
+	// false negative: the oracle only knew system-file signatures.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("file")
+		if strings.Contains(name, "..") {
+			fmt.Fprint(w, "LAB_TRAVERSAL_SENTINEL_7F3A9C\n")
+			return
+		}
+		fmt.Fprint(w, "safe file: "+name)
+	}))
+	defer srv.Close()
+
+	out := runOracle(t, "path_traversal", srv.URL+"/file", "", "file")
+	if !strings.Contains(out, "VERDICT: CONFIRMED") {
+		t.Fatalf("a reproducible sentinel leak must confirm: %s", out)
+	}
+	if !strings.Contains(out, "leak_marker:LAB_TRAVERSAL_SENTINEL_7F3A9C") {
+		t.Fatalf("the sentinel should be named in the evidence: %s", out)
+	}
+}
+
+func TestTraversalEchoDoesNotConfirm(t *testing.T) {
+	// The endpoint reflects the parameter. The body carries the payload, so the
+	// path was not dereferenced and this is not a leak.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "serving: "+r.URL.Query().Get("file"))
+	}))
+	defer srv.Close()
+
+	out := runOracle(t, "path_traversal", srv.URL+"/file", "", "file")
+	if strings.Contains(out, "VERDICT: CONFIRMED") {
+		t.Fatalf("an echoed payload must not confirm traversal: %s", out)
+	}
+}
+
+func TestTraversalStaticTokenDoesNotConfirm(t *testing.T) {
+	// A page that always renders an API_TOKEN-like banner must not confirm: the
+	// marker is present for the benign baseline too.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "welcome API_TOKEN_ABC123")
+	}))
+	defer srv.Close()
+
+	out := runOracle(t, "path_traversal", srv.URL+"/file", "", "file")
+	if strings.Contains(out, "VERDICT: CONFIRMED") {
+		t.Fatalf("a static page token must not confirm traversal: %s", out)
+	}
+}
+
 // --- xss_stored: a non-HTML read-back must not confirm ---
 
 func TestXSSStoredNonHTMLReadBackDoesNotConfirm(t *testing.T) {

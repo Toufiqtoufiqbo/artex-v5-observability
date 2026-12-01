@@ -61,6 +61,84 @@ func TestIdorDiffSame(t *testing.T) {
 	}
 }
 
+// TestIdorDiffUnauthenticatedConfirms: with no credential, two distinct
+// account objects that each echo their own id are a cross-object read. The
+// credential-free control repeat must return the same body.
+func TestIdorDiffUnauthenticatedConfirms(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("id") {
+		case "1":
+			fmt.Fprint(w, `{"id":1,"user":"alice","email":"alice@lab.local","role":"user"}`)
+		case "2":
+			fmt.Fprint(w, `{"id":2,"user":"root","email":"root@lab.local","role":"admin","api_key":"LAB_IDOR_KEY"}`)
+		default:
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"error":"no such account"}`)
+		}
+	}))
+	defer srv.Close()
+	seedLoopbackScope(t, srv.URL)
+
+	raw, _ := json.Marshal(map[string]any{"url": srv.URL + "/api/account", "param": "id", "id_range": "1-3"})
+	res, err := newIdorDiffTool().Call(context.Background(), raw, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("call: err=%v out=%s", err, res.Flatten())
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, "VERDICT: CONFIRMED") {
+		t.Fatalf("an unauthenticated cross-object read must confirm:\n%s", out)
+	}
+}
+
+func TestIdorDiffAuthenticatedDoesNotConfirm(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(401)
+			return
+		}
+		fmt.Fprintf(w, `{"id":%s,"user":"u%s","email":"u%s@lab.local","role":"user"}`, id, id, id)
+	}))
+	defer srv.Close()
+	seedLoopbackScope(t, srv.URL)
+
+	raw, _ := json.Marshal(map[string]any{
+		"url": srv.URL + "/api/account", "param": "id", "id_range": "1-2",
+		"headers": map[string]string{"Authorization": "Bearer test"},
+	})
+	res, err := newIdorDiffTool().Call(context.Background(), raw, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("call: err=%v out=%s", err, res.Flatten())
+	}
+	out := res.Flatten()
+	if strings.Contains(out, "VERDICT: CONFIRMED") {
+		t.Fatalf("a credentialed comparison must stay unconfirmed:\n%s", out)
+	}
+	if !strings.Contains(out, "supplied credentials") {
+		t.Fatalf("verdict should explain the credentialed context:\n%s", out)
+	}
+}
+
+func TestIdorDiffNoIDEchoDoesNotConfirm(t *testing.T) {
+	// Distinct bodies are not enough: without a field that ties the body to the
+	// requested id, object ownership is unproven.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"name":"object-%s"}`, r.URL.Query().Get("id"))
+	}))
+	defer srv.Close()
+	seedLoopbackScope(t, srv.URL)
+
+	raw, _ := json.Marshal(map[string]any{"url": srv.URL + "/api/thing", "param": "id", "id_range": "1-2"})
+	res, err := newIdorDiffTool().Call(context.Background(), raw, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("call: err=%v out=%s", err, res.Flatten())
+	}
+	out := res.Flatten()
+	if strings.Contains(out, "VERDICT: CONFIRMED") {
+		t.Fatalf("a body without an id echo must not confirm:\n%s", out)
+	}
+}
+
 // TestFuzz: standard SQLi payload set against a server with distinct responses
 // per payload → tool should list distinct (status,len,fp) groups.
 func TestFuzz(t *testing.T) {

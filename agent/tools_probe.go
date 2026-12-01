@@ -104,7 +104,7 @@ func newProbeTool() actool.CoreTool {
 			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal"},
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
-				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak.",
+				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -543,35 +543,91 @@ func oracleSSTI(ctx context.Context, t probeTarget) (actool.Result, error) {
 	return actool.Text(b.String()), nil
 }
 
+// traversalLeakMarkerRe matches an application-specific canary that a traversal
+// fixture returns to prove the read reached a file it should not. Testing only
+// for /etc/passwd and win.ini missed real fixtures that serve their own
+// sentinel (e.g. LAB_TRAVERSAL_SENTINEL_7F3A9C) instead of a system file. The
+// marker must also be absent from a benign baseline, so a static banner token
+// cannot confirm.
+var traversalLeakMarkerRe = regexp.MustCompile(`[A-Z][A-Z0-9_]*(?:SENTINEL|CANARY|FLAG|SECRET|TOKEN|PASSWORD|API_KEY)[A-Z0-9_]*`)
+
+// fileSignature labels a body that is a well-known file whose disclosure proves
+// traversal, independent of the target's own marker scheme.
+func fileSignature(body string) string {
+	switch {
+	case strings.Contains(body, "root:x:0:0"):
+		return "unix_passwd"
+	case strings.Contains(body, "[fonts]") || strings.Contains(body, "[extensions]"):
+		return "windows_ini"
+	case strings.Contains(body, "-----BEGIN ") && strings.Contains(body, "PRIVATE KEY-----"):
+		return "private_key"
+	case strings.Contains(body, "aws_secret_access_key"):
+		return "aws_secret"
+	}
+	return ""
+}
+
+// traversalDifferential reports whether a traversal response is a stable,
+// reproducible leak that differs from the benign baseline and carries a canary
+// absent from it. The request is repeated so a random token or per-request
+// nonce cannot pass, and an echoed payload is rejected because the path was not
+// dereferenced.
+func traversalDifferential(ctx context.Context, t probeTarget, payload, baseBody string, base, first observation) (bool, string) {
+	if first.Status < 200 || first.Status >= 300 || len(first.Body) == 0 {
+		return false, ""
+	}
+	body := string(first.Body)
+	if strings.Contains(body, payload) {
+		return false, "" // the payload came back verbatim: echoed, not opened
+	}
+	if base.Status == first.Status && normBody(body) == normBody(baseBody) {
+		return false, "" // identical to a benign name: nothing was traversed
+	}
+	marker := traversalLeakMarkerRe.FindString(body)
+	if marker == "" || strings.Contains(baseBody, marker) {
+		return false, "" // no canary, or it is a static page token
+	}
+	again := runOne(ctx, t, payload)
+	if again.Status != first.Status || again.FP != first.FP {
+		return false, "" // not reproducible across repeats
+	}
+	return true, marker
+}
+
 func oracleTraversal(ctx context.Context, t probeTarget) (actool.Result, error) {
 	payloads := []string{
 		"../../../../../../etc/passwd",
 		"..\\..\\..\\..\\..\\..\\windows\\win.ini",
 	}
+	// A benign name establishes what the endpoint returns for ordinary input.
+	// Anything identical to it is not a leak, no matter how unusual it looks.
+	base := runOne(ctx, t, "artex-baseline")
+	baseBody := string(base.Body)
 	var b strings.Builder
 	fmt.Fprintf(&b, "oracle=path_traversal param=%s\n", t.Param)
+	fmt.Fprintf(&b, "baseline(artex-baseline): status=%d len=%d fp=%s\n", base.Status, base.Len, base.FP)
 	confirmed := false
 	for _, p := range payloads {
 		o := runOne(ctx, t, p)
 		full := string(o.Body)
-		hit := ""
-		if strings.Contains(full, "root:x:0:0") {
-			hit = "unix_passwd"
-		} else if strings.Contains(full, "[fonts]") || strings.Contains(full, "[extensions]") {
-			hit = "windows_ini"
+		how := fileSignature(full)
+		if how == "" {
+			if ok, marker := traversalDifferential(ctx, t, p, baseBody, base, o); ok {
+				how = "leak_marker:" + marker
+			}
 		}
-		if hit != "" {
+		if how != "" {
 			confirmed = true
 		}
-		fmt.Fprintf(&b, "payload=%-40s status=%d len=%d signature=%s\n", p, o.Status, o.Len, orNone(hit))
-		if hit != "" {
-			fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%s leaked %s\n", t.Method, t.URL, t.Param, p, hit)
+		fmt.Fprintf(&b, "payload=%-40s status=%d len=%d signature=%s\n", p, o.Status, o.Len, orNone(how))
+		if how != "" {
+			fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%s leaked %s\n", t.Method, t.URL, t.Param, p, how)
 		}
 	}
 	if confirmed {
-		fmt.Fprintf(&b, "VERDICT: CONFIRMED — a file-system signature was returned.\n")
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — a file-system signature or a reproducible leak marker was returned.\n")
 	} else {
-		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no file signature observed.\n")
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no file signature or reproducible leak marker observed.\n")
 	}
 	return actool.Text(b.String()), nil
 }
@@ -785,14 +841,14 @@ func runCrawl(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 	}
 
 	out := map[string]any{
-		"start":         start.String(),
-		"host":          start.Host,
-		"fetched":       len(pages),
-		"pages":         pages,
-		"links":         linkList,
-		"forms":         formList,
-		"js_paths":      jsList,
-		"params":        params,
+		"start":          start.String(),
+		"host":           start.Host,
+		"fetched":        len(pages),
+		"pages":          pages,
+		"links":          linkList,
+		"forms":          formList,
+		"js_paths":       jsList,
+		"params":         params,
 		"classification": classification,
 		"confidence":     confidence,
 	}

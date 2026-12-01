@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -23,17 +24,17 @@ import (
 // محدّودة بالأهداف المصرح بها.
 func newIdorDiffTool() actool.CoreTool {
 	schema := obj(map[string]any{
-		"url": str("Absolute endpoint containing the object id (e.g. http://127.0.0.1:3002/api/Users/{ID}). {ID} is replaced with each id. If {ID} is absent, pass param to locate it."),
-		"param":     str("If the id is a query parameter: e.g. /api/users?user_id={ID} → set param to user_id (and {ID} appears as the value). If {ID} is in the URL path, param is optional."),
-		"method":    map[string]any{"type": "string", "enum": []string{"GET", "POST"}, "description": "Default GET."},
-		"id_range":  map[string]any{"type": "string", "description": "\"start-end\" inclusive (default \"1-6\"), or a comma-separated list like \"1,2,3,10,42\". Cap at 20 ids."},
-		"params":    map[string]any{"type": "object", "description": "Extra constant parameters to keep constant across all requests.", "additionalProperties": map[string]any{"type": "string"}},
-		"headers":   map[string]any{"type": "object", "description": "Extra request headers.", "additionalProperties": map[string]any{"type": "string"}},
+		"url":        str("Absolute endpoint containing the object id (e.g. http://127.0.0.1:3002/api/Users/{ID}). {ID} is replaced with each id. If {ID} is absent, pass param to locate it."),
+		"param":      str("If the id is a query parameter: e.g. /api/users?user_id={ID} → set param to user_id (and {ID} appears as the value). If {ID} is in the URL path, param is optional."),
+		"method":     map[string]any{"type": "string", "enum": []string{"GET", "POST"}, "description": "Default GET."},
+		"id_range":   map[string]any{"type": "string", "description": "\"start-end\" inclusive (default \"1-6\"), or a comma-separated list like \"1,2,3,10,42\". Cap at 20 ids."},
+		"params":     map[string]any{"type": "object", "description": "Extra constant parameters to keep constant across all requests.", "additionalProperties": map[string]any{"type": "string"}},
+		"headers":    map[string]any{"type": "object", "description": "Extra request headers.", "additionalProperties": map[string]any{"type": "string"}},
 		"timeout_ms": intp("Per-request timeout in ms (default 15000)."),
-		"insecure":  map[string]any{"type": "boolean", "description": "Skip TLS verification."},
+		"insecure":   map[string]any{"type": "boolean", "description": "Skip TLS verification."},
 	}, "url")
 
-	desc := "Differential IDOR oracle: measure how the response changes across object ids. Returns the baseline response and a table of (id → status, len, fingerprint, snippet) so you can see which ids return different objects. Use it after authenticating — the questions it answers: which ids exist and what does each return. It confirms nothing by itself; use the measurements to draw the IDOR conclusion against the session."
+	desc := "Differential IDOR oracle: measure how the response changes across object ids and return a computed verdict. Returns a table of (id → status, len, fingerprint, snippet) so you see which ids return different objects. When the call carries no credential (no auth header, no session cookie) and two or more ids return distinct 200 bodies that each echo their own id with account-level fields, it emits CONFIRMED for an unauthenticated cross-object read. Otherwise it stays a measurement: compare the session's own object id against the rows."
 	return writeTool("IdorDiff", desc, schema, runIdorDiff)
 }
 
@@ -43,6 +44,67 @@ type idorRow struct {
 	Len     int
 	FP      string
 	Snippet string
+	Body    []byte
+}
+
+// idorSensitiveFieldRe flags object bodies that carry account-level data. A
+// distinct response per id is not by itself IDOR (a public catalog differs per
+// id); reading fields like these is the condition worth confirming.
+var idorSensitiveFieldRe = regexp.MustCompile(`(?i)"(api[_-]?key|password|passwd|secret|token|role|email|ssn|phone|address|credit[_-]?card)"\s*:`)
+
+// idorAuthHeader reports whether the caller supplied any credential that makes
+// this an authenticated comparison.
+func idorAuthHeader(h map[string]string) bool {
+	for k := range h {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "authorization", "cookie", "x-api-key", "x-auth-token", "proxy-authorization":
+			return true
+		}
+	}
+	return false
+}
+
+// idorEchoesID reports whether body identifies the object it was requested for.
+// The trailing boundary keeps id "1" from matching "10"/"100".
+func idorEchoesID(body, id string) bool {
+	re := regexp.MustCompile(`(?i)"?(id|user|user_id|uid|account|account_id|object_id|owner_id)"?\s*[:=]\s*"?` + regexp.QuoteMeta(id) + `\b`)
+	return re.MatchString(body)
+}
+
+// unauthenticatedObjectRead confirms a cross-object read only when the evidence
+// is strong: at least two distinct 200 bodies, each echoing the id it was asked
+// for, and at least one carrying account-level fields. Otherwise it declines
+// with the reason.
+func unauthenticatedObjectRead(rows []idorRow) (bool, string) {
+	byFP := map[string]idorRow{}
+	for _, r := range rows {
+		if r.Status != 200 {
+			continue
+		}
+		if _, ok := byFP[r.FP]; !ok {
+			byFP[r.FP] = r
+		}
+	}
+	if len(byFP) < 2 {
+		return false, "fewer than two distinct 200 responses; no cross-object read observed"
+	}
+	sensitive := ""
+	reads := 0
+	for _, r := range byFP {
+		if !idorEchoesID(string(r.Body), r.ID) {
+			return false, "a distinct 200 response does not echo the requested id, so object ownership is unproven"
+		}
+		reads++
+		if sensitive == "" {
+			if m := idorSensitiveFieldRe.FindStringSubmatch(string(r.Body)); len(m) == 2 {
+				sensitive = strings.ToLower(m[1])
+			}
+		}
+	}
+	if sensitive == "" {
+		return false, "distinct objects were returned, but none carried account-level fields"
+	}
+	return true, fmt.Sprintf("%d distinct objects, account-level field %q", reads, sensitive)
 }
 
 func runIdorDiff(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -71,20 +133,25 @@ func runIdorDiff(ctx context.Context, in json.RawMessage) (actool.Result, error)
 		return actool.Errorf("IdorDiff: " + err.Error()), nil
 	}
 
-	rows := make([]idorRow, 0, len(ids))
-	for _, id := range ids {
+	urlForID := func(id string) string {
 		u := a.URL
 		if strings.Contains(u, "{ID}") {
-			u = strings.ReplaceAll(u, "{ID}", id)
-		} else if strings.TrimSpace(a.Param) != "" {
+			return strings.ReplaceAll(u, "{ID}", id)
+		}
+		if strings.TrimSpace(a.Param) != "" {
 			if qu, err := injectQuery(u, a.Param, id); err == nil {
-				u = qu
+				return qu
 			}
 		}
-		c := httpCall{Method: method, URL: u, Headers: a.Headers, Timeout: time.Duration(a.TimeoutMS) * time.Millisecond, Insecure: a.Insecure}
-		if c.Timeout <= 0 {
-			c.Timeout = 15 * time.Second
-		}
+		return u
+	}
+	timeout := time.Duration(a.TimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	rows := make([]idorRow, 0, len(ids))
+	for _, id := range ids {
+		c := httpCall{Method: method, URL: urlForID(id), Headers: a.Headers, Timeout: timeout, Insecure: a.Insecure}
 		res, err := doHTTP(ctx, c)
 		o := observation{Status: 0}
 		if res != nil {
@@ -92,7 +159,7 @@ func runIdorDiff(ctx context.Context, in json.RawMessage) (actool.Result, error)
 		} else if err != nil {
 			o.Snippet = err.Error()
 		}
-		rows = append(rows, idorRow{ID: id, Status: o.Status, Len: o.Len, FP: o.FP, Snippet: o.Snippet})
+		rows = append(rows, idorRow{ID: id, Status: o.Status, Len: o.Len, FP: o.FP, Snippet: o.Snippet, Body: o.Body})
 	}
 
 	var b strings.Builder
@@ -120,7 +187,43 @@ func runIdorDiff(ctx context.Context, in json.RawMessage) (actool.Result, error)
 		r := repr[fp]
 		fmt.Fprintf(&b, " response#%d fingerprint=%s ids=[%s] status=%d len=%d snippet=%s\n", i, fp, strings.Join(rs, ","), r.Status, r.Len, r.Snippet)
 	}
-	b.WriteString("\nMeasurement: ids with different fingerprints ARE different objects. The IDOR verdict requires that the authenticated session should be reading one of them — verify by comparing the session's identity against the responses (e.g. request /api/Users/{session_id}).\n")
+	b.WriteString("\nMeasurement: ids with different fingerprints ARE different objects.\n")
+
+	// Verdict. An authenticated comparison stays a measurement: only the caller
+	// knows which object the session owns. To call access unauthenticated we do
+	// not trust the absence of headers — the shared cookie jar may carry an
+	// earlier Login — we repeat one object request with the jar disabled and
+	// require the same body back. That control is the credential-free proof.
+	explicitAuth := idorAuthHeader(a.Headers)
+	var probeRow *idorRow
+	for i := range rows {
+		if rows[i].Status == 200 {
+			probeRow = &rows[i]
+			break
+		}
+	}
+	unauthenticated := false
+	if !explicitAuth && probeRow != nil {
+		c := httpCall{Method: method, URL: urlForID(probeRow.ID), Headers: a.Headers, NoJar: true, Timeout: timeout, Insecure: a.Insecure}
+		if res, err := doHTTP(ctx, c); err == nil && res != nil {
+			ctl := observe(res, nil)
+			unauthenticated = ctl.Status == 200 && ctl.FP == probeRow.FP
+		}
+	}
+	switch {
+	case explicitAuth:
+		b.WriteString("VERDICT: NOT CONFIRMED — the call supplied credentials; compare the session's own object id against these rows to decide IDOR.\n")
+	case probeRow == nil:
+		b.WriteString("VERDICT: NOT CONFIRMED — no 200 object response was returned for any id.\n")
+	case !unauthenticated:
+		b.WriteString("VERDICT: NOT CONFIRMED — a credential-free repeat did not return the same object, so the rows were served under a session; compare the session's own object id to decide IDOR.\n")
+	default:
+		if ok, why := unauthenticatedObjectRead(rows); ok {
+			fmt.Fprintf(&b, "VERDICT: CONFIRMED — unauthenticated cross-object read: with a credential-free repeat returning the same object, the endpoint served distinct object bodies for different ids, each echoing its own id, and at least one carried account-level fields (%s). Treat as broken object-level authorization unless the endpoint is documented public.\n", why)
+		} else {
+			fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — %s.\n", why)
+		}
+	}
 	return actool.Text(b.String()), nil
 }
 

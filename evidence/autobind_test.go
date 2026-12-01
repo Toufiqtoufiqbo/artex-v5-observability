@@ -21,6 +21,20 @@ func seedAutobindExchange(t *testing.T, s *Store, id string, status int) {
 	}
 }
 
+func seedAutobindExchangeAt(t *testing.T, s *Store, id, method, rawURL, host, path string, status, respLen int) {
+	t.Helper()
+	_, err := s.Traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,?,?,?,?,?,0,?,'')`,
+		id, time.Now().Unix(), host, method, path, rawURL, status, "text/html", respLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Traffic.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body) VALUES(?,?,?,?,?)`,
+		id, method+" "+path+" HTTP/1.1\nHost: "+host+"\n", []byte(""), "HTTP 201\n", []byte(strings.Repeat("x", respLen)))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func seedAutobindExchangeLen(t *testing.T, s *Store, id, rawURL string, status, respLen int) {
 	t.Helper()
 	_, err := s.Traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,'127.0.0.1','GET','/rest/products/search',?,?,?,0,?,'')`,
@@ -79,6 +93,32 @@ func TestAutoBindFromEvidenceExactMatch(t *testing.T) {
 	}
 	if got.Traffic.Bindings[0].Snapshot.SourceTrafficID != "autobind-exact-1" {
 		t.Fatalf("bound wrong exchange: %s", got.Traffic.Bindings[0].Snapshot.SourceTrafficID)
+	}
+}
+
+// TestAutoBindOracleStoredXSSEvidence pins the exact evidence shape the stored
+// XSS oracle writes: a POST write line and a separate GET read-back line on the
+// same host. Both exchanges must bind when auto-binding is enabled — this is
+// the case that produced traffic_count=0 in the lab campaign, where capture was
+// on but the operator switch was off.
+func TestAutoBindOracleStoredXSSEvidence(t *testing.T) {
+	store, in, _ := evidenceFixture(t)
+	store.AutoBind = true
+	seedAutobindExchangeAt(t, store, "xss-write", "POST", "http://127.0.0.1:19005/comment", "127.0.0.1", "/comment", 201, 5)
+	seedAutobindExchangeAt(t, store, "xss-read", "GET", "http://127.0.0.1:19005/comments", "127.0.0.1", "/comments", 200, 144)
+
+	in.Name = t.Name()
+	in.Evidence = "ARTEX Probe oracle=xss_stored returned CONFIRMED (verdict computed in Go) on POST http://127.0.0.1:19005/comment param=body -> HTTP/1.1 201. Measurements: read_url=http://127.0.0.1:19005/comments; read_status=200 read_len=144; evidence: POST http://127.0.0.1:19005/comment param=body -> GET http://127.0.0.1:19005/comments returned the unchanged payload (status 200)."
+	got, err := store.Record(context.Background(), in, nil)
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	ids := map[string]bool{}
+	for _, b := range got.Traffic.Bindings {
+		ids[b.Snapshot.SourceTrafficID] = true
+	}
+	if !ids["xss-write"] || !ids["xss-read"] {
+		t.Fatalf("expected both the write and read-back exchanges to bind, got %v", ids)
 	}
 }
 

@@ -22,9 +22,13 @@ import (
 // unparseable evidence yields no binding, not a guessed one.
 var (
 	evidenceRequestLineRe = regexp.MustCompile(`(?im)\b(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(?:https?://[^\s/]+)?(/[^\s"'<>]*)`)
-	evidenceStatusRe      = regexp.MustCompile(`(?i)(?:HTTP(?:/[12]\.\d)?\s+|\bstatus\s*[:=]\s*)([1-5][0-9]{2})\b`)
-	evidenceLenRe         = regexp.MustCompile(`(?i)\b(?:len|bytes)\s*[:=]?\s*(\d{2,})`)
-	evidenceTrueLenRe     = regexp.MustCompile(`(?i)\btrue\b[^\n]*?(?:len\s*[:=]\s*|bytes\s*[:=]?\s*)(\d{2,})`)
+	// The oracle's stored-XSS measurement writes "read_status=200" and
+	// "(status 200)", not just "status=200". The \b guard is dropped and an
+	// optional word prefix is allowed so those forms match; otherwise the read
+	// half of a stored-XSS finding never binds.
+	evidenceStatusRe  = regexp.MustCompile(`(?i)(?:HTTP(?:/[12]\.\d)?\s+|\b[A-Za-z0-9_]*status(?:\s+code)?\s*[:=]?\s*)([1-5][0-9]{2})\b`)
+	evidenceLenRe     = regexp.MustCompile(`(?i)\b(?:len|bytes)\s*[:=]?\s*(\d{2,})`)
+	evidenceTrueLenRe = regexp.MustCompile(`(?i)\btrue\b[^\n]*?(?:len\s*[:=]\s*|bytes\s*[:=]?\s*)(\d{2,})`)
 )
 
 // evidenceHostRe finds absolute URLs in the agent's own evidence text.
