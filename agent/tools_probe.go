@@ -101,7 +101,7 @@ func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection", "command_injection", "graphql_introspection"},
+			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection", "command_injection", "graphql_introspection", "nosqli_boolean"},
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
 				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
@@ -109,7 +109,8 @@ func newProbeTool() actool.CoreTool {
 				"cors_origin: is an arbitrary Origin reflected in Access-Control-Allow-Origin; a canary origin is sent but never contacted, credentialed risk requires Access-Control-Allow-Credentials:true, and a static allowlist does not confirm. " +
 				"header_injection: does CRLF in a parameter create a new response header; a canary X-Artex-Injected header is injected (inert), redirects are not followed, and mere reflection does not confirm. " +
 				"command_injection: can OS shell separators execute a non-destructive `echo <marker>`; only a NEW bare marker (not reflected input, not baseline) confirms; no harmful payload, no writes, no exfiltration, no chaining. " +
-				"graphql_introspection: does the endpoint expose `data.__schema` to a read-only introspection query; no mutation is sent.",
+				"graphql_introspection: does the endpoint expose `data.__schema` to a read-only introspection query; no mutation is sent. " +
+				"nosqli_boolean: NoSQL operator injection truth table; inject {\"$ne\":\"\"}/{\"$gt\":\"\"}/{\"$exists\":true}/{\"$regex\":\".*\"} vs false twins as the parameter value on a JSON body; confirm only a reproducible true-vs-false divergence not matching baseline; non-destructive.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -182,6 +183,8 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleHeaderInjection(ctx, t)
 	case "command_injection":
 		return oracleCommandInjection(ctx, t)
+	case "nosqli_boolean":
+		return oracleNoSQLiBoolean(ctx, t)
 	case "graphql_introspection":
 		return oracleGraphQLIntrospection(ctx, t)
 	default:
@@ -749,6 +752,76 @@ func jsonHasNonNullPath(body []byte, path ...string) bool {
 	default:
 		return cur != nil
 	}
+}
+
+// oracleNoSQLiBoolean verifies NoSQL INJECTION via a truth-table differential
+// on a JSON body. NoSQL drivers interpret operator objects like
+// {"$ne":""}/{"$gt":""}; we inject those as the parameter VALUE. Baseline vs
+// operator-true vs operator-false: confirm only a reproducible true-vs-false
+// divergence not matching baseline; non-destructive; scope enforced.
+func oracleNoSQLiBoolean(ctx context.Context, t probeTarget) (actool.Result, error) {
+	endpoint := t.URL
+	param := t.Param
+	send := func(value any) observation {
+		m := map[string]any{param: value}
+		body, _ := json.Marshal(m)
+		c := httpCall{Method: "POST", URL: endpoint, Body: string(body), ContentType: "application/json", Headers: t.Headers, Timeout: t.Timeout, Insecure: t.Insecure}
+		res, err := doHTTP(ctx, c)
+		return observe(res, err)
+	}
+
+	base := send("artex-baseline")
+	baseNorm := normBody(string(base.Body))
+
+	trueOps := []any{
+		map[string]any{"$ne": ""},
+		map[string]any{"$gt": ""},
+		map[string]any{"$exists": true},
+		map[string]any{"$regex": ".*"},
+	}
+	falseOps := []any{
+		map[string]any{"$eq": "__artex_nonexistent__"},
+		map[string]any{"$lt": ""},
+		map[string]any{"$exists": false},
+		map[string]any{"$regex": "__artex_nonexistent__"},
+	}
+
+	confirmed := false
+	var truShown, falShown string
+	for i := range trueOps {
+		trN := normSet([]observation{send(trueOps[i]), send(trueOps[i]), send(trueOps[i])})
+		faN := normSet([]observation{send(falseOps[i]), send(falseOps[i]), send(falseOps[i])})
+		hit := false
+		for tb := range trN {
+			if _, inFalse := faN[tb]; !inFalse {
+				if tb != baseNorm {
+					hit = true
+				}
+			}
+		}
+		if hit && len(trN) == 1 && len(faN) == 1 {
+			confirmed = true
+			if bj, _ := json.Marshal(trueOps[i]); len(bj) > 0 {
+				truShown = string(bj)
+			}
+			if bj, _ := json.Marshal(falseOps[i]); len(bj) > 0 {
+				falShown = string(bj)
+			}
+			break
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "oracle=nosqli_boolean param=%s endpoint=%s\n", param, endpoint)
+	fmt.Fprintf(&b, "baseline_len=%d\n", len(base.Body))
+	fmt.Fprintf(&b, "true_op=%s false_op=%s\n", truShown, falShown)
+	if confirmed {
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — NoSQL operator injection: operator-true response differs from operator-false and baseline.\n")
+		fmt.Fprintf(&b, "evidence: POST %s param=%s true=%s false=%s\n", endpoint, param, truShown, falShown)
+	} else {
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no reproducible operator truth-table differential.\n")
+	}
+	return actool.Text(b.String()), nil
 }
 
 func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) {
