@@ -101,12 +101,13 @@ func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin"},
+			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection"},
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
 				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
 				"open_redirect: is a 3xx Location target controllable by this parameter; a canary host is injected but never requested, redirects are not followed, and it is not confused with a 200 echo. " +
-				"cors_origin: is an arbitrary Origin reflected in Access-Control-Allow-Origin; a canary origin is sent but never contacted, credentialed risk requires Access-Control-Allow-Credentials:true, and a static allowlist does not confirm.",
+				"cors_origin: is an arbitrary Origin reflected in Access-Control-Allow-Origin; a canary origin is sent but never contacted, credentialed risk requires Access-Control-Allow-Credentials:true, and a static allowlist does not confirm. " +
+				"header_injection: does CRLF in a parameter create a new response header; a canary X-Artex-Injected header is injected (inert), redirects are not followed, and mere reflection does not confirm.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -175,6 +176,8 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleOpenRedirect(ctx, t)
 	case "cors_origin":
 		return oracleCORS(ctx, t)
+	case "header_injection":
+		return oracleHeaderInjection(ctx, t)
 	default:
 		return actool.Errorf(fmt.Sprintf("Probe: unknown kind %q", a.Kind)), nil
 	}
@@ -556,6 +559,63 @@ func oracleCORS(ctx context.Context, t probeTarget) (actool.Result, error) {
 		fmt.Fprintf(&b, "evidence: %s %s Origin=%s -> Access-Control-Allow-Origin %s%s (status %d)\n", t.Method, t.URL, canaryOrigin, acao, map[bool]string{true: " + Access-Control-Allow-Credentials:true", false: ""}[acac], res.Status)
 	} else {
 		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no reproducible arbitrary-origin CORS allow.\n")
+	}
+	return actool.Text(b.String()), nil
+}
+
+// oracleHeaderInjection verifies HTTP RESPONSE SPLITTING / header injection:
+// a parameter placed in a response header. We inject CRLF + a canary header
+// and confirm only if a NEW response header "X-Artex-Injected" appears whose
+// value is the canary marker, not in the benign baseline, and not merely the
+// injected text reflected inside an existing header value or the body. No
+// dangerous content is injected; the canary header is inert. Redirects are not
+// followed; scope is enforced as usual.
+func oracleHeaderInjection(ctx context.Context, t probeTarget) (actool.Result, error) {
+	marker := "artexhdr" + fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
+	// CRLF variants; injectQuery URL-encodes them, the target must decode and
+	// re-emit a real header break for this to land.
+	payloads := []string{
+		"\r\nX-Artex-Injected: " + marker,
+		"\nX-Artex-Injected: " + marker,
+		"%0d%0aX-Artex-Injected: " + marker,
+		"\r\nX-Artex-Injected: " + marker + "\r\nX-Ignore: x",
+		"artex-baseline\r\nX-Artex-Injected: " + marker,
+	}
+
+	baselineInjected := false
+	if baseRes, berr := doHTTP(ctx, t.call("artex-baseline")); berr == nil && baseRes != nil {
+		baselineInjected = strings.EqualFold(baseRes.Header.Get("X-Artex-Injected"), marker)
+	}
+
+	confirmed := false
+	var hitPayload string
+	var hitStatus int
+	for _, p := range payloads {
+		res, err := doHTTP(ctx, t.call(p))
+		if err != nil || res == nil {
+			continue
+		}
+		got := strings.TrimSpace(res.Header.Get("X-Artex-Injected"))
+		if strings.EqualFold(got, marker) {
+			// A real new header, not just the injected text inside another value/body.
+			if !strings.Contains(got, "X-Artex-Injected") && !strings.Contains(got, p) {
+				confirmed = true
+				hitPayload = p
+				hitStatus = res.Status
+				break
+			}
+		}
+	}
+	confirmed = confirmed && !baselineInjected
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "oracle=header_injection param=%s marker=%s\n", t.Param, marker)
+	fmt.Fprintf(&b, "baseline_injected=%t confirmed=%t\n", baselineInjected, confirmed)
+	if confirmed {
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — CRLF injection produced a new response header X-Artex-Injected.\n")
+		fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%q -> HTTP/1.1 %d X-Artex-Injected: %s\n", t.Method, t.URL, t.Param, hitPayload, hitStatus, marker)
+	} else {
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no new response header from CRLF injection.\n")
 	}
 	return actool.Text(b.String()), nil
 }
