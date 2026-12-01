@@ -101,10 +101,11 @@ func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal"},
+			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect"},
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
-				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not.",
+				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
+				"open_redirect: is a 3xx Location target controllable by this parameter; a canary host is injected but never requested, redirects are not followed, and it is not confused with a 200 echo.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -169,6 +170,8 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleSSTI(ctx, t)
 	case "path_traversal":
 		return oracleTraversal(ctx, t)
+	case "open_redirect":
+		return oracleOpenRedirect(ctx, t)
 	default:
 		return actool.Errorf(fmt.Sprintf("Probe: unknown kind %q", a.Kind)), nil
 	}
@@ -440,6 +443,69 @@ func oracleXSSReflect(ctx context.Context, t probeTarget) (actool.Result, error)
 // the shared cookie jar, so a login or session established during probing is
 // retained, but no payload is ever sent on the read request. A raw marker that
 // only appears in the write response is NOT stored XSS and is rejected.
+// oracleOpenRedirect verifies OPEN REDIRECT: a parameter that controls the
+// redirect target. The canary destination is NEVER requested — only the
+// response status and Location header are inspected, and redirects are not
+// followed — so probing cannot itself contact an out-of-scope host. A verdict
+// requires a 3xx response whose Location resolves to the injected canary host,
+// not present in the benign baseline, and not merely echoed in a 200 body.
+func oracleOpenRedirect(ctx context.Context, t probeTarget) (actool.Result, error) {
+	markerHost := "artex-openredirect-canary.invalid"
+	marker := "artex" + fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
+	canary := "https://" + markerHost + "/" + marker
+
+	baselineLoc := ""
+	if baseRes, berr := doHTTP(ctx, t.call("artex-baseline")); berr == nil && baseRes != nil {
+		baselineLoc = baseRes.Header.Get("Location")
+	}
+
+	res, err := doHTTP(ctx, t.call(canary))
+	if err != nil {
+		return actool.Errorf("Probe open_redirect: " + err.Error()), nil
+	}
+	loc := strings.TrimSpace(res.Header.Get("Location"))
+	status3xx := res.Status >= 300 && res.Status < 400
+	hostMatch := locationHostMatches(loc, markerHost)
+	notBaseline := !strings.EqualFold(loc, baselineLoc) && !locationHostMatches(baselineLoc, markerHost)
+	bodyEchoOnly := !status3xx && strings.Contains(string(res.Body), canary)
+	confirmed := status3xx && hostMatch && notBaseline && !bodyEchoOnly
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "oracle=open_redirect param=%s status=%d\n", t.Param, res.Status)
+	fmt.Fprintf(&b, "location=%s\n", loc)
+	fmt.Fprintf(&b, "baseline_location=%s\n", baselineLoc)
+	fmt.Fprintf(&b, "status_3xx=%t host_match=%t not_baseline=%t body_echo_only=%t\n", status3xx, hostMatch, notBaseline, bodyEchoOnly)
+	if confirmed {
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — injected canary is the redirect target (Location points to %s).\n", markerHost)
+		fmt.Fprintf(&b, "evidence: %s %s param=%s -> HTTP/1.1 %d Location %s\n", t.Method, t.URL, t.Param, res.Status, loc)
+	} else {
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no reproducible redirect to the injected canary.\n")
+	}
+	return actool.Text(b.String()), nil
+}
+
+// locationHostMatches reports whether a Location value (absolute, scheme-
+// relative, or backslash-mixed) resolves to exactly host. No request is made.
+// schemeSlashes restores `scheme://` after backslashes are normalized to `/`.
+var schemeSlashes = regexp.MustCompile(`^(https?):/{1,2}`)
+
+func locationHostMatches(loc, host string) bool {
+	loc = strings.TrimSpace(loc)
+	if loc == "" || host == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(loc, "\\", "/")
+	norm = schemeSlashes.ReplaceAllString(norm, `${1}://`)
+	if strings.HasPrefix(norm, "//") {
+		norm = "https:" + norm
+	}
+	u, err := url.Parse(norm)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), host)
+}
+
 func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) {
 	marker := "artexstored" + fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
 	payload := `"><svg/onload=` + marker + `>`

@@ -2,6 +2,7 @@
 package evidence
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -325,16 +326,38 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 		byID[ref.TrafficID] = ref
 	}
 	err = s.Traffic.ReadEvidence(ctx, ids, func(e traffic.EvidenceExchange) error {
-		rh, err := s.writeBody(e.Request, e.ReqLen, e.ReqHash)
+		// Scrub credentials before storing. Readers are re-read into memory, the
+		// secret-shaped content is redacted, and hashes/lengths are recomputed on
+		// the scrubbed bytes so checkSnapshotBody and TrafficSnapshotID still
+		// verify exactly what was stored.
+		reqRaw, rerr := io.ReadAll(e.Request)
+		if rerr != nil {
+			return rerr
+		}
+		respRaw, rerr := io.ReadAll(e.Response)
+		if rerr != nil {
+			return rerr
+		}
+		reqScrub := ScrubSecrets(reqRaw)
+		respScrub := ScrubSecrets(respRaw)
+		// Preserve the original source-integrity check on the RAW bytes before
+		// scrubbing; the stored copy is re-hashed on the scrubbed content.
+		if err = verifyRawBody(reqRaw, e.ReqLen, e.ReqHash); err != nil {
+			return err
+		}
+		if err = verifyRawBody(respRaw, e.RespLen, e.RespHash); err != nil {
+			return err
+		}
+		rh, err := s.writeBody(bytes.NewReader(reqScrub), int64(len(reqScrub)), "")
 		if err != nil {
 			return err
 		}
-		ph, err := s.writeBody(e.Response, e.RespLen, e.RespHash)
+		ph, err := s.writeBody(bytes.NewReader(respScrub), int64(len(respScrub)), "")
 		if err != nil {
 			return err
 		}
 		v := db.TrafficEvidenceSnapshot{SourceTrafficID: e.ID, CapturedAt: e.TS, URL: e.URL, Method: e.Method, Status: e.Status, ContentType: e.ContentType,
-			ReqHead: e.ReqHead, RespHead: e.RespHead, ReqHash: rh, RespHash: ph, ReqLen: e.ReqLen, RespLen: e.RespLen}
+			ReqHead: scrubHeader(e.ReqHead), RespHead: scrubHeader(e.RespHead), ReqHash: rh, RespHash: ph, ReqLen: int64(len(reqScrub)), RespLen: int64(len(respScrub))}
 		// Raw wire bytes: normalize once here so the ID, the stored row and every
 		// downstream consumer (archive, API responses) all see the same text.
 		v = v.Normalize()
@@ -588,4 +611,20 @@ func (s *Store) RunGC(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// verifyRawBody checks a freshly-read source body against its recorded length
+// and sha256 before any scrubbing, so tampering with the traffic store cannot
+// launder itself into an evidence snapshot.
+func verifyRawBody(raw []byte, expectedLength int64, expectedHash string) error {
+	if int64(len(raw)) != expectedLength {
+		return fmt.Errorf("正文不完整: 预期 %d 字节，读取 %d 字节", expectedLength, len(raw))
+	}
+	if expectedHash != "" {
+		sum := sha256.Sum256(raw)
+		if hex.EncodeToString(sum[:]) != expectedHash {
+			return errors.New("原始流量正文哈希不匹配")
+		}
+	}
+	return nil
 }
