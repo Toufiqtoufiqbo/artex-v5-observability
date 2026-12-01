@@ -44,9 +44,14 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, settingAgentTrafficBinding); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false) })
-	if s.settingsPayload()[settingAgentTrafficBinding] != false {
-		t.Fatal("missing setting must default off")
+	t.Cleanup(func() { pg.Exec(`DELETE FROM settings WHERE key=$1`, settingAgentTrafficBinding) })
+	if s.settingsPayload()[settingAgentTrafficBinding] != true {
+		t.Fatal("missing setting must default on")
+	}
+	// Exercise the explicit-off path: the agent tool must refuse while the
+	// switch is off, while manual HTTP binding stays available.
+	if r := request("PUT", "/api/settings", `{"agent_traffic_binding":false}`); r.Code != 200 {
+		t.Fatal(r.Code, r.Body)
 	}
 	seedServerEvidenceFlow(t, s, "handoff-proof", []byte("verified local proof"))
 	seedServerEvidenceFlow(t, s, "handoff-baseline", []byte("local baseline"))
@@ -61,7 +66,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	if r := request("PUT", "/api/settings", `{"agent_traffic_binding":true}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
 	}
-	if !pg.GetBool(settingAgentTrafficBinding, false) {
+	if !pg.GetBool(settingAgentTrafficBinding, true) {
 		t.Fatal("switch was not persisted")
 	}
 	f, _ := pg.GetFinding(initial.FindingID)
@@ -273,7 +278,10 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false); s.m.SetTrafficEnabled(false) })
+	t.Cleanup(func() {
+		pg.Exec(`DELETE FROM settings WHERE key=$1`, settingAgentTrafficBinding)
+		s.m.SetTrafficEnabled(false)
+	})
 	if err := s.m.SetTrafficEnabled(true); err != nil {
 		t.Fatal(err)
 	}
