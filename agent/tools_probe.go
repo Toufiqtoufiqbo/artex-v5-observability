@@ -101,13 +101,15 @@ func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection"},
+			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection", "command_injection", "graphql_introspection"},
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
 				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
 				"open_redirect: is a 3xx Location target controllable by this parameter; a canary host is injected but never requested, redirects are not followed, and it is not confused with a 200 echo. " +
 				"cors_origin: is an arbitrary Origin reflected in Access-Control-Allow-Origin; a canary origin is sent but never contacted, credentialed risk requires Access-Control-Allow-Credentials:true, and a static allowlist does not confirm. " +
-				"header_injection: does CRLF in a parameter create a new response header; a canary X-Artex-Injected header is injected (inert), redirects are not followed, and mere reflection does not confirm.",
+				"header_injection: does CRLF in a parameter create a new response header; a canary X-Artex-Injected header is injected (inert), redirects are not followed, and mere reflection does not confirm. " +
+				"command_injection: can OS shell separators execute a non-destructive `echo <marker>`; only a NEW bare marker (not reflected input, not baseline) confirms; no harmful payload, no writes, no exfiltration, no chaining. " +
+				"graphql_introspection: does the endpoint expose `data.__schema` to a read-only introspection query; no mutation is sent.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -178,6 +180,10 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleCORS(ctx, t)
 	case "header_injection":
 		return oracleHeaderInjection(ctx, t)
+	case "command_injection":
+		return oracleCommandInjection(ctx, t)
+	case "graphql_introspection":
+		return oracleGraphQLIntrospection(ctx, t)
 	default:
 		return actool.Errorf(fmt.Sprintf("Probe: unknown kind %q", a.Kind)), nil
 	}
@@ -618,6 +624,131 @@ func oracleHeaderInjection(ctx context.Context, t probeTarget) (actool.Result, e
 		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no new response header from CRLF injection.\n")
 	}
 	return actool.Text(b.String()), nil
+}
+
+// oracleCommandInjection verifies OS COMMAND INJECTION with a non-destructive
+// canary. We inject only `echo <marker>` after shell separators and confirm a
+// NEW bare <marker> in the response that was not in the input and not in the
+// benign baseline. No harmful command is ever injected; nothing is written,
+// deleted, exfiltrated, or chained. We cannot know the target shell, so several
+// separators are tried; a target that merely reflects the input does not confirm.
+func oracleCommandInjection(ctx context.Context, t probeTarget) (actool.Result, error) {
+	marker := "artexcmd" + fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
+	// Non-destructive payloads only: echo a marker. `%0a` covers newline-in-shell.
+	payloads := []string{
+		"; echo " + marker,
+		"& echo " + marker,
+		"&& echo " + marker,
+		"| echo " + marker,
+		"|| echo " + marker,
+		"\n echo " + marker,
+		"%0a echo " + marker,
+		"`echo " + marker + "`",
+		"$(echo " + marker + ")",
+	}
+
+	base := "artex-baseline"
+	baselineBody := ""
+	if baseRes, berr := doHTTP(ctx, t.call(base)); berr == nil && baseRes != nil {
+		baselineBody = string(baseRes.Body)
+	}
+
+	confirmed := false
+	var hitPayload string
+	var hitStatus int
+	for _, p := range payloads {
+		res, err := doHTTP(ctx, t.call(base+p))
+		if err != nil || res == nil {
+			continue
+		}
+		body := string(res.Body)
+		hasMarker := strings.Contains(body, marker)
+		// bare marker present, NOT as part of the injected payload text (reflection),
+		// and NOT produced by the benign baseline.
+		reflectedOnly := strings.Contains(body, "echo "+marker) || strings.Contains(body, p) || strings.Contains(body, "`echo") || strings.Contains(body, "$(echo")
+		if hasMarker && !reflectedOnly && !strings.Contains(baselineBody, marker) {
+			confirmed = true
+			hitPayload = p
+			hitStatus = res.Status
+			break
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "oracle=command_injection param=%s marker=%s\n", t.Param, marker)
+	fmt.Fprintf(&b, "nondestructive=true payloads_tried=%d\n", len(payloads))
+	if confirmed {
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — shell separator caused a new marker in output (command executed).\n")
+		fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%q -> HTTP/1.1 %d output contains %s\n", t.Method, t.URL, t.Param, hitPayload, hitStatus, marker)
+	} else {
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no reproducible command output; reflection alone is not injection.\n")
+	}
+	return actool.Text(b.String()), nil
+}
+
+// oracleGraphQLIntrospection verifies a GraphQL endpoint that exposes its
+// schema. It sends a read-only introspection query `{__schema{...}}` and
+// confirms `data.__schema` is present. No mutation is sent; scope is enforced.
+// `param` is required by Probe but ignored here.
+func oracleGraphQLIntrospection(ctx context.Context, t probeTarget) (actool.Result, error) {
+	endpoint := t.URL
+	post := func(query string) (int, []byte, error) {
+		payload, _ := json.Marshal(map[string]any{"query": query})
+		c := httpCall{Method: "POST", URL: endpoint, Body: string(payload), ContentType: "application/json", Headers: t.Headers, Timeout: t.Timeout, Insecure: t.Insecure}
+		res, err := doHTTP(ctx, c)
+		if err != nil {
+			return 0, nil, err
+		}
+		return res.Status, res.Body, nil
+	}
+
+	// baseline simple query
+	_, baseBody, _ := post(`{__typename}`)
+	_, body, err := post(`{__schema{queryType{name} mutationType{name} types{name kind}}}`)
+	if err != nil {
+		return actool.Errorf("Probe graphql_introspection: " + err.Error()), nil
+	}
+
+	hasSchema := jsonHasNonNullPath(body, "data", "__schema")
+	baseHasSchema := jsonHasNonNullPath(baseBody, "data", "__schema")
+	confirmed := hasSchema && !baseHasSchema
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "oracle=graphql_introspection endpoint=%s\n", endpoint)
+	fmt.Fprintf(&b, "data.__schema=%t baseline=%t read_only=true\n", hasSchema, baseHasSchema)
+	if confirmed {
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — GraphQL introspection schema is exposed.\n")
+		fmt.Fprintf(&b, "evidence: POST %s {__schema{...}} -> data.__schema present (status query only, no mutation)\n", endpoint)
+	} else {
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no exposed __schema.\n")
+	}
+	return actool.Text(b.String()), nil
+}
+
+func jsonHasNonNullPath(body []byte, path ...string) bool {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return false
+	}
+	cur := v
+	for _, key := range path {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return false
+		}
+		cur, ok = m[key]
+		if !ok || cur == nil {
+			return false
+		}
+	}
+	switch x := cur.(type) {
+	case map[string]any, []any:
+		return true
+	case string:
+		return x != ""
+	default:
+		return cur != nil
+	}
 }
 
 func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) {
