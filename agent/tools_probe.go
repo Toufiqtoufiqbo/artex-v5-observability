@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -101,7 +102,7 @@ func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection", "command_injection", "graphql_introspection", "nosqli_boolean"},
+			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection", "command_injection", "graphql_introspection", "nosqli_boolean", "xxe_canary"},
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
 				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
@@ -110,7 +111,8 @@ func newProbeTool() actool.CoreTool {
 				"header_injection: does CRLF in a parameter create a new response header; a canary X-Artex-Injected header is injected (inert), redirects are not followed, and mere reflection does not confirm. " +
 				"command_injection: can OS shell separators execute a non-destructive `echo <marker>`; only a NEW bare marker (not reflected input, not baseline) confirms; no harmful payload, no writes, no exfiltration, no chaining. " +
 				"graphql_introspection: does the endpoint expose `data.__schema` to a read-only introspection query; no mutation is sent. " +
-				"nosqli_boolean: NoSQL operator injection truth table; inject {\"$ne\":\"\"}/{\"$gt\":\"\"}/{\"$exists\":true}/{\"$regex\":\".*\"} vs false twins as the parameter value on a JSON body; confirm only a reproducible true-vs-false divergence not matching baseline; non-destructive.",
+				"nosqli_boolean: NoSQL operator injection truth table; inject {\"$ne\":\"\"}/{\"$gt\":\"\"}/{\"$exists\":true}/{\"$regex\":\".*\"} vs false twins as the parameter value on a JSON body; confirm only a reproducible true-vs-false divergence not matching baseline; non-destructive. " +
+				"xxe_canary: XML external entity; a local in-scope canary listener is injected as a SYSTEM entity and confirms if the target fetches it; no external exfiltration, no writes; safe XML parsers do not confirm.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -183,6 +185,8 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleHeaderInjection(ctx, t)
 	case "command_injection":
 		return oracleCommandInjection(ctx, t)
+	case "xxe_canary":
+		return oracleXXECanary(ctx, t)
 	case "nosqli_boolean":
 		return oracleNoSQLiBoolean(ctx, t)
 	case "graphql_introspection":
@@ -822,6 +826,64 @@ func oracleNoSQLiBoolean(ctx context.Context, t probeTarget) (actool.Result, err
 		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no reproducible operator truth-table differential.\n")
 	}
 	return actool.Text(b.String()), nil
+}
+
+// oracleXXECanary verifies XML EXTERNAL ENTITY (XXE) via an out-of-band canary.
+// It runs a local loopback canary listener (in-scope), sends an XML body
+// declaring an external entity SYSTEM "<canary>", and confirms if the target
+// fetches the canary. No external exfiltration; the canary is inside this
+// process; scope is enforced for the target request; nothing is written to the
+// target. Safe XML parsers (e.g. Go encoding/xml, disabled entities) do not
+// confirm. `param` is required by Probe but ignored here.
+func oracleXXECanary(ctx context.Context, t probeTarget) (actool.Result, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return actool.Errorf("Probe xxe_canary: cannot start canary: " + err.Error()), nil
+	}
+	defer ln.Close()
+
+	hit := make(chan string, 1)
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			buf := make([]byte, 2048)
+			n, _ := conn.Read(buf)
+			conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+			conn.Close()
+			select {
+			case hit <- string(buf[:n]):
+			default:
+			}
+		}
+	}()
+
+	canary := "http://" + ln.Addr().String() + "/artex-xxe"
+	// Read-only external entity; canary is in-process. No exfiltration payload.
+	xmlBody := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<!DOCTYPE artex [ <!ENTITY xxe SYSTEM "` + canary + `"> ]>` +
+		`<artex>&xxe;</artex>`
+
+	c := httpCall{Method: "POST", URL: t.URL, Body: xmlBody, ContentType: "application/xml", Headers: t.Headers, Timeout: t.Timeout, Insecure: t.Insecure}
+	_, derr := doHTTP(ctx, c)
+
+	select {
+	case req := <-hit:
+		_ = req
+		var b strings.Builder
+		fmt.Fprintf(&b, "oracle=xxe_canary endpoint=%s canary=%s\n", t.URL, canary)
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — target fetched the external-entity canary (XXE out-of-band).\n")
+		fmt.Fprintf(&b, "evidence: POST %s Content-Type=application/xml external-entity SYSTEM %s -> canary reached\n", t.URL, canary)
+		return actool.Text(b.String()), nil
+	case <-time.After(2 * time.Second):
+		var b strings.Builder
+		fmt.Fprintf(&b, "oracle=xxe_canary endpoint=%s canary=%s\n", t.URL, canary)
+		fmt.Fprintf(&b, "request_error=%t\n", derr != nil)
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — canary not reached; no external-entity resolution observed.\n")
+		return actool.Text(b.String()), nil
+	}
 }
 
 func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) {
