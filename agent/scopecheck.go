@@ -151,6 +151,12 @@ func SeedTaskScopeFromStore(as *db.AssetStore, taskID int64) {
 // store (key ""). VIII.4.2 production paths go through CheckScopeForTask.
 func CheckScope(rawURL string) error { return CheckScopeForKey("", rawURL) }
 
+// CheckScopeForTask is the exported form of the per-task check, for callers and
+// tests that hold a task id rather than the internal scope key.
+func CheckScopeForTask(taskID int64, rawURL string) error {
+	return CheckScopeForKey(scopeKeyForTask(taskID), rawURL)
+}
+
 // CheckScopeForKey is VIII.4.2's per-task scope check. See the file header for
 // the fail-closed policy; the returned error is a non-nil sentinel.
 func CheckScopeForKey(key string, rawURL string) error {

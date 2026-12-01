@@ -477,6 +477,11 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
+			// The tool must be able to use the scope it just widened in the same
+			// run; worker.execute seeded its snapshot before this call.
+			if len(added) > 0 {
+				SeedTaskScopeFromStore(t.as, t.taskID)
+			}
 			return jsonResult(out)
 		},
 	)

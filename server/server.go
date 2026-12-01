@@ -1986,6 +1986,10 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// A running worker keeps the scope snapshot it seeded when its execute loop
+	// started. Re-seed so an operator's mid-task grant is usable immediately
+	// instead of only after the next worker run.
+	agent.SeedTaskScopeFromStore(as, taskID)
 	writeJSON(w, 200, ts)
 }
 
@@ -2015,6 +2019,8 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "scope row not found")
 		return
 	}
+	// Mirror the add path: a running worker must see the narrowed scope at once.
+	agent.SeedTaskScopeFromStore(as, taskID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
