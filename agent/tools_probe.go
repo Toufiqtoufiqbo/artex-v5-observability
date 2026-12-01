@@ -101,11 +101,12 @@ func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect"},
+			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin"},
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
 				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
-				"open_redirect: is a 3xx Location target controllable by this parameter; a canary host is injected but never requested, redirects are not followed, and it is not confused with a 200 echo.",
+				"open_redirect: is a 3xx Location target controllable by this parameter; a canary host is injected but never requested, redirects are not followed, and it is not confused with a 200 echo. " +
+				"cors_origin: is an arbitrary Origin reflected in Access-Control-Allow-Origin; a canary origin is sent but never contacted, credentialed risk requires Access-Control-Allow-Credentials:true, and a static allowlist does not confirm.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -172,6 +173,8 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleTraversal(ctx, t)
 	case "open_redirect":
 		return oracleOpenRedirect(ctx, t)
+	case "cors_origin":
+		return oracleCORS(ctx, t)
 	default:
 		return actool.Errorf(fmt.Sprintf("Probe: unknown kind %q", a.Kind)), nil
 	}
@@ -504,6 +507,57 @@ func locationHostMatches(loc, host string) bool {
 		return false
 	}
 	return strings.EqualFold(u.Hostname(), host)
+}
+
+// oracleCORS verifies a CORS misconfiguration. It sends a canary Origin that
+// is never contacted and requires the server to REFLECT it in
+// Access-Control-Allow-Origin. Credentialed risk requires
+// Access-Control-Allow-Credentials: true. A wildcard (*) alone confirms a
+// misconfiguration only when paired with allow-credentials. A static allowlisted
+// origin, no ACAO header, or a baseline that already matches does not confirm.
+func oracleCORS(ctx context.Context, t probeTarget) (actool.Result, error) {
+	canaryOrigin := "https://artex-cors-canary.invalid"
+
+	call := t.call("artex-baseline")
+	// Clone headers: never mutate the caller's header map.
+	hdr := map[string]string{}
+	for k, v := range t.Headers {
+		hdr[k] = v
+	}
+	hdr["Origin"] = canaryOrigin
+	call.Headers = hdr
+
+	baselineACAO := ""
+	if baseRes, berr := doHTTP(ctx, t.call("artex-baseline")); berr == nil && baseRes != nil {
+		baselineACAO = strings.TrimSpace(baseRes.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	res, err := doHTTP(ctx, call)
+	if err != nil {
+		return actool.Errorf("Probe cors_origin: " + err.Error()), nil
+	}
+	acao := strings.TrimSpace(res.Header.Get("Access-Control-Allow-Origin"))
+	acac := strings.EqualFold(strings.TrimSpace(res.Header.Get("Access-Control-Allow-Credentials")), "true")
+	reflected := strings.EqualFold(acao, canaryOrigin)
+	wildcard := acao == "*"
+	notBaseline := !strings.EqualFold(acao, baselineACAO)
+	// Arbitrary-origin reflection is a misconfiguration; it is credential-
+	// exploitable when paired with allow-credentials. A wildcard is only a
+	// (non-credentialed) misconfiguration; browsers forbid `*` + credentials.
+	confirmed := notBaseline && (reflected || (wildcard && acac))
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "oracle=cors_origin param=%s status=%d\n", t.Param, res.Status)
+	fmt.Fprintf(&b, "origin=%s\n", canaryOrigin)
+	fmt.Fprintf(&b, "access_control_allow_origin=%s access_control_allow_credentials=%t baseline_acao=%s\n", acao, acac, baselineACAO)
+	fmt.Fprintf(&b, "reflected=%t wildcard=%t not_baseline=%t\n", reflected, wildcard, notBaseline)
+	if confirmed {
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — arbitrary origin is allowed%s.\n", map[bool]string{true: " with credentials", false: ""}[acac])
+		fmt.Fprintf(&b, "evidence: %s %s Origin=%s -> Access-Control-Allow-Origin %s%s (status %d)\n", t.Method, t.URL, canaryOrigin, acao, map[bool]string{true: " + Access-Control-Allow-Credentials:true", false: ""}[acac], res.Status)
+	} else {
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no reproducible arbitrary-origin CORS allow.\n")
+	}
+	return actool.Text(b.String()), nil
 }
 
 func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) {
