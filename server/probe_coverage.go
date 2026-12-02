@@ -30,37 +30,45 @@ const (
 	probeVerdictError     = "error"
 )
 
-// probeCoverageProbeCap bounds the probes array. It is a var so tests can lower
-// it without inserting hundreds of rows; production always uses 500.
+// probeCoverageProbeCap bounds the deduplicated probes array (one entry per
+// unique (url, param, method, oracle) key). It is a var so tests can lower it
+// without inserting hundreds of rows; production always uses 500.
 var probeCoverageProbeCap = 500
 
 // probeCoverageAggregateCap bounds how many attempts are read for aggregation.
-// Aggregates stay exact for any task with <= this many probes; only the probes
+// Aggregates stay exact for any task with <= this many attempts; only the probes
 // list is capped at probeCoverageProbeCap.
 const probeCoverageAggregateCap = 5000
 
-// probeAttemptDTO is one measured probe attempt.
+// probeAttemptDTO is one deduplicated probe entry. Attempts is the number of
+// raw Probe calls collapsed into this entry (always >= 1).
 type probeAttemptDTO struct {
-	Oracle  string    `json:"oracle"`
-	URL     string    `json:"url"` // scheme://host/path only; query/userinfo stripped
-	Param   string    `json:"param"`
-	Method  string    `json:"method"`
-	Verdict string    `json:"verdict"` // confirmed | negative | error
-	At      time.Time `json:"at"`
+	Oracle   string    `json:"oracle"`
+	URL      string    `json:"url"` // scheme://host/path only; query/userinfo stripped
+	Param    string    `json:"param"`
+	Method   string    `json:"method"`
+	Verdict  string    `json:"verdict"`  // aggregated: confirmed | negative | error
+	Attempts int       `json:"attempts"` // raw attempts collapsed into this entry
+	At       time.Time `json:"at"`       // most recent attempt
 }
 
-// probeOracleStatDTO aggregates attempts of one oracle.
+// probeOracleStatDTO aggregates attempts of one oracle. The verdict counters
+// (and Attempted) count raw attempts; Unique counts distinct
+// (url, param, method) keys and is what distinguishes "probed 177 times" from
+// "probed 177 distinct places".
 type probeOracleStatDTO struct {
 	Oracle    string `json:"oracle"`
-	Attempted int    `json:"attempted"` // confirmed + negative + error
-	Confirmed int    `json:"confirmed"`
-	Negative  int    `json:"negative"`
-	Error     int    `json:"error"`
+	Attempted int    `json:"attempted"` // confirmed + negative + error (raw attempts)
+	Confirmed int    `json:"confirmed"` // raw attempts
+	Negative  int    `json:"negative"`  // raw attempts
+	Error     int    `json:"error"`     // raw attempts
+	Unique    int    `json:"unique"`    // distinct keys for this oracle
 }
 
 type probeCoverageDTO struct {
 	TaskID          int64                `json:"task_id"`
-	TotalProbes     int                  `json:"total_probes"`
+	TotalProbes     int                  `json:"total_probes"`  // raw attempts (unchanged meaning)
+	UniqueProbes    int                  `json:"unique_probes"` // distinct keys
 	ByOracle        []probeOracleStatDTO `json:"by_oracle"`
 	Probes          []probeAttemptDTO    `json:"probes"`
 	UnprobedOracles []string             `json:"unprobed_oracles"`
@@ -80,36 +88,50 @@ func (s *Server) taskProbeCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	attempts, total, _, err := t.Store.ProbeAttempts(probeCoverageAggregateCap)
+	attempts, total, aggTruncated, err := t.Store.ProbeAttempts(probeCoverageAggregateCap)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// Aggregates cover every fetched attempt, so by_oracle/unprobed_oracles stay
-	// exact while `probes` alone is capped. truncated is true exactly when the
-	// probes array cannot list every attempt.
-	report := buildProbeCoverage(taskID, attempts, total, total > probeCoverageProbeCap)
+	// Aggregates cover every fetched attempt, so by_oracle/unprobed_oracles and
+	// unique_probes stay exact up to the aggregation cap. `probes` alone is
+	// capped, and truncated is true when either that cap or the aggregation cap
+	// hides data.
+	report := buildProbeCoverage(taskID, attempts, total, aggTruncated)
 	if len(report.Probes) > probeCoverageProbeCap {
 		report.Probes = report.Probes[:probeCoverageProbeCap]
+		report.Truncated = true
 	}
 	writeJSON(w, http.StatusOK, report)
 }
 
 // buildProbeCoverage aggregates recorded attempts into the report. It is pure
-// so the classification rules are testable without a database.
+// so the classification and dedup rules are testable without a database.
+//
+// Deduplication: attempts are first classified (which sanitizes the URL, so
+// query/userinfo variants already collapse), then grouped by the key
+// (url, param, method, oracle). Each group becomes one probes[] entry whose
+// verdict merges all of its attempts: confirmed wins over negative, negative
+// wins over error. A confirmed measurement is therefore never erased by a later
+// negative. Input order is newest-first, so groups keep the position of their
+// most recent attempt.
 func buildProbeCoverage(taskID int64, attempts []db.ProbeAttempt, total int, truncated bool) probeCoverageDTO {
+	classified := make([]probeAttemptDTO, 0, len(attempts))
+	for _, a := range attempts {
+		classified = append(classified, classifyProbeAttempt(a))
+	}
+	grouped := groupProbeAttempts(classified)
 	out := probeCoverageDTO{
 		TaskID:          taskID,
 		TotalProbes:     total,
+		UniqueProbes:    len(grouped),
 		ByOracle:        []probeOracleStatDTO{},
-		Probes:          make([]probeAttemptDTO, 0, len(attempts)),
+		Probes:          grouped,
 		UnprobedOracles: []string{},
 		Truncated:       truncated,
 	}
 	stats := make(map[string]*probeOracleStatDTO)
-	for _, a := range attempts {
-		p := classifyProbeAttempt(a)
-		out.Probes = append(out.Probes, p)
+	for _, p := range classified {
 		st, ok := stats[p.Oracle]
 		if !ok {
 			st = &probeOracleStatDTO{Oracle: p.Oracle}
@@ -123,6 +145,12 @@ func buildProbeCoverage(taskID int64, attempts []db.ProbeAttempt, total int, tru
 			st.Negative++
 		default:
 			st.Error++
+		}
+	}
+	// Unique counts come from the deduplicated entries, not raw attempts.
+	for _, p := range grouped {
+		if st, ok := stats[p.Oracle]; ok {
+			st.Unique++
 		}
 	}
 	// Deterministic order so clients/tests do not depend on map iteration.
@@ -140,6 +168,62 @@ func buildProbeCoverage(taskID int64, attempts []db.ProbeAttempt, total int, tru
 		}
 	}
 	return out
+}
+
+// probeKey is the dedup identity of a probe. Two attempts are the same unique
+// probe only when they hit the same URL, parameter, method and oracle. URL is
+// already sanitized by classifyProbeAttempt, so `?token=...` variants collapse.
+type probeKey struct {
+	URL    string
+	Param  string
+	Method string
+	Oracle string
+}
+
+// groupProbeAttempts collapses classified (newest-first) attempts into one entry
+// per unique key. The output keeps first-seen order, i.e. each unique probe sits
+// where its most recent attempt was, and takes the latest At across the group.
+// Verdict precedence is confirmed > negative > error.
+func groupProbeAttempts(attempts []probeAttemptDTO) []probeAttemptDTO {
+	out := make([]probeAttemptDTO, 0, len(attempts))
+	index := make(map[probeKey]int, len(attempts))
+	for _, a := range attempts {
+		k := probeKey{URL: a.URL, Param: a.Param, Method: a.Method, Oracle: a.Oracle}
+		i, seen := index[k]
+		if !seen {
+			a.Attempts = 1
+			index[k] = len(out)
+			out = append(out, a)
+			continue
+		}
+		cur := &out[i]
+		cur.Attempts++
+		cur.Verdict = mergeProbeVerdict(cur.Verdict, a.Verdict)
+		if a.At.After(cur.At) {
+			cur.At = a.At
+		}
+	}
+	return out
+}
+
+// mergeProbeVerdict combines two verdicts. Confirmed is sticky (a later clean
+// negative must not erase a real finding); negative beats only error.
+func mergeProbeVerdict(a, b string) string {
+	if probeVerdictRank(b) > probeVerdictRank(a) {
+		return b
+	}
+	return a
+}
+
+func probeVerdictRank(v string) int {
+	switch v {
+	case probeVerdictConfirmed:
+		return 3
+	case probeVerdictNegative:
+		return 2
+	default: // probeVerdictError or anything unexpected
+		return 1
+	}
 }
 
 // classifyProbeAttempt turns activity rows into one report entry. Precedence:

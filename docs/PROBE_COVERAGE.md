@@ -23,8 +23,9 @@ this report cannot distinguish *probed and safe* from *never probed*.
 {
   "task_id": 1,
   "total_probes": 12,
+  "unique_probes": 4,
   "by_oracle": [
-    {"oracle": "sqli_boolean", "attempted": 5, "confirmed": 1, "negative": 4, "error": 0}
+    {"oracle": "sqli_boolean", "attempted": 5, "confirmed": 1, "negative": 4, "error": 0, "unique": 2}
   ],
   "probes": [
     {
@@ -33,6 +34,7 @@ this report cannot distinguish *probed and safe* from *never probed*.
       "param": "q",
       "method": "GET",
       "verdict": "confirmed",
+      "attempts": 3,
       "at": "2026-12-02T08:54:16Z"
     }
   ],
@@ -50,19 +52,61 @@ this report cannot distinguish *probed and safe* from *never probed*.
   - `error` — the attempt produced no trustworthy verdict: the tool call
     failed, the request errored before a verdict line, or the output was
     malformed. It was still *attempted*, so it is never counted as `negative`.
-- `attempted` = `confirmed + negative + error`.
+- `attempted` = `confirmed + negative + error`, counted per **raw attempt**.
+- `total_probes` — the true count of recorded Probe results, i.e. **raw
+  attempts** (independent of the `probes` cap). This field keeps its previous
+  meaning so existing consumers continue to work; use `unique_probes` to tell
+  how many distinct probes those attempts represent.
+- `unique_probes` — number of distinct `(url, param, method, oracle)` keys among
+  the attempts that were aggregated (exact up to the 5000-attempt aggregation
+  bound).
+- `unique` (`by_oracle` row) — distinct keys for that oracle. `attempted` and
+  the verdict counters remain raw-attempt counts, so a row can show
+  `attempted: 177, confirmed: 177, unique: 1` when the campaign hammered the
+  same probe 177 times.
+- `attempts` (`probes` entry) — how many raw attempts were collapsed into this
+  unique entry (always ≥ 1).
 - `unprobed_oracles` — the canonical Probe oracle kinds
   (`agent.ProbeOracleKinds()`) that have **zero** recorded attempts for this
   task. An oracle that was attempted but only errored is **not** listed here;
   it appears in `by_oracle` with `error > 0`.
-- `probes` — most recent first, capped at 500. `truncated: true` means older
-  attempts exist that are not listed; `by_oracle` and `unprobed_oracles` still
-  cover all attempts up to an internal 5000-row aggregation bound.
-- `total_probes` — the true count of recorded Probe results (independent of
-  the `probes` cap).
+- `probes` — **one entry per unique key**, most recent attempt first, capped at
+  500 unique entries. `truncated: true` means the list cannot represent every
+  recorded attempt (more than 500 unique keys, or more than 5000 attempts were
+  not all aggregated); `by_oracle`, `unprobed_oracles` and `unique_probes`
+  still cover all attempts up to the internal 5000-row aggregation bound.
 - `unknown` — an attempt whose oracle could not be attributed (e.g. the tool
   result was garbage and the input was not recorded). It is counted in
   `total_probes` rather than dropped.
+
+## Attempts vs. unique probes
+
+Probe campaigns often repeat the same measurement many times (different payload
+rounds, retries, the agent re-running a probe). Counting every call as a
+separate line makes a report like "`sqli_boolean` confirmed 177" look like 177
+distinct findings when it is 177 attempts against one endpoint/parameter/oracle.
+
+The report therefore collapses attempts by the key
+`(url, param, method, oracle)`:
+
+- **URL sanitization happens before grouping**, so `?token=...` variants (and
+  userinfo/fragment differences) collapse to the same key. The emitted URL is
+  `scheme://host/path` only.
+- Each unique key becomes exactly one `probes[]` entry. `attempts` is the number
+  of raw calls collapsed into it and `at` is the most recent attempt's
+  timestamp.
+- The entry's verdict aggregates its attempts with the precedence
+  **`confirmed` > `negative` > `error`**:
+  - `confirmed` if **any** attempt confirmed — a confirmed measurement is
+    never erased by later negatives;
+  - otherwise `negative` if any attempt produced a clean negative verdict;
+  - otherwise `error`.
+- `probes` is ordered most recent first, where each key's position is set by its
+  most recent attempt.
+
+Aggregates (`total_probes`, `by_oracle.*.attempted/confirmed/negative/error`)
+stay on raw attempts. `unique_probes` and `by_oracle.*.unique` expose the
+deduplicated counts.
 
 ## Data source and privacy
 
