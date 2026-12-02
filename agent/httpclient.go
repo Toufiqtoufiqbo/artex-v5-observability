@@ -145,6 +145,10 @@ type httpCall struct {
 	Insecure        bool
 	FollowRedirects bool
 	NoJar           bool
+	// NoSessionHeaders suppresses the per-host pinned session headers. Tools
+	// that compare explicit identities (AuthzMatrix) must not inherit a token
+	// pinned by an earlier Session/Login call, or every identity would carry it.
+	NoSessionHeaders bool
 }
 
 type httpResult struct {
@@ -347,11 +351,13 @@ func doHTTP(ctx context.Context, c httpCall) (*httpResult, error) {
 	}
 
 	// Session defaults first (per host), then explicit call headers override them.
-	for k, v := range getSessionHeaders(sessionKey(rawURL)) {
-		if k == "" {
-			continue
+	if !c.NoSessionHeaders {
+		for k, v := range getSessionHeaders(sessionKey(rawURL)) {
+			if k == "" {
+				continue
+			}
+			req.Header.Set(k, v)
 		}
-		req.Header.Set(k, v)
 	}
 	for k, v := range c.Headers {
 		if strings.TrimSpace(k) == "" {
