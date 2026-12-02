@@ -98,11 +98,19 @@ func bodyFingerprint(b []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// ProbeOracleKinds returns a copy of the canonical oracle kind list. The list
+// itself lives in oracle_api.go (oracleKinds) so the Probe schema, the
+// probe-coverage denominator and the benchmark bridge share one source of
+// truth: an oracle cannot be advertised without also being countable.
+func ProbeOracleKinds() []string {
+	return OracleKinds()
+}
+
 func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": oracleKinds,
+			"enum": ProbeOracleKinds(),
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
 				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
