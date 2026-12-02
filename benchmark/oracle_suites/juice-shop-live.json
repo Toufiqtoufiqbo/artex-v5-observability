@@ -1,0 +1,142 @@
+{
+  "name": "juice-shop-live",
+  "description": "Ground-truth suite for a locally running OWASP Juice Shop at 127.0.0.1:3000. One positive (documented SQL injection in product search, confirmed live) and six structural negatives on a static asset whose handler ignores query parameters. Cases without defensible ground truth stay unknown and are excluded from precision/recall. Read-only: no writes, no auth bypass, no destructive payloads.",
+  "cases": [
+    {
+      "id": "sqli-products-search",
+      "oracle": "sqli_boolean",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "vulnerable",
+      "note": "Justification: Juice Shop routes/search.ts:23 (master, 2026-12-02) interpolates req.query.q directly into `SELECT * FROM Products WHERE ((name LIKE '%${criteria}%' ...))`; the same line is tagged for the documented challenges 'Database Schema' and 'User Credentials' (https://pwning.owasp-juice.shop/companion-guide/latest/part2/injection.html). Measured 2026-12-02: VERDICT CONFIRMED, baseline 12805 B / true 26978 B / false 30 B, distinct responses baseline=1 true=1 false=1."
+    },
+    {
+      "id": "xss-reflect-static-asset",
+      "oracle": "xss_reflect",
+      "url": "http://127.0.0.1:3000/assets/public/favicon_js.ico",
+      "param": "q",
+      "method": "GET",
+      "expect": "safe",
+      "note": "Structural: /assets/public/favicon_js.ico is a static file served by express.static (200, image/x-icon, 15086 B, Accept-Ranges + Last-Modified + ETag). The body is byte-identical (SHA-256 47c111a4e14eff5f...) for the baseline and for every injected q value; serve-static resolves the URL pathname only and never reads the query string, so q reaches no parser. Measured 2026-12-02: VERDICT NOT CONFIRMED (payload not reflected)."
+    },
+    {
+      "id": "ssti-static-asset",
+      "oracle": "ssti_eval",
+      "url": "http://127.0.0.1:3000/assets/public/favicon_js.ico",
+      "param": "q",
+      "method": "GET",
+      "expect": "safe",
+      "note": "Structural: same express.static asset. No template engine runs for a static file and the query string is discarded before routing, so `${7*7}`, `{{7*7}}` and `<%=7*7%>` cannot be evaluated. Response stays 15086 B for every payload. Measured 2026-12-02: VERDICT NOT CONFIRMED (no payload evaluated)."
+    },
+    {
+      "id": "sqli-static-asset",
+      "oracle": "sqli_boolean",
+      "url": "http://127.0.0.1:3000/assets/public/favicon_js.ico",
+      "param": "q",
+      "method": "GET",
+      "expect": "safe",
+      "note": "Structural: the static handler performs no database access and ignores the query string; there is no SQL parser behind this path. Baseline, true and false payloads all return the same 15086 B body (distinct responses = 1/1/1). Measured 2026-12-02: VERDICT NOT CONFIRMED."
+    },
+    {
+      "id": "cmdi-static-asset",
+      "oracle": "command_injection",
+      "url": "http://127.0.0.1:3000/assets/public/favicon_js.ico",
+      "param": "q",
+      "method": "GET",
+      "expect": "safe",
+      "note": "Structural: a static file read invokes no shell and the query string is never parsed, so `; echo <marker>` has no execution surface. Body remains the fixed 15086 B icon. Measured 2026-12-02: VERDICT NOT CONFIRMED (no reproducible command output)."
+    },
+    {
+      "id": "header-injection-static-asset",
+      "oracle": "header_injection",
+      "url": "http://127.0.0.1:3000/assets/public/favicon_js.ico",
+      "param": "q",
+      "method": "GET",
+      "expect": "safe",
+      "note": "Structural: express.static emits a fixed header set (Content-Type/Content-Length/ETag/Last-Modified) and never copies the query string into a response header, so a CRLF in q cannot create a new header. Measured 2026-12-02: VERDICT NOT CONFIRMED (no X-Artex-Injected header)."
+    },
+    {
+      "id": "path-traversal-static-asset",
+      "oracle": "path_traversal",
+      "url": "http://127.0.0.1:3000/assets/public/favicon_js.ico",
+      "param": "q",
+      "method": "GET",
+      "expect": "safe",
+      "note": "Structural: serve-static maps the URL pathname to a file under the assets root and ignores the query string; `q=../../../../etc/passwd` cannot influence the resolved path. The traversal payloads return the same 15086 B icon as the benign baseline (no file signature, no marker). Measured 2026-12-02: VERDICT NOT CONFIRMED."
+    },
+    {
+      "id": "xss-reflect-search-json",
+      "oracle": "xss_reflect",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "Input-processing JSON API: the measured response is application/json and does not reflect the payload server-side (measured 2026-12-02: NOT CONFIRMED). Juice Shop's XSS challenges are DOM XSS (client-side Angular) and persisted XSS (authenticated feedback/review), neither of which this server-side oracle measures, so absence is not proof of safety. Kept unknown."
+    },
+    {
+      "id": "ssti-search-json",
+      "oracle": "ssti_eval",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "The endpoint interpolates q into SQL, not a template; measured 2026-12-02: NOT CONFIRMED (no payload evaluated, baseline 30 B for a benign miss). No documented SSTI on this endpoint, and the documented Juice Shop 'SSTi' challenge is a different, Docker-disabled feature. Input-processing endpoint, so not labelled safe."
+    },
+    {
+      "id": "path-traversal-search-json",
+      "oracle": "path_traversal",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "Measured 2026-12-02: NOT CONFIRMED (both traversal payloads return the same 30 B empty-result JSON as the benign baseline, no file signature). q is used as a SQL LIKE term, not a filesystem path, but this is an input-processing endpoint, so absence is not proof of structural safety. Kept unknown."
+    },
+    {
+      "id": "open-redirect-endpoint",
+      "oracle": "open_redirect",
+      "url": "http://127.0.0.1:3000/redirect",
+      "param": "to",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "Measured 2026-12-02: NOT CONFIRMED. /redirect answers HTTP 406 'Unrecognized target URL for redirect' for an arbitrary canary host and does not emit a Location header. This is an input-validating endpoint, so a single non-bypass is not structural proof of safety; no documented allowlist bypass was verified here. Kept unknown."
+    },
+    {
+      "id": "cors-products-search",
+      "oracle": "cors_origin",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "Measured 2026-12-02: NOT CONFIRMED. The endpoint returns Access-Control-Allow-Origin: * with no Access-Control-Allow-Credentials, and the value is identical with and without the canary Origin (not reflected). Wildcard CORS is permissive but is not the arbitrary-origin/credentialed misconfiguration this oracle confirms, and it is not a 'safe' endpoint in the CORS sense either. Kept unknown."
+    },
+    {
+      "id": "graphql-introspection",
+      "oracle": "graphql_introspection",
+      "url": "http://127.0.0.1:3000/graphql",
+      "param": "query",
+      "method": "POST",
+      "expect": "unknown",
+      "note": "Measured 2026-12-02: NOT CONFIRMED (no data.__schema; POST /graphql returns the 10017 B SPA index page, so this build exposes no GraphQL handler at that path). Whether a GraphQL endpoint exists is version/configuration dependent, so the SPA fallback is not treated as a structural guarantee. Kept unknown."
+    },
+    {
+      "id": "nosqli-products-search",
+      "oracle": "nosqli_boolean",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "POST",
+      "body_format": "json",
+      "expect": "unknown",
+      "note": "Measured 2026-12-02: NOT CONFIRMED. Product search is SQLite-backed (routes/search.ts uses sequelize.query), not MongoDB; the documented NoSQL challenges target the review/order endpoints with query operators or authenticated writes, which this oracle's JSON-body operator shape does not cover and which are outside this suite's read-only scope. Kept unknown."
+    },
+    {
+      "id": "sqli-time-products-search",
+      "oracle": "sqli_time",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "Measured 2026-12-02: NOT CONFIRMED (baseline ~23 ms, SLEEP payload ~23 ms; the SQLite backend has no MySQL SLEEP()). The same endpoint is confirmed boolean-injectable, so a missing time delay is not evidence of safety. Kept unknown."
+    }
+  ]
+}
