@@ -767,6 +767,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
+	// Oracle-level probe coverage: which Probe (endpoint,param,oracle) attempts
+	// ran and what each verdict was. Distinct from the asset coverage above.
+	mux.HandleFunc("GET /api/tasks/{id}/probe-coverage", s.taskProbeCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("GET /api/tasks/{id}/findings", s.taskFindings)
 	mux.HandleFunc("GET /api/tasks/{id}/intents", s.taskIntents)

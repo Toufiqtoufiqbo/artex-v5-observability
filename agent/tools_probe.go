@@ -98,11 +98,27 @@ func bodyFingerprint(b []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// probeOracleKinds is the single source of truth for the differential oracles
+// the Probe tool exposes. It feeds both the tool schema's kind enum and the
+// probe-coverage report's denominator (which oracles were never attempted), so
+// adding an oracle here makes it countable without touching the report.
+var probeOracleKinds = []string{
+	"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval",
+	"path_traversal", "open_redirect", "cors_origin", "header_injection",
+	"command_injection", "graphql_introspection", "nosqli_boolean",
+	"xxe_canary", "ssrf_canary",
+}
+
+// ProbeOracleKinds returns a copy of the canonical oracle kind list.
+func ProbeOracleKinds() []string {
+	return append([]string(nil), probeOracleKinds...)
+}
+
 func newProbeTool() actool.CoreTool {
 	schema := obj(map[string]any{
 		"kind": map[string]any{
 			"type": "string",
-			"enum": []string{"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval", "path_traversal", "open_redirect", "cors_origin", "header_injection", "command_injection", "graphql_introspection", "nosqli_boolean", "xxe_canary", "ssrf_canary"},
+			"enum": ProbeOracleKinds(),
 			"description": "Oracle to run. sqli_boolean: true/false payload differential. sqli_time: delay-based. " +
 				"xss_reflect: does the payload come back unencoded. xss_stored: write a unique marker via url/param, then re-read read_url (or url with the param removed) and require the unchanged marker to be rendered raw. " +
 				"ssti_eval: does 7*7 evaluate to 49. path_traversal: does a known file leak, or does a traversal path return a reproducible canary that a benign name does not. " +
