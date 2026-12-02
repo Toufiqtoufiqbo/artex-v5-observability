@@ -425,7 +425,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 是可注入的，而 chaining 的判定"问谁该跑"需要方法，不需要模型悟。
 	base = append(base, newLoginTool(), newStrategyTool())
 	// D1：IdorDiff（差分 IDOR 判定）+ Fuzz（参数广度模糊）——同样属于 Phase 2/3。
-	base = append(base, newIdorDiffTool(), newFuzzTool())
+	base = append(base, newIdorDiffTool(), newFuzzTool(), newAuthzMatrixTool())
 	// Phase 5/6：攻击路径（连接发现）+ 回归重测（发现复验）。
 	base = append(base, newAttackPathTool(), newRetestTool())
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
