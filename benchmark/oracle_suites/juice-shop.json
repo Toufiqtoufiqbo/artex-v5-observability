@@ -1,0 +1,60 @@
+{
+  "name": "juice-shop",
+  "description": "Starter suite for a locally running OWASP Juice Shop at 127.0.0.1:3000. Only sqli_boolean on /rest/products/search?q has reviewed ground truth; every other case is marked unknown and is excluded from precision/recall.",
+  "cases": [
+    {
+      "id": "sqli-search",
+      "oracle": "sqli_boolean",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "vulnerable",
+      "note": "reviewed ground truth: measured boolean differential 12805/26978/30 (baseline/true/false response sizes)"
+    },
+    {
+      "id": "xss-search-reflect",
+      "oracle": "xss_reflect",
+      "url": "http://127.0.0.1:3000/",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "no independent ground truth recorded for this parameter; observation only"
+    },
+    {
+      "id": "traversal-search",
+      "oracle": "path_traversal",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "no independent ground truth recorded; the oracle is non-destructive and only reads"
+    },
+    {
+      "id": "cors-search",
+      "oracle": "cors_origin",
+      "url": "http://127.0.0.1:3000/rest/products/search",
+      "param": "q",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "no independent ground truth recorded for the CORS policy of this endpoint"
+    },
+    {
+      "id": "graphql-introspection",
+      "oracle": "graphql_introspection",
+      "url": "http://127.0.0.1:3000/graphql",
+      "param": "query",
+      "method": "POST",
+      "expect": "unknown",
+      "note": "Juice Shop may expose or disable introspection depending on version; only a read-only query is sent"
+    },
+    {
+      "id": "open-redirect",
+      "oracle": "open_redirect",
+      "url": "http://127.0.0.1:3000/redirect",
+      "param": "to",
+      "method": "GET",
+      "expect": "unknown",
+      "note": "no independent ground truth recorded; the canary host is never requested"
+    }
+  ]
+}

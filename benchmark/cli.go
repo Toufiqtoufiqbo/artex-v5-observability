@@ -29,8 +29,9 @@ const usageText = `Usage:
   artex benchmark run -suite ID [-mode offline|live] [-dsn DSN] [-out DIR] [-seed N]
   artex benchmark compare -runs A,B [-out FILE] [-verbose]
   artex benchmark report -run FILE [-out FILE] [-summary]
+  artex benchmark oracles -suite FILE [-out DIR] [-timeout 30s] [-dry-run] [-json]
 
-All commands are read-only except run/report writing to artifact directories.`
+All commands are read-only except run/report/oracles writing to artifact directories.`
 
 // Run is the benchmark subcommand dispatcher. Returns the process exit code.
 func Run(args []string) int {
@@ -49,6 +50,8 @@ func Run(args []string) int {
 		return cmdCompare(args[1:])
 	case "report":
 		return cmdReport(args[1:])
+	case "oracles":
+		return cmdOracles(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown benchmark command: %s\n%s\n", args[0], usageText)
 		return 2
@@ -239,25 +242,25 @@ func cmdRun(args []string) int {
 
 	sm := ComputeSuiteMetrics(suite, results, mode)
 	manifest := RunManifest{
-		RunID:           NewRunID(mode),
-		Mode:            mode,
-		Seed:            seed,
-		BenchmarkSuite:  suite.SuiteID,
-		SuiteVersion:    suite.SuiteVersion,
-		Cases:           len(results),
-		Version:         server.BuildVersion,
-		Os:              runtime.GOOS,
-		Arch:            runtime.GOARCH,
-		GoVersion:       runtime.Version(),
-		ExecutionMode:   "benchmark-runner",
-		StartedAt:       runStart,
-		FinishedAt:      time.Now().UTC(),
-		DurationSecs:    time.Since(runStart).Seconds(),
+		RunID:             NewRunID(mode),
+		Mode:              mode,
+		Seed:              seed,
+		BenchmarkSuite:    suite.SuiteID,
+		SuiteVersion:      suite.SuiteVersion,
+		Cases:             len(results),
+		Version:           server.BuildVersion,
+		Os:                runtime.GOOS,
+		Arch:              runtime.GOARCH,
+		GoVersion:         runtime.Version(),
+		ExecutionMode:     "benchmark-runner",
+		StartedAt:         runStart,
+		FinishedAt:        time.Now().UTC(),
+		DurationSecs:      time.Since(runStart).Seconds(),
 		ConfigFingerprint: configFP,
-		Redactions:       redactions,
-		GitHead:          gitHead,
-		TreeFingerprint:  worktreeFingerprint,
-		WorktreeEntries:  len(strings.Split(worktreeFingerprint, "\n")),
+		Redactions:        redactions,
+		GitHead:           gitHead,
+		TreeFingerprint:   worktreeFingerprint,
+		WorktreeEntries:   len(strings.Split(worktreeFingerprint, "\n")),
 	}
 	if errs := manifest.Validate(); len(errs) > 0 {
 		for _, e := range errs {
