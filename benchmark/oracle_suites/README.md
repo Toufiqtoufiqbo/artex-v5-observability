@@ -108,6 +108,35 @@ are counted in `errors` and listed in the report.
 
 Ratios are `n/a` when their denominator is zero. `n/a` is not a perfect score.
 
+### Ground-truth labelling rules (contract)
+
+A suite is only as good as its `expect` values, so these rules are strict:
+
+- **`vulnerable`** requires **both**:
+  1. the oracle returns `VERDICT: CONFIRMED` on a live run, **and**
+  2. an independent justification: a documented challenge for that exact
+     class/endpoint (name it and cite the URL/source), or the application
+     source/handler showing the vulnerable pattern (cite path and line).
+
+  "The oracle said so" is not independent justification.
+
+- **`safe`** requires **both**:
+  1. the endpoint is **structurally incapable** of the class — for example a
+     static asset served by middleware that ignores query parameters, a
+     404-only path, or a handler that performs no input processing, **and**
+  2. the oracle returns `VERDICT: NOT CONFIRMED` there.
+
+  Record the structural reason in `note`. Do **not** label an endpoint `safe`
+  merely because an oracle did not confirm on an input-processing endpoint:
+  absence of a detection is not proof of safety.
+
+- **`unknown`** is everything else. It is the correct answer whenever the
+  label cannot be justified. `unknown` cases run and are reported but are
+  excluded from precision and recall.
+
+Never relabel `unknown` as `safe` to make the numbers look better. A suite with
+three defensible cases is better than twenty invented ones.
+
 ## Writing your own suite
 
 1. Choose a target you own or have written authorization to test. List every
@@ -146,6 +175,11 @@ Review the `agent/oracle_quality_test.go` corpus and
 - `benchmark/oracle_suites/juice-shop.json` is a starter. Only `sqli_boolean` on
   `/rest/products/search?q` has reviewed ground truth; the rest are `unknown` by
   design, so its precision/recall covers one oracle only.
+- `benchmark/oracle_suites/juice-shop-live.json` is the reviewed live suite
+  (Juice Shop 20.5.0). It has one `vulnerable` case (documented SQL injection in
+  product search), six structural `safe` negatives on a static asset, and eight
+  `unknown` cases. See `juice-shop-live-results.md` for the measured matrix,
+  citations and the explicit list of what remains unknown.
 - The offline self-test (`go test ./benchmark -run TestOracleBenchmarkSelfTest -v`)
   covers three oracles end to end (`sqli_boolean`, `xss_reflect`,
   `path_traversal`) against constructed fixtures. The remaining oracles are
