@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
@@ -115,6 +116,175 @@ func TestSanitizeProbeURLDropsSecrets(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Dedup tests — attempts vs. unique probes. These are pure: no database.
+// ---------------------------------------------------------------------------
+
+func mkProbeInput(t *testing.T, kind, rawURL, param, method string) string {
+	t.Helper()
+	b, err := json.Marshal(probeToolInput{Kind: kind, URL: rawURL, Param: param, Method: method})
+	if err != nil {
+		t.Fatalf("marshal probe input: %v", err)
+	}
+	return string(b)
+}
+
+func mkProbeOutput(oracle, param, verdict string) string {
+	switch verdict {
+	case probeVerdictConfirmed:
+		return "oracle=" + oracle + " param=" + param + "\nVERDICT: CONFIRMED — test\n"
+	case probeVerdictNegative:
+		return "oracle=" + oracle + " param=" + param + "\nVERDICT: NOT CONFIRMED — test\n"
+	default:
+		return "oracle=" + oracle + " param=" + param + "\nexplode: no verdict\n"
+	}
+}
+
+func mkProbeAttempt(t *testing.T, input, detail string, isError bool, at time.Time) pgdb.ProbeAttempt {
+	t.Helper()
+	return pgdb.ProbeAttempt{
+		Input:     json.RawMessage(input),
+		Detail:    detail,
+		IsError:   isError,
+		CreatedAt: at,
+	}
+}
+
+func TestBuildProbeCoverageCollapsesRepeatedProbe(t *testing.T) {
+	base := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	// Same endpoint/parameter/method/oracle, differing only in query token.
+	input := mkProbeInput(t, "sqli_boolean", "http://target.test/search?token=SECRET", "q", "GET")
+	inputVariant := mkProbeInput(t, "sqli_boolean", "http://target.test/search?token=OTHER", "q", "GET")
+
+	attempts := []pgdb.ProbeAttempt{
+		mkProbeAttempt(t, input, mkProbeOutput("sqli_boolean", "q", probeVerdictNegative), false, base),
+		mkProbeAttempt(t, inputVariant, mkProbeOutput("sqli_boolean", "q", probeVerdictNegative), false, base.Add(-time.Minute)),
+		mkProbeAttempt(t, input, mkProbeOutput("sqli_boolean", "q", probeVerdictConfirmed), false, base.Add(-2*time.Minute)),
+	}
+	r := buildProbeCoverage(1, attempts, len(attempts), false)
+
+	if r.TotalProbes != 3 {
+		t.Fatalf("total_probes=%d want 3 raw attempts", r.TotalProbes)
+	}
+	if r.UniqueProbes != 1 {
+		t.Fatalf("unique_probes=%d want 1: %+v", r.UniqueProbes, r.Probes)
+	}
+	if len(r.Probes) != 1 {
+		t.Fatalf("probes=%d want 1: %+v", len(r.Probes), r.Probes)
+	}
+	p := r.Probes[0]
+	if p.Attempts != 3 {
+		t.Fatalf("attempts=%d want 3", p.Attempts)
+	}
+	if p.Verdict != probeVerdictConfirmed {
+		t.Fatalf("verdict=%q want confirmed (a confirmed measurement is sticky)", p.Verdict)
+	}
+	if !p.At.Equal(base) {
+		t.Fatalf("at=%s want most recent %s", p.At, base)
+	}
+	if p.URL != "http://target.test/search" {
+		t.Fatalf("url=%q must be sanitized and query-free", p.URL)
+	}
+	if len(r.ByOracle) != 1 {
+		t.Fatalf("by_oracle=%+v want one row", r.ByOracle)
+	}
+	st := r.ByOracle[0]
+	if st.Unique != 1 || st.Attempted != 3 || st.Confirmed != 1 || st.Negative != 2 || st.Error != 0 {
+		t.Fatalf("by_oracle=%+v want {attempted:3 confirmed:1 negative:2 error:0 unique:1}", st)
+	}
+}
+
+func TestBuildProbeCoverageKeepsDistinctKeysSeparate(t *testing.T) {
+	base := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	cases := []struct {
+		kind, url, param, method string
+	}{
+		{"sqli_boolean", "http://target.test/search", "q", "GET"},
+		{"sqli_boolean", "http://target.test/search", "id", "GET"},
+		{"sqli_boolean", "http://target.test/other", "q", "GET"},
+		{"xss_reflect", "http://target.test/search", "q", "GET"},
+		{"xss_reflect", "http://target.test/search", "q", "POST"},
+	}
+	attempts := make([]pgdb.ProbeAttempt, 0, len(cases))
+	for i, c := range cases {
+		attempts = append(attempts, mkProbeAttempt(t,
+			mkProbeInput(t, c.kind, c.url, c.param, c.method),
+			mkProbeOutput(c.kind, c.param, probeVerdictNegative),
+			false, base.Add(-time.Duration(i)*time.Minute)))
+	}
+	r := buildProbeCoverage(2, attempts, len(attempts), false)
+	if r.UniqueProbes != len(cases) {
+		t.Fatalf("unique_probes=%d want %d", r.UniqueProbes, len(cases))
+	}
+	if len(r.Probes) != len(cases) {
+		t.Fatalf("probes=%d want %d", len(r.Probes), len(cases))
+	}
+	for _, p := range r.Probes {
+		if p.Attempts != 1 {
+			t.Fatalf("distinct key %+v must have attempts=1", p)
+		}
+	}
+}
+
+func TestBuildProbeCoverageVerdictPrecedence(t *testing.T) {
+	base := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	input := mkProbeInput(t, "sqli_time", "http://target.test/search", "q", "GET")
+	cases := []struct {
+		name     string
+		verdicts []string
+		want     string
+	}{
+		{"only errors", []string{probeVerdictError, probeVerdictError}, probeVerdictError},
+		{"negative plus error", []string{probeVerdictNegative, probeVerdictError}, probeVerdictNegative},
+		{"confirmed plus negative plus error", []string{probeVerdictError, probeVerdictNegative, probeVerdictConfirmed}, probeVerdictConfirmed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := make([]pgdb.ProbeAttempt, 0, len(tc.verdicts))
+			for i, v := range tc.verdicts {
+				attempts = append(attempts, mkProbeAttempt(t, input,
+					mkProbeOutput("sqli_time", "q", v), v == probeVerdictError,
+					base.Add(-time.Duration(i)*time.Minute)))
+			}
+			r := buildProbeCoverage(3, attempts, len(attempts), false)
+			if r.UniqueProbes != 1 || len(r.Probes) != 1 {
+				t.Fatalf("want one unique probe, got unique=%d probes=%+v", r.UniqueProbes, r.Probes)
+			}
+			if r.Probes[0].Attempts != len(tc.verdicts) {
+				t.Fatalf("attempts=%d want %d", r.Probes[0].Attempts, len(tc.verdicts))
+			}
+			if r.Probes[0].Verdict != tc.want {
+				t.Fatalf("verdict=%q want %q", r.Probes[0].Verdict, tc.want)
+			}
+			if r.ByOracle[0].Unique != 1 {
+				t.Fatalf("by_oracle unique=%d want 1", r.ByOracle[0].Unique)
+			}
+		})
+	}
+}
+
+func TestBuildProbeCoverageQueryVariantsCollapseSanitized(t *testing.T) {
+	base := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	attempts := []pgdb.ProbeAttempt{
+		mkProbeAttempt(t,
+			mkProbeInput(t, "xss_reflect", "http://user:pass@target.test/search?token=AAA#frag", "q", "GET"),
+			mkProbeOutput("xss_reflect", "q", probeVerdictNegative), false, base),
+		mkProbeAttempt(t,
+			mkProbeInput(t, "xss_reflect", "http://target.test/search?token=BBB&next=1", "q", "GET"),
+			mkProbeOutput("xss_reflect", "q", probeVerdictNegative), false, base.Add(-time.Minute)),
+	}
+	r := buildProbeCoverage(4, attempts, len(attempts), false)
+	if r.UniqueProbes != 1 || len(r.Probes) != 1 {
+		t.Fatalf("query variants must collapse, unique=%d probes=%+v", r.UniqueProbes, r.Probes)
+	}
+	if r.Probes[0].Attempts != 2 {
+		t.Fatalf("attempts=%d want 2", r.Probes[0].Attempts)
+	}
+	if r.Probes[0].URL != "http://target.test/search" {
+		t.Fatalf("emitted url=%q must be scheme://host/path with no query/userinfo", r.Probes[0].URL)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // PG-backed handler test
 // ---------------------------------------------------------------------------
 
@@ -201,6 +371,9 @@ func TestTaskProbeCoveragePG(t *testing.T) {
 	if report.TotalProbes != 5 {
 		t.Fatalf("total_probes=%d want 5 (report=%s)", report.TotalProbes, body)
 	}
+	if report.UniqueProbes != 5 {
+		t.Fatalf("unique_probes=%d want 5 (report=%s)", report.UniqueProbes, body)
+	}
 	if report.Truncated {
 		t.Fatal("truncated must be false under the cap")
 	}
@@ -211,10 +384,10 @@ func TestTaskProbeCoveragePG(t *testing.T) {
 		stats[st.Oracle] = st
 	}
 	wantStats := map[string]probeOracleStatDTO{
-		"sqli_boolean": {Oracle: "sqli_boolean", Attempted: 2, Confirmed: 1, Negative: 1, Error: 0},
-		"xss_reflect":  {Oracle: "xss_reflect", Attempted: 1, Confirmed: 0, Negative: 1, Error: 0},
-		"ssrf_canary":  {Oracle: "ssrf_canary", Attempted: 1, Confirmed: 0, Negative: 0, Error: 1},
-		"unknown":      {Oracle: "unknown", Attempted: 1, Confirmed: 0, Negative: 0, Error: 1},
+		"sqli_boolean": {Oracle: "sqli_boolean", Attempted: 2, Confirmed: 1, Negative: 1, Error: 0, Unique: 2},
+		"xss_reflect":  {Oracle: "xss_reflect", Attempted: 1, Confirmed: 0, Negative: 1, Error: 0, Unique: 1},
+		"ssrf_canary":  {Oracle: "ssrf_canary", Attempted: 1, Confirmed: 0, Negative: 0, Error: 1, Unique: 1},
+		"unknown":      {Oracle: "unknown", Attempted: 1, Confirmed: 0, Negative: 0, Error: 1, Unique: 1},
 	}
 	for k, want := range wantStats {
 		if got := stats[k]; got != want {
@@ -225,7 +398,7 @@ func TestTaskProbeCoveragePG(t *testing.T) {
 		t.Fatalf("by_oracle has %d buckets want %d: %s", len(stats), len(wantStats), body)
 	}
 
-	// Newest first.
+	// Newest first; one entry per unique key, so all five attempts are distinct.
 	if len(report.Probes) != 5 {
 		t.Fatalf("probes=%d want 5", len(report.Probes))
 	}
@@ -234,6 +407,11 @@ func TestTaskProbeCoveragePG(t *testing.T) {
 	}
 	if report.Probes[0].Verdict != probeVerdictError {
 		t.Fatalf("probes[0].verdict=%q want error", report.Probes[0].Verdict)
+	}
+	for _, p := range report.Probes {
+		if p.Attempts != 1 {
+			t.Fatalf("probe %+v attempts=%d want 1", p, p.Attempts)
+		}
 	}
 
 	byOracle := map[string][]probeAttemptDTO{}
@@ -293,14 +471,15 @@ func TestTaskProbeCoveragePG(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("truncated status=%d body=%s", code, body)
 	}
-	if !report.Truncated || report.TotalProbes != 5 || len(report.Probes) != 2 {
-		t.Fatalf("truncation: truncated=%v total=%d probes=%d body=%s", report.Truncated, report.TotalProbes, len(report.Probes), body)
+	if !report.Truncated || report.TotalProbes != 5 || report.UniqueProbes != 5 || len(report.Probes) != 2 {
+		t.Fatalf("truncation: truncated=%v total=%d unique=%d probes=%d body=%s",
+			report.Truncated, report.TotalProbes, report.UniqueProbes, len(report.Probes), body)
 	}
 	stats = map[string]probeOracleStatDTO{}
 	for _, st := range report.ByOracle {
 		stats[st.Oracle] = st
 	}
-	if got := stats["sqli_boolean"]; got.Attempted != 2 || got.Confirmed != 1 {
+	if got := stats["sqli_boolean"]; got.Attempted != 2 || got.Confirmed != 1 || got.Unique != 2 {
 		t.Fatalf("truncated report must keep exact aggregates, sqli=%+v body=%s", got, body)
 	}
 	unprobed = map[string]bool{}
