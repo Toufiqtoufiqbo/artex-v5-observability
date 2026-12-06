@@ -45,8 +45,13 @@ func evidenceFixture(t *testing.T) (*Store, db.RecordFindingInput, string) {
 	return store, in, dir
 }
 
-func seedExchange(t *testing.T, s *Store, id string, body []byte, spill bool) {
+// seedExchange records a fixture exchange and cites it in explorationID's
+// activity ledger, which is what makes it eligible for binding. A test that
+// wants an *unowned* exchange (provenance negative cases) must use
+// seedNamedExchange instead.
+func seedExchange(t *testing.T, s *Store, explorationID int64, id string, body []byte, spill bool) {
 	t.Helper()
+	citeTraffic(t, s, explorationID, id)
 	var blob any
 	inline := body
 	if spill {
@@ -77,7 +82,7 @@ func TestEvidenceBindingLifecycle(t *testing.T) {
 	ctx := context.Background()
 	large := bytes.Repeat([]byte{0, 1, 2, 255, 'a', 'b'}, 180000)
 	for i := 0; i < 3; i++ {
-		seedExchange(t, s, fmt.Sprint(i), large, i == 2)
+		seedExchange(t, s, in.ExplorationID, fmt.Sprint(i), large, i == 2)
 	}
 	refs := []db.TrafficRef{{TrafficID: "0", Role: "baseline", Note: "normal"}, {TrafficID: "1", Role: "proof", Note: "proof"}, {TrafficID: "2", Role: "verification", Note: "binary"}}
 	r, err := s.Record(ctx, in, refs)
@@ -176,7 +181,7 @@ func TestEvidenceBindingLifecycle(t *testing.T) {
 func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 	s, in, dir := evidenceFixture(t)
 	ctx := context.Background()
-	seedExchange(t, s, "valid", []byte("OK"), false)
+	seedExchange(t, s, in.ExplorationID, "valid", []byte("OK"), false)
 	counts := func() (findings, nodes int) {
 		s.DB.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1`, in.TaskID).Scan(&findings)
 		s.DB.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='finding'`, in.ExplorationID).Scan(&nodes)
@@ -189,7 +194,7 @@ func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 			local := *s
 			switch kind {
 			case "missing_body":
-				seedExchange(t, s, "broken", []byte("more than preview"), false)
+				seedExchange(t, s, in.ExplorationID, "broken", []byte("more than preview"), false)
 				s.Traffic.DB().Exec(`UPDATE exchange_bodies SET resp_body=? WHERE id='broken'`, []byte("x"))
 				refs = []db.TrafficRef{{TrafficID: "valid"}, {TrafficID: "broken"}}
 			case "disk_failure":
@@ -218,6 +223,7 @@ func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	citeTraffic(t, s, in.ExplorationID, "old")
 	if _, err = s.Record(ctx, in, []db.TrafficRef{{TrafficID: "old"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +235,7 @@ func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 func TestEvidenceConcurrentBindAndDelete(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
-	seedExchange(t, s, "race", bytes.Repeat([]byte("large"), 90000), true)
+	seedExchange(t, s, in.ExplorationID, "race", bytes.Repeat([]byte("large"), 90000), true)
 	r, err := s.Record(ctx, in, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +284,7 @@ func TestEvidenceConcurrentBindAndDelete(t *testing.T) {
 func TestEvidenceGCGraceAndActiveRestore(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
-	seedExchange(t, s, "gc", []byte("unique unreferenced gc body"), false)
+	seedExchange(t, s, in.ExplorationID, "gc", []byte("unique unreferenced gc body"), false)
 	f, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "gc"}})
 	if err != nil {
 		t.Fatal(err)

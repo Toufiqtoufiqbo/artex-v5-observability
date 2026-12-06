@@ -65,7 +65,7 @@ const proxyAuthUser = "artex"
 // ARTEX_PROXY_AUTH=off — no gate; the proxy answers directly on its public port
 // (legacy behavior, for regression bisecting only).
 const (
-	proxyAuthEnv     = "ARTEX_PROXY_AUTH"
+	proxyAuthEnv      = "ARTEX_PROXY_AUTH"
 	proxyAuthRequired = "required"
 	proxyAuthOptional = "optional"
 	proxyAuthOff      = "off"
@@ -100,17 +100,20 @@ const proxyDialTimeout = 10 * time.Second
 
 type proxyGuard struct {
 	pub       net.Listener
-	backend   string // "host:port" mproxy actually listens on (loopback, private)
-	token     string // per-run secret, compared in constant time
-	require   bool   // false = ARTEX_PROXY_AUTH=optional (clients that cannot authenticate)
+	backend   string                     // "host:port" mproxy actually listens on (loopback, private)
+	token     string                     // per-run secret, compared in constant time
+	require   bool                       // false = ARTEX_PROXY_AUTH=optional (clients that cannot authenticate)
+	resolve   func(string) (int64, bool) // Gate A 1.5: per-task capture capabilities
 	closeOnce sync.Once
 	closed    chan struct{}
 }
 
 // newProxyGuard serves pubAddr and forwards authenticated requests to backend.
 // It returns the guard already accepting, so callers can learn the resolved
-// address (":0" / empty host → OS-chosen port) before mproxy starts.
-func newProxyGuard(pubAddr, backend, token string, require bool) (*proxyGuard, error) {
+// address (":0" / empty host → OS-chosen port) before mproxy starts. resolve,
+// when non-nil, accepts additional opaque capabilities (Gate A 1.5) without
+// teaching the gate which task they belong to.
+func newProxyGuard(pubAddr, backend, token string, require bool, resolve func(string) (int64, bool)) (*proxyGuard, error) {
 	if pubAddr == "" {
 		return nil, errors.New("proxy guard: empty public address")
 	}
@@ -118,7 +121,7 @@ func newProxyGuard(pubAddr, backend, token string, require bool) (*proxyGuard, e
 	if err != nil {
 		return nil, err
 	}
-	g := &proxyGuard{pub: ln, backend: backend, token: token, require: require, closed: make(chan struct{})}
+	g := &proxyGuard{pub: ln, backend: backend, token: token, require: require, resolve: resolve, closed: make(chan struct{})}
 	go g.serve()
 	return g, nil
 }
@@ -224,41 +227,57 @@ func readRequestHead(br *bufio.Reader) ([]byte, error) {
 }
 
 // authorized parses the head and validates Proxy-Authorization against the
-// per-run token. Both the Basic and Bearer schemes are accepted: Basic is what
-// bash tools send when the proxy URL carries user:pass@host, Bearer is what
-// in-process clients that set the header directly use. A guard configured with
-// require=false accepts any credential-less client (see proxyAuthMode).
+// per-run token or an issued capture capability. Both the Basic and Bearer
+// schemes are accepted: Basic is what bash tools send when the proxy URL carries
+// user:pass@host, Bearer is what in-process clients that set the header directly
+// use. A guard configured with require=false accepts any credential-less client
+// (see proxyAuthMode).
 func (g *proxyGuard) authorized(head []byte) bool {
 	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
 	if err != nil {
 		return false
 	}
-	if proxyCredentialOK(req.Header.Get("Proxy-Authorization"), g.token) {
+	header := req.Header.Get("Proxy-Authorization")
+	if proxyCredentialOK(header, g.token) {
 		return true
 	}
-	return !g.require && strings.TrimSpace(req.Header.Get("Proxy-Authorization")) == ""
+	if tok, ok := proxyCredentialToken(header); ok && g.resolve != nil {
+		if _, ok := g.resolve(tok); ok {
+			return true
+		}
+	}
+	return !g.require && strings.TrimSpace(header) == ""
 }
 
-func proxyCredentialOK(header, token string) bool {
+// proxyCredentialToken extracts the presented secret from a Proxy-Authorization
+// header (Basic user:pass or Bearer token). The username of Basic must be the
+// fixed ARTEX runtime user; anything else is not a credential we issued.
+func proxyCredentialToken(header string) (string, bool) {
 	v := strings.TrimSpace(header)
-	if v == "" || token == "" {
-		return false
+	if v == "" {
+		return "", false
 	}
 	if rest, ok := strings.CutPrefix(v, "Bearer "); ok {
-		return constEq(rest, token)
+		rest = strings.TrimSpace(rest)
+		return rest, rest != ""
 	}
 	if rest, ok := strings.CutPrefix(v, "Basic "); ok {
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest))
 		if err != nil {
-			return false
+			return "", false
 		}
 		user, pass, found := strings.Cut(string(raw), ":")
-		if !found {
-			return false
+		if !found || !constEq(user, proxyAuthUser) || pass == "" {
+			return "", false
 		}
-		return constEq(user, proxyAuthUser) && constEq(pass, token)
+		return pass, true
 	}
-	return false
+	return "", false
+}
+
+func proxyCredentialOK(header, token string) bool {
+	got, ok := proxyCredentialToken(header)
+	return ok && token != "" && constEq(got, token)
 }
 
 func constEq(a, b string) bool {

@@ -53,9 +53,9 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	if r := request("PUT", "/api/settings", `{"agent_traffic_binding":false}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
 	}
-	seedServerEvidenceFlow(t, s, "handoff-proof", []byte("verified local proof"))
-	seedServerEvidenceFlow(t, s, "handoff-baseline", []byte("local baseline"))
-	seedServerEvidenceFlow(t, s, "handoff-verification", []byte{0, 1, 255})
+	seedServerEvidenceFlow(t, s, initial.FindingID, "handoff-proof", []byte("verified local proof"))
+	seedServerEvidenceFlow(t, s, initial.FindingID, "handoff-baseline", []byte("local baseline"))
+	seedServerEvidenceFlow(t, s, initial.FindingID, "handoff-verification", []byte{0, 1, 255})
 	// Manual binding is independent of the Agent switch.
 	if r := request("POST", fmt.Sprintf("/api/exploration/findings/%d/traffic", initial.FindingID), `{"traffic_refs":[{"traffic_id":"handoff-proof"}]}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
@@ -285,8 +285,8 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	if err := s.m.SetTrafficEnabled(true); err != nil {
 		t.Fatal(err)
 	}
-	seedServerEvidenceFlow(t, s, "reporter-proof", []byte("local proof payload"))
-	seedServerEvidenceFlow(t, s, "reporter-baseline", []byte("local normal response"))
+	seedServerEvidenceFlow(t, s, f.FindingID, "reporter-proof", []byte("local proof payload"))
+	seedServerEvidenceFlow(t, s, f.FindingID, "reporter-baseline", []byte("local normal response"))
 	tools, def, cleanup := agent.AugmentTools(ctx, "reporter", nil)
 	defer cleanup()
 	if !strings.Contains(def.FindingGuidance, "报告前自动关联流量") || !strings.Contains(def.FindingGuidance, "绑定成功后重新调用") {
@@ -296,6 +296,10 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 		workflowTool(t, tools, name)
 	}
 	finding, _ := pg.GetFinding(f.FindingID)
+	// Production execution always runs with a trusted RunInfo describing the
+	// current task; reporter traffic tools are task-scoped. Replicate that here
+	// so the raw reads are authorized against this task's activity ledger.
+	ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: *finding.TaskID})
 	detail := workflowCall(t, ctx, workflowTool(t, tools, "get_task_node_detail"), map[string]any{"task_id": fmt.Sprint(*finding.TaskID), "id": f.NodeID}, false)
 	if !strings.Contains(detail, `"finding_id"`) || !strings.Contains(detail, `"finding_node_id"`) {
 		t.Fatal("reporter lacks explicit ID mapping")

@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -104,6 +106,11 @@ var (
 	captureProxyMu sync.RWMutex
 	captureProxy   *url.URL
 	captureRoots   *x509.CertPool // CA of the recording MITM, when supplied
+	// captureProxyResolver, when installed by the trusted server, selects the
+	// proxy for one request from its execution context (Gate A 1.5: the task's
+	// capture capability). It never grants destination authority; scopeGuard
+	// still authorizes the logical target first.
+	captureProxyResolver func(context.Context) *url.URL
 )
 
 // SetCaptureProxy points target-assessment HTTP clients at the platform's
@@ -132,7 +139,9 @@ func parseCaptureProxy(addr, caCertPath string) (*url.URL, *x509.CertPool, error
 	}
 	u, err := url.Parse(addr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("capture proxy: invalid address %q: %w", addr, err)
+		// The address embeds the proxy credential as userinfo. Do not echo it
+		// (or url.Parse's message, which quotes the raw URL) into logs.
+		return nil, nil, errors.New("capture proxy: invalid address")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, nil, fmt.Errorf("capture proxy: unsupported scheme %q (need http/https)", u.Scheme)
@@ -168,7 +177,34 @@ func captureProxyConfig() (*url.URL, *x509.CertPool) {
 	return captureProxy, captureRoots
 }
 
-func egressHTTPProxyPolicy(*http.Request) (*url.URL, error) {
+// SetCaptureProxyResolver installs the trusted, context-aware proxy selector
+// used by target-assessment HTTP clients. nil restores the process-wide proxy.
+// The resolver must return nil (or the same proxy) for contexts without a
+// trusted task identity; it must never widen destination scope.
+func SetCaptureProxyResolver(fn func(context.Context) *url.URL) {
+	captureProxyMu.Lock()
+	captureProxyResolver = fn
+	captureProxyMu.Unlock()
+}
+
+// captureProxyFor returns the proxy for one request. A per-context selection
+// wins when installed; otherwise the process-wide recording proxy applies.
+func captureProxyFor(ctx context.Context) *url.URL {
+	captureProxyMu.RLock()
+	resolve, proxy := captureProxyResolver, captureProxy
+	captureProxyMu.RUnlock()
+	if resolve != nil {
+		if u := resolve(ctx); u != nil {
+			return u
+		}
+	}
+	return proxy
+}
+
+func egressHTTPProxyPolicy(req *http.Request) (*url.URL, error) {
+	if req != nil {
+		return captureProxyFor(req.Context()), nil
+	}
 	proxy, _ := captureProxyConfig()
 	return proxy, nil
 }

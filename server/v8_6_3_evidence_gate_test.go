@@ -76,6 +76,7 @@ func seedGateExchange(t *testing.T, tr *traffic.Traffic, id string, body []byte)
 func TestFindingDetailReflectsEvidenceValidity_v863(t *testing.T) {
 	s, _, store, fid := newEvidenceGateServer(t)
 	seedGateExchange(t, s.m.traffic, "v863-gate", []byte("gate body"))
+	citeServerTraffic(t, s.m.pg, findingExplorationID(t, s.m.pg, fid), "v863-gate")
 	r, err := store.Bind(context.Background(), fid, []db.TrafficRef{{TrafficID: "v863-gate", Role: "proof"}})
 	if err != nil {
 		t.Fatal(err)

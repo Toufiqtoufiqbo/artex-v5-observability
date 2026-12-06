@@ -472,6 +472,22 @@ func (s *Server) syncCaptureProxy() {
 		// Credentialed form (Z2): the recording proxy authenticates its clients,
 		// and Go's transport turns the userinfo into Proxy-Authorization.
 		addr, ca = s.m.ProxyAuthAddr(), s.m.ProxyCACert()
+		// Gate A 1.5: in-process target-assessment clients present the task's
+		// capture capability, selected from the trusted execution context, so
+		// their exchanges are attributed at capture time.
+		agent.SetCaptureProxyResolver(func(ctx context.Context) *url.URL {
+			if s.m == nil || s.m.traffic == nil || !s.m.TrafficEnabled() {
+				return nil
+			}
+			raw := s.m.ProxyAuthAddrForTask(agent.RunInfoFrom(ctx).TaskID)
+			u, err := url.Parse(raw)
+			if err != nil {
+				return nil
+			}
+			return u
+		})
+	} else {
+		agent.SetCaptureProxyResolver(nil)
 	}
 	if err := agent.SetCaptureProxy(addr, ca); err != nil {
 		log.Printf("[evidence] capture proxy wiring skipped: %v", err)

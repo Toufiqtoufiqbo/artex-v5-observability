@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
@@ -67,7 +68,7 @@ func TestManagerProxyAddrHidesCredential(t *testing.T) {
 func TestHTTPProxyTransportNormalizesProxyURL(t *testing.T) {
 	s := &Server{m: &Manager{dir: t.TempDir()}}
 	for _, proxy := range []string{"127.0.0.1:9999", "http://127.0.0.1:9999", "http://user:token@127.0.0.1:9999"} {
-		tr := s.httpProxyTransport(httpExec{Proxy: proxy})
+		tr := s.httpProxyTransport(context.Background(), httpExec{Proxy: proxy})
 		if tr == nil || tr.Proxy == nil {
 			t.Fatalf("proxy %q produced no transport", proxy)
 		}
@@ -87,7 +88,7 @@ func TestHTTPProxyTransportNormalizesProxyURL(t *testing.T) {
 			t.Fatalf("proxy %q resolved to %q, want %q", proxy, u, want)
 		}
 	}
-	if tr := s.httpProxyTransport(httpExec{Proxy: ""}); tr != nil {
+	if tr := s.httpProxyTransport(context.Background(), httpExec{Proxy: ""}); tr != nil {
 		t.Fatalf("empty proxy must mean direct (nil), got %+v", tr)
 	}
 }

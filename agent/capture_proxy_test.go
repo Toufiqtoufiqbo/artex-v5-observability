@@ -39,6 +39,21 @@ func TestCaptureProxyRejectsNonLoopback(t *testing.T) {
 	}
 }
 
+// The proxy address embeds the bearer credential as userinfo. A malformed
+// address must not echo that credential into the error, because the server logs
+// this error when capture-proxy wiring fails.
+func TestCaptureProxyErrorDoesNotEchoCredential(t *testing.T) {
+	resetCaptureProxy(t)
+	const token = "deadbeefdeadbeefdeadbeefdeadbeef"
+	err := SetCaptureProxy("http://artex:"+token+"@[::1", "")
+	if err == nil {
+		t.Fatal("malformed proxy address should be rejected")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked the proxy credential: %v", err)
+	}
+}
+
 func TestCaptureProxyRoutesHTTPRequest(t *testing.T) {
 	resetCaptureProxy(t)
 

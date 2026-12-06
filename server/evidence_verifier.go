@@ -81,16 +81,19 @@ func (v *trafficEvidenceVerifier) VerifyFact(ctx context.Context, taskID int64, 
 			return err
 		}
 		for _, id := range ids {
-			req, resp, err := v.traffic.Get(id)
-			if err != nil {
-				return fmt.Errorf("cited traffic %q is not a recorded exchange", id)
-			}
+			// Authorize BEFORE reading the exchange: the citation check is the
+			// task-local ownership proof, and no traffic content should be
+			// assembled for an id this task never used.
 			local, err := v.pg.Exploration(expID).ActivityCitesTrafficID(ctx, id)
 			if err != nil {
 				return fmt.Errorf("task-local traffic check failed: %v", err)
 			}
 			if !local {
 				return fmt.Errorf("cited traffic %q was not used in this task", id)
+			}
+			req, resp, err := v.traffic.Get(id)
+			if err != nil {
+				return fmt.Errorf("cited traffic %q is not a recorded exchange", id)
 			}
 			if !claimMatchesExchange(claim, req, resp) {
 				return fmt.Errorf("cited traffic %q does not contain the claimed request/status", id)

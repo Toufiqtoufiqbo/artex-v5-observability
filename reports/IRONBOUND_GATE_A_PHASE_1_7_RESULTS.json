@@ -1,0 +1,409 @@
+{
+  "operation": "ARTEX OPERATION IRONBOUND GATE A FINALIZATION PHASE 1.7",
+  "date": "2026-12-06",
+  "scope": "Gate A only",
+  "baseline_commit": "8f37c3af38f1ff22a87e009a8500579b4f338c7f",
+  "baseline_root_tree": "b28fed0c48c4f053387293ace098691cd4c7bad1",
+  "development_branch": "work/ironbound-gate-a",
+  "head_commit": "8f37c3af38f1ff22a87e009a8500579b4f338c7f",
+  "head_tree": "b28fed0c48c4f053387293ace098691cd4c7bad1",
+  "workspace": "C:/Users/Rahim/AppData/Local/Temp/opencode/obs-repo-ironbound-gate-a",
+  "workspace_verified": true,
+  "working_tree_state": {
+    "status_entries": 90,
+    "modified": 28,
+    "untracked": 62,
+    "committed": false,
+    "pushed": false
+  },
+  "constraints_respected": {
+    "no_commit": true,
+    "no_push": true,
+    "no_merge": true,
+    "no_tag": true,
+    "no_release": true,
+    "no_destructive_git": true,
+    "no_production_database": true,
+    "no_real_secrets_in_reports": true
+  },
+  "backup": {
+    "path": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-phase-1.7-backup",
+    "files": 1331,
+    "bytes": 21481134,
+    "manifest": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-backup-manifest.sha256",
+    "verified_against_workspace_at_creation": true,
+    "missing_at_creation": 0,
+    "hash_mismatches_at_creation": 0,
+    "preserved": true
+  },
+  "phase_1_7_source_changes": [
+    "traffic/capture.go: captureMu; serialized issue/revoke with fail-closed publication order",
+    "traffic/traffic.go: captureConns stores token; response-time re-resolution; invalid presented credential clears connection attribution",
+    "agent/egress_policy.go: malformed capture-proxy error redacted",
+    "traffic/capture_ownership_test.go: keep-alive revocation, concurrent issue/revoke, 407 credential, historical-owner assertions",
+    "agent/capture_proxy_test.go: credential-redaction regression test",
+    "server/capture_lifecycle_test.go: archive/delete revocation through the real proxy and API",
+    ".github/workflows/gate-a-race.yml: permissions contents: read; Phase 1.7 status comment"
+  ],
+  "build_and_static": {
+    "go_version": "go1.26.11",
+    "goos": "windows",
+    "goarch": "amd64",
+    "cgo_enabled": "0",
+    "build": {
+      "command": "go build ./...",
+      "exit": 0,
+      "seconds": 8.39,
+      "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-build/build.log"
+    },
+    "vet": {
+      "command": "go vet ./...",
+      "exit": 0,
+      "seconds": 2.95,
+      "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-build/vet.log"
+    },
+    "gofmt_changed_files_clean": true,
+    "git_diff_check_clean": true
+  },
+  "security_matrix": {
+    "database": "artex_gate_a_17_security",
+    "total_unique_tests": 42,
+    "total_failures": 0,
+    "runs": [
+      {
+        "name": "security-traffic",
+        "package": "./traffic",
+        "tests": 23,
+        "pass": 23,
+        "fail": 0,
+        "exit": 0,
+        "seconds": 6.67,
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/traffic.log"
+      },
+      {
+        "name": "security-db",
+        "package": "./db",
+        "tests": 4,
+        "pass": 4,
+        "fail": 0,
+        "exit": 0,
+        "seconds": 4.57,
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/db.log"
+      },
+      {
+        "name": "security-server-including-lifecycle",
+        "package": "./server",
+        "tests": 15,
+        "pass": 15,
+        "fail": 0,
+        "exit": 0,
+        "seconds": 13.0,
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/server.log"
+      },
+      {
+        "name": "security-lifecycle-recheck",
+        "package": "./server",
+        "tests": 2,
+        "pass": 2,
+        "fail": 0,
+        "exit": 0,
+        "seconds": 1.55,
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/lifecycle.log"
+      }
+    ],
+    "full_traffic_package": {
+      "command": "go test ./traffic -count=1",
+      "result": "PASS",
+      "seconds": 15.612,
+      "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-traffic-full.log"
+    }
+  },
+  "full_suite": {
+    "command": "go test ./... -count=1",
+    "database": "artex_gate_a_17_full",
+    "exit": 1,
+    "seconds": 179.91,
+    "green": false,
+    "packages_total": 22,
+    "packages_ok": 19,
+    "packages_no_tests": 1,
+    "packages_fail": 2,
+    "failing_packages": ["agent", "server"],
+    "failing_tests": [
+      {
+        "test": "TestGraphOverviewExpandsAssociatedCompanyScope",
+        "message": "blackboard_inheritance_test.go:87: task scope missing: <nil>",
+        "classification": "PRE_EXISTING_REPRODUCED"
+      },
+      {
+        "test": "TestCoreTaskLifecyclePG",
+        "message": "core_test.go:88: expected goal nodes seeded, got 0",
+        "classification": "PRE_EXISTING_REPRODUCED"
+      },
+      {
+        "test": "TestSyntheticSecretsNotExposedViaProfilesAPI",
+        "message": "testing.go:1464: TempDir RemoveAll cleanup: ... directory is not empty",
+        "classification": "ENVIRONMENT_DEPENDENT"
+      }
+    ],
+    "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-full/full.log",
+    "exit_file": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-full/exit.txt"
+  },
+  "regression": {
+    "attempts_per_test_per_side": 6,
+    "isolated_databases": {
+      "baseline": ["artex_gate_a_17_b01", "artex_gate_a_17_b02", "artex_gate_a_17_b03", "artex_gate_a_17_b04", "artex_gate_a_17_b05", "artex_gate_a_17_b06", "artex_gate_a_17_b07", "artex_gate_a_17_b08"],
+      "current": ["artex_gate_a_17_c01", "artex_gate_a_17_c02", "artex_gate_a_17_c03", "artex_gate_a_17_c04", "artex_gate_a_17_c05", "artex_gate_a_17_c06", "artex_gate_a_17_c07", "artex_gate_a_17_c08"]
+    },
+    "tests": [
+      {
+        "test": "TestGraphOverviewExpandsAssociatedCompanyScope",
+        "package": "agent",
+        "baseline_isolated": "FAIL 6/6",
+        "current_isolated": "FAIL 6/6",
+        "message": "task scope missing: <nil>",
+        "classification": "PRE_EXISTING_REPRODUCED"
+      },
+      {
+        "test": "TestCoreTaskLifecyclePG",
+        "package": "server",
+        "baseline_isolated": "PASS 6/6",
+        "current_isolated": "PASS 6/6",
+        "shared_baseline": "FAIL both shared runs",
+        "shared_current": "FAIL both shared runs",
+        "message": "expected goal nodes seeded, got 0",
+        "classification": "PRE_EXISTING_REPRODUCED"
+      },
+      {
+        "test": "TestMgmtAPI",
+        "package": "server",
+        "baseline_isolated": "PASS 6/6",
+        "current_isolated": "PASS 6/6",
+        "shared_baseline": "PASS both shared runs",
+        "shared_current": "FAIL cleanup in shared-1; PASS shared-2",
+        "classification": "ENVIRONMENT_DEPENDENT"
+      },
+      {
+        "test": "TestSyntheticSecretsNotExposedViaProfilesAPI",
+        "package": "server",
+        "baseline_isolated": "PASS 6/6",
+        "current_isolated": "PASS 6/6",
+        "shared_baseline": "FAIL cleanup in shared-1; PASS shared-2",
+        "shared_current": "FAIL cleanup in full suite and shared-2; PASS shared-1",
+        "classification": "ENVIRONMENT_DEPENDENT"
+      },
+      {
+        "test": "TestTaskMetadataPatchReturnsRenameAndPin",
+        "package": "server",
+        "baseline_isolated": "PASS 6/6",
+        "current_isolated": "PASS 6/6",
+        "shared_baseline": "FAIL cleanup in shared-2; PASS shared-1",
+        "shared_current": "FAIL cleanup in both shared runs",
+        "classification": "ENVIRONMENT_DEPENDENT"
+      },
+      {
+        "test": "TestConversationBatchDeleteReportsMissing",
+        "package": "server",
+        "baseline_isolated": "PASS 6/6",
+        "current_isolated": "PASS 6/6",
+        "shared_baseline": "FAIL cleanup in shared-1; PASS shared-2",
+        "shared_current": "PASS both shared runs",
+        "classification": "ENVIRONMENT_DEPENDENT"
+      },
+      {
+        "test": "TestConversationPatchReturnsPinState",
+        "package": "server",
+        "baseline_isolated": "PASS 6/6",
+        "current_isolated": "PASS 6/6",
+        "shared_baseline": "FAIL cleanup in shared-2; PASS shared-1",
+        "shared_current": "FAIL cleanup in shared-2; PASS shared-1",
+        "classification": "ENVIRONMENT_DEPENDENT"
+      },
+      {
+        "test": "TestInheritedActivityDetailAndRelationDeletion",
+        "package": "server",
+        "baseline_isolated": "PASS 6/6",
+        "current_isolated": "PASS 6/6",
+        "shared_baseline": "PASS both shared runs",
+        "shared_current": "PASS both shared runs",
+        "classification": "NOT_REPRODUCED"
+      }
+    ],
+    "shared_runs": [
+      {
+        "side": "baseline",
+        "run": 1,
+        "exit": 1,
+        "seconds": 92.7,
+        "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestSyntheticSecretsNotExposedViaProfilesAPI", "TestConversationBatchDeleteReportsMissing"],
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/baseline.log"
+      },
+      {
+        "side": "baseline",
+        "run": 2,
+        "exit": 1,
+        "seconds": 88.18,
+        "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestAuthStatusDoesNotExposeSecrets", "TestTaskMetadataPatchReturnsRenameAndPin", "TestConversationPatchReturnsPinState"],
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/baseline2.log"
+      },
+      {
+        "side": "current",
+        "run": 1,
+        "exit": 1,
+        "seconds": 99.16,
+        "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestMgmtAPI", "TestTaskCategoryBatchRoute", "TestTaskMetadataPatchReturnsRenameAndPin"],
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/current.log"
+      },
+      {
+        "side": "current",
+        "run": 2,
+        "exit": 1,
+        "seconds": 98.77,
+        "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestSyntheticSecretsNotExposedViaProfilesAPI", "TestTaskMetadataPatchReturnsRenameAndPin", "TestConversationPatchReturnsPinState"],
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/current2.log"
+      }
+    ],
+    "classification_counts": {
+      "PRE_EXISTING_REPRODUCED": 2,
+      "CURRENT_BRANCH_ONLY": 0,
+      "INTERMITTENT_BOTH": 0,
+      "ENVIRONMENT_DEPENDENT": 5,
+      "NOT_REPRODUCED": 1,
+      "INCONCLUSIVE": 0
+    },
+    "conclusion": "No Gate A-specific functional regression. Deterministic GraphOverview failure is pre-existing. CoreTask is a pre-existing shared-DB failure. Cleanup-only failures are Windows/shared-suite environmental and occur on both sides."
+  },
+  "capability_audit": {
+    "capability_bits": 128,
+    "generator": "crypto/rand",
+    "storage": "in-memory only",
+    "per_task": true,
+    "process_token_ownership": 0,
+    "vectors": {
+      "worker_env": "intended BashEnv/HTTP client delivery for the task's own tools",
+      "child_processes": "bash descendants inherit by design; custom-tool scriptChildEnv does not add the task capability",
+      "http_errors": "fixed 407 with no body; parse error redacted; tests pass",
+      "logs": "only task id logged; 90 Gate A logs scanned, no artex credential",
+      "diagnostics": "aggregated metrics/events only",
+      "telemetry": "task/run ids and LLM token counts only",
+      "serialization": "credential-free ProxyAddr in API responses; no capture token in JSON",
+      "temp_files": "token not persisted; capture_ownership stores exchange/task ids only"
+    },
+    "residuals": [
+      "server/manager.go:457 logs raw operator global_proxy on upstream validation failure; not a per-task capability",
+      "same-user OS process may inspect task environment; capability grants attribution, not cross-task read",
+      "task's own bash/HTTP tools can reuse the capability by design"
+    ],
+    "tests": [
+      "TestRevokedCapabilityDoesNotOwnExistingConnection",
+      "TestConcurrentCaptureCapabilityIssueRevoke",
+      "TestCaptureCredentialNotInProxyError",
+      "TestCaptureProxyErrorDoesNotEchoCredential",
+      "TestArchiveRevokesCaptureCapabilityAtProxy",
+      "TestDeleteRevokesCaptureCapabilityAtProxy",
+      "TestCaptureInvalidCapabilityFailsClosed",
+      "TestCaptureWithoutTaskCapabilityIsOrphaned"
+    ]
+  },
+  "lifecycle": {
+    "active": "capability issued, stable, owns exchanges",
+    "paused": "capability intentionally retained; resume continues the same task",
+    "stopped_archive": "StopTask then revoke; pre-revoke URL gets 407, 0 exchanges, 0 ownership",
+    "deleted": "StopTask then revoke through real API; pre-revoke URL gets 407, 0 exchanges, 0 ownership",
+    "keep_alive_after_revoke": "response-time re-resolution records new exchange unowned; history unchanged",
+    "restart": "historical ownership durable; in-memory registry empty; stale/unknown token fails closed",
+    "restore": "restored exchanges unowned and not task-readable",
+    "archive_test": "PASS",
+    "delete_test": "PASS",
+    "pre_fix_keepalive_reproduction": "revoked capability still owned a new exchange: owner=1"
+  },
+  "race_validation": {
+    "state": "BLOCKED",
+    "executed": false,
+    "detector_passed": false,
+    "ci_claimed": false,
+    "local_environment": {
+      "go": "go1.26.11",
+      "goos": "windows",
+      "goarch": "amd64",
+      "cgo_enabled": "0",
+      "gcc": "missing",
+      "clang": "missing",
+      "cc": "missing",
+      "zig": "missing",
+      "tcc": "missing",
+      "wsl_distribution": "none usable",
+      "docker": "missing",
+      "podman": "missing",
+      "github_cli": "missing",
+      "git_remote": "local only"
+    },
+    "attempts": [
+      {
+        "command": "go test -race ./traffic -run '^TestConcurrentCaptureIsolation$' -count=1",
+        "exit": 2,
+        "error": "go: -race requires cgo; enable cgo by setting CGO_ENABLED=1",
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-race/attempt1-default.log"
+      },
+      {
+        "command": "CGO_ENABLED=1 CC=gcc go test -race ./traffic -run '^TestConcurrentCaptureIsolation$' -count=1",
+        "exit": 1,
+        "error": "cgo: C compiler \"gcc\" not found: exec: \"gcc\": executable file not found in %PATH%",
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-race/attempt2-gcc.log"
+      },
+      {
+        "command": "CGO_ENABLED=1 CC=clang go test -race ./traffic -run '^TestConcurrentCaptureIsolation$' -count=1",
+        "exit": 1,
+        "error": "cgo: C compiler \"clang\" not found: exec: \"clang\": executable file not found in %PATH%",
+        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-race/attempt3-clang.log"
+      }
+    ],
+    "workflow": {
+      "path": ".github/workflows/gate-a-race.yml",
+      "sha256": "4953DF9B3C7C36C52B7D7EB9269DB94055CC7549390BBC9148D545E09B17C53F",
+      "yaml_parse": "ok",
+      "permissions": "contents: read",
+      "matrix": ["traffic", "db", "evidence", "agent", "server"],
+      "runs_on": "ubuntu-latest",
+      "database_isolation": "one PostgreSQL database per matrix package",
+      "executed": false,
+      "reason": "no push allowed; remote is not GitHub; workflow never run"
+    }
+  },
+  "gate_a": {
+    "decision": "PARTIAL",
+    "pass_claimed": false,
+    "blocking_reasons": ["race detector not executed locally; CI workflow not executed"],
+    "criteria": [
+      {"criterion": "trusted task-scoped capture attribution", "status": "PASS"},
+      {"criterion": "no model-supplied identity", "status": "PASS"},
+      {"criterion": "unowned capture operator-only and fail-closed", "status": "PASS"},
+      {"criterion": "cross-task read/search/citation isolation", "status": "PASS"},
+      {"criterion": "archive/delete revocation including open connections", "status": "PASS"},
+      {"criterion": "capability exposure audit", "status": "PASS", "note": "documented residuals"},
+      {"criterion": "no Gate A-specific regression", "status": "PASS"},
+      {"criterion": "build/vet/security matrix", "status": "PASS"},
+      {"criterion": "full suite green", "status": "FAIL", "note": "3 pre-existing/environmental failures, no Gate A assertion failure"},
+      {"criterion": "race detector executed and passed", "status": "BLOCKED"},
+      {"criterion": "no commit/push/release, no secrets", "status": "PASS"}
+    ]
+  },
+  "reports": [
+    "IRONBOUND_GATE_A_PHASE_1_7_FINAL_REPORT.md",
+    "IRONBOUND_GATE_A_PHASE_1_7_SECURITY_TEST_MATRIX.md",
+    "IRONBOUND_GATE_A_PHASE_1_7_BASELINE_REGRESSION.md",
+    "IRONBOUND_GATE_A_PHASE_1_7_CAPABILITY_SECURITY.md",
+    "IRONBOUND_GATE_A_PHASE_1_7_SOURCE_AUDIT.md",
+    "IRONBOUND_GATE_A_PHASE_1_7_ARCHIVE_POLICY.md",
+    "IRONBOUND_GATE_A_PHASE_1_7_RACE_VALIDATION.md",
+    "IRONBOUND_GATE_A_PHASE_1_7_RESULTS.json"
+  ],
+  "honesty_flags": {
+    "race_executed": false,
+    "race_passed": false,
+    "ci_claimed": false,
+    "full_suite_green": false,
+    "gate_a_pass": false,
+    "working_tree_committed": false
+  }
+}

@@ -25,7 +25,7 @@ func TestEvidenceValidityLifecycle_v863(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
 	body := []byte("synthetic evidence body for v8.6.3")
-	seedExchange(t, s, "v863-life", body, false)
+	seedExchange(t, s, in.ExplorationID, "v863-life", body, false)
 	r, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "v863-life", Role: "proof"}})
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestEvidenceValidityLifecycle_v863(t *testing.T) {
 func TestEvidenceValidityMetadataTamper_v863(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
-	seedExchange(t, s, "v863-meta", []byte("metadata proof"), false)
+	seedExchange(t, s, in.ExplorationID, "v863-meta", []byte("metadata proof"), false)
 	r, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "v863-meta"}})
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +123,7 @@ func TestEvidenceValidityMetadataTamper_v863(t *testing.T) {
 func TestEvidenceValidityRemovedBindings_v863(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
-	seedExchange(t, s, "v863-rm", []byte("proof"), false)
+	seedExchange(t, s, in.ExplorationID, "v863-rm", []byte("proof"), false)
 	r, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "v863-rm", Role: "proof"}})
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +173,7 @@ func TestEvidenceProvenanceCallerCannotForge_v863(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
 	body := []byte("authorized capture body")
-	seedExchange(t, s, "v863-prov", body, false)
+	seedExchange(t, s, in.ExplorationID, "v863-prov", body, false)
 	base, err := s.Record(ctx, in, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -233,8 +233,8 @@ func TestEvidenceProvenanceCallerCannotForge_v863(t *testing.T) {
 func TestEvidenceValidityConcurrentBind_v863(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
-	seedExchange(t, s, "v863-c1", []byte("first"), false)
-	seedExchange(t, s, "v863-c2", []byte("second"), false)
+	seedExchange(t, s, in.ExplorationID, "v863-c1", []byte("first"), false)
+	seedExchange(t, s, in.ExplorationID, "v863-c2", []byte("second"), false)
 	r, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "v863-c1"}})
 	if err != nil {
 		t.Fatal(err)

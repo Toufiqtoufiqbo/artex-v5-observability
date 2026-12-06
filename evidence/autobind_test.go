@@ -59,6 +59,7 @@ func TestAutoBindPrefersMeasuredProofLength(t *testing.T) {
 	seedAutobindExchangeLen(t, store, "ab-base", "http://127.0.0.1:3000/rest/products/search?q=1", 200, 12805)
 	seedAutobindExchangeLen(t, store, "ab-true", "http://127.0.0.1:3000/rest/products/search?q=%27+OR+%271%27%3D%271", 200, 26978)
 	seedAutobindExchangeLen(t, store, "ab-false", "http://127.0.0.1:3000/rest/products/search?q=%27+AND+%271%27%3D%272", 200, 30)
+	citeTraffic(t, store, in.ExplorationID, "ab-base", "ab-true", "ab-false")
 
 	in.Name = t.Name()
 	in.Evidence = "ARTEX Probe oracle=sqli_boolean CONFIRMED on GET http://127.0.0.1:3000/rest/products/search param=q -> HTTP/1.1 200. Measurements: baseline(1): status=200 len=12805; true(' OR '1'='1): status=200 len=26978; false(' AND '1'='2): status=200 len=30."
@@ -78,6 +79,7 @@ func TestAutoBindFromEvidenceExactMatch(t *testing.T) {
 	store, in, _ := evidenceFixture(t)
 	store.AutoBind = true
 	seedAutobindExchange(t, store, "autobind-exact-1", 401)
+	citeTraffic(t, store, in.ExplorationID, "autobind-exact-1")
 	in.Name = t.Name()
 	// The evidence names its own target by absolute URL: that host is the
 	// attribution boundary (the recorder is process-wide, so host-less evidence
@@ -106,6 +108,7 @@ func TestAutoBindOracleStoredXSSEvidence(t *testing.T) {
 	store.AutoBind = true
 	seedAutobindExchangeAt(t, store, "xss-write", "POST", "http://127.0.0.1:19005/comment", "127.0.0.1", "/comment", 201, 5)
 	seedAutobindExchangeAt(t, store, "xss-read", "GET", "http://127.0.0.1:19005/comments", "127.0.0.1", "/comments", 200, 144)
+	citeTraffic(t, store, in.ExplorationID, "xss-write", "xss-read")
 
 	in.Name = t.Name()
 	in.Evidence = "ARTEX Probe oracle=xss_stored returned CONFIRMED (verdict computed in Go) on POST http://127.0.0.1:19005/comment param=body -> HTTP/1.1 201. Measurements: read_url=http://127.0.0.1:19005/comments; read_status=200 read_len=144; evidence: POST http://127.0.0.1:19005/comment param=body -> GET http://127.0.0.1:19005/comments returned the unchanged payload (status 200)."

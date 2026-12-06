@@ -68,7 +68,8 @@ func evidenceHosts(text string) []string {
 // proof exchange in a differential measurement. Oracle-style evidence writes a
 // "true(...): status=200 len=N" line; prefer that. Otherwise fall back to the
 // largest cited length (an injected/leaked response is normally the largest).
-// Zero means no length was cited and selection stays newest-first.
+// Zero means no length was cited; selection then refuses to guess when more
+// than one owned exchange matches the same method/path/status.
 func proofLenFromEvidence(text string) int {
 	if m := evidenceTrueLenRe.FindStringSubmatch(text); len(m) == 2 {
 		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
@@ -142,9 +143,9 @@ func probesFromEvidence(text string) []evidenceProbe {
 }
 
 // autoBindRefs resolves the evidence's own request lines against the recorded
-// traffic index. Every candidate must match method, exact URL path and status AND
-// live on a host the finding's own evidence names; at most one exchange per probe
-// is attached, newest first.
+// traffic index. Every candidate must match method, exact URL path, exact host
+// and status AND be cited by the current exploration's recorded activity; at
+// most one exchange per probe is attached, and only when the match is unique.
 //
 // The host restriction is what keeps attribution honest: the recorder is
 // process-wide, so an unrestricted method/path/status search matches exchanges
@@ -192,7 +193,7 @@ func (s *Store) autoBindRefs(ctx context.Context, in db.RecordFindingInput) []db
 			if err != nil {
 				continue
 			}
-			bound = s.pickAutoBind(rows, p, proofLen, used, &refs)
+			bound = s.pickAutoBind(ctx, in.ExplorationID, host, rows, p, proofLen, used, &refs)
 		}
 		if len(refs) >= 3 {
 			break
@@ -202,18 +203,35 @@ func (s *Store) autoBindRefs(ctx context.Context, in db.RecordFindingInput) []db
 }
 
 // pickAutoBind attaches at most one unused exchange from rows for probe p,
-// preferring the exact measured proof length, then the nearest. It reports
-// whether a binding was attached.
-func (s *Store) pickAutoBind(rows []traffic.ExchangeMeta, p evidenceProbe, proofLen int, used map[string]bool, refs *[]db.TrafficRef) bool {
+// preferring the exact measured proof length, then the nearest. A candidate is
+// eligible only when it is on the exact host the evidence named AND the current
+// exploration's recorded activity cites its id. Response length is used to
+// choose among already-owned exchanges, never as proof of ownership.
+//
+// When two eligible exchanges are indistinguishable (same best score, e.g. two
+// identical baseline/proof pairs with no cited length), the match is ambiguous
+// and nothing is attached ΓÇö guessing the newest one is exactly the fabricated
+// attribution this path must avoid.
+func (s *Store) pickAutoBind(ctx context.Context, explorationID int64, host string, rows []traffic.ExchangeMeta, p evidenceProbe, proofLen int, used map[string]bool, refs *[]db.TrafficRef) bool {
 	var pick *traffic.ExchangeMeta
 	bestScore := -1
+	tied := false
 	for i := range rows {
 		row := &rows[i]
 		if used[row.ID] {
 			continue
 		}
+		// Page filters Host by substring; require exact host equality so a
+		// lookalike host cannot satisfy the evidence's attribution boundary.
+		if !strings.EqualFold(strings.TrimSpace(row.Host), strings.TrimSpace(host)) {
+			continue
+		}
 		u, err := url.Parse(row.URL)
 		if err != nil || u.Path != p.Path {
+			continue
+		}
+		owned, err := s.ownedByExploration(ctx, explorationID, row.ID)
+		if err != nil || !owned {
 			continue
 		}
 		score := 0
@@ -228,12 +246,16 @@ func (s *Store) pickAutoBind(rows []traffic.ExchangeMeta, p evidenceProbe, proof
 				score = (1 << 20) - diff // otherwise nearest length
 			}
 		}
-		if score > bestScore {
+		switch {
+		case score > bestScore:
 			bestScore = score
 			pick = row
+			tied = false
+		case score == bestScore:
+			tied = true
 		}
 	}
-	if pick == nil {
+	if pick == nil || tied {
 		return false
 	}
 	used[pick.ID] = true

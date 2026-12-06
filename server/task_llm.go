@@ -545,8 +545,26 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 
 func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
+	for id := range s.taskAgents {
+		s.revokeTaskCaptureToken(id)
+	}
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
+}
+
+// revokeTaskCaptureToken invalidates a task's proxy capture capability when its
+// agent bundle is rebuilt or its execution ends (Gate A 1.5). Captures made
+// afterwards with the stale credential are unowned and stay unreadable to
+// agents; ownership already persisted is unaffected.
+func (s *Server) revokeTaskCaptureToken(taskID string) {
+	if s == nil || s.m == nil || s.m.traffic == nil {
+		return
+	}
+	tid, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || tid <= 0 {
+		return
+	}
+	s.m.traffic.RevokeTaskCaptureToken(tid)
 }
 
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
@@ -559,6 +577,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
 	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
 	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
+	// Gate A 1.5: the capture capability is bound to the verified task id, not
+	// to model input. One capability per task; invalidateTaskAgents revokes it.
+	taskIDNum, _ := strconv.ParseInt(t.ID, 10, 64)
+	proxyAuth := s.m.ProxyAuthAddrForTask(taskIDNum)
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
@@ -569,7 +591,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
-	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyAuthAddr(), s.m.ProxyCACert())
+	wk.SetProxy(s.m.ProxyAddr(), proxyAuth, s.m.ProxyCACert())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
@@ -582,7 +604,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetGuard(t.Guard) // IX.2.2: same policy hooks as worker/chat
-	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyAuthAddr(), s.m.ProxyCACert())
+	pl.SetProxy(s.m.ProxyAddr(), proxyAuth, s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
 	// cold-digest §7: 冷节点后台压缩。引擎经权威解析器实际驱动的就是这套 per-task planner
@@ -596,7 +618,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyAuthAddr(), s.m.ProxyCACert())
+	main.SetProxy(s.m.ProxyAddr(), proxyAuth, s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
 	bundle := &taskAgentBundle{

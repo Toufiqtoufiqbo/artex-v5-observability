@@ -55,6 +55,13 @@ const (
 // evidence no longer verifies. Callers must not downgrade it to a warning.
 var ErrEvidenceInvalid = errors.New("证据已失效")
 
+// ErrTrafficNotOwned marks a traffic reference that exists in the process-wide
+// recorder but is not part of the finding's own task activity. Traffic ids are
+// predictable and the recorder is shared by every task, so global existence is
+// never proof of ownership. Callers must not downgrade this to a warning or
+// retry with a different exchange.
+var ErrTrafficNotOwned = errors.New("traffic exchange is not part of this task's recorded activity")
+
 // InvalidEvidenceError names the finding (and, when known, the binding/side)
 // whose evidence failed verification.
 type InvalidEvidenceError struct {
@@ -368,15 +375,66 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 	return out, err
 }
 
+// ownedByExploration reports whether this exploration's recorded tool activity
+// cites id. Activity rows are written by the harness (not the model) and are
+// keyed by exploration id, so a fact from task A cannot borrow task B's
+// exchange. It is the single ownership proof used by both automatic and manual
+// binding; a database error is returned as an error, never as "owned".
+func (s *Store) ownedByExploration(ctx context.Context, explorationID int64, id string) (bool, error) {
+	if s == nil || s.DB == nil || explorationID <= 0 {
+		return false, nil
+	}
+	return s.DB.Exploration(explorationID).ActivityCitesTrafficID(ctx, id)
+}
+
+// verifyOwnership rejects any reference the current exploration did not record.
+// It runs before bodies are read or a write lock is taken, so an unauthorized
+// id cannot be laundered into a snapshot even when the id exists globally.
+func (s *Store) verifyOwnership(ctx context.Context, explorationID int64, refs []db.TrafficRef) error {
+	normalized, err := db.NormalizeTrafficRefs(refs)
+	if err != nil {
+		return err
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	if explorationID <= 0 {
+		return fmt.Errorf("%w: finding has no exploration context", ErrTrafficNotOwned)
+	}
+	for _, ref := range normalized {
+		ok, err := s.ownedByExploration(ctx, explorationID, ref.TrafficID)
+		if err != nil {
+			return fmt.Errorf("verify traffic ownership for %q: %w", ref.TrafficID, err)
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrTrafficNotOwned, ref.TrafficID)
+		}
+	}
+	return nil
+}
+
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
-	// Autonomous reporters often write a reproducible HTTP artifact into the
-	// evidence but never call traffic_search. Bind it ourselves from the exact
-	// method/path/status the agent reported, before taking the DB write lock.
-	if len(refs) == 0 && s.AutoBind {
+	// Every reference ΓÇö model-supplied or derived from the finding's own text ΓÇö
+	// must be cited by this task's recorded activity before it can become
+	// evidence. The check happens outside the write transaction because it is
+	// read-only; the transaction below still serializes the attachment.
+	if len(refs) > 0 {
+		if err = s.verifyOwnership(ctx, in.ExplorationID, refs); err != nil {
+			return nil, err
+		}
+	} else if s.AutoBind {
+		// Autonomous reporters often write a reproducible HTTP artifact into the
+		// evidence but never call traffic_search. Bind it ourselves from the exact
+		// method/path/status the agent reported, before taking the DB write lock.
 		refs = s.autoBindRefs(ctx, in)
 	}
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
+			return err
+		}
+		// Re-validate ownership inside the persistence transaction, after
+		// locks are held, using the same tx (closes the TOCTOU window).
+		if err := s.verifyOwnershipTx(ctx, tx, in.ExplorationID, refs); err != nil {
 			return err
 		}
 		prepared, err := s.prepare(ctx, refs)
@@ -389,9 +447,51 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 	return
 }
 
+// findingExploration resolves the authoritative exploration that owns a
+// finding. findings.task_id is the only linkage the schema records; a finding
+// whose task was deleted has no owner and therefore cannot acquire traffic.
+func (s *Store) findingExploration(ctx context.Context, findingID int64) (int64, error) {
+	if findingID <= 0 {
+		return 0, fmt.Errorf("%w: invalid finding id", ErrTrafficNotOwned)
+	}
+	var expID int64
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(t.exploration_id,0) FROM findings f JOIN tasks t ON t.id=f.task_id WHERE f.id=$1`,
+		findingID).Scan(&expID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w: finding %d has no owning task", ErrTrafficNotOwned, findingID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if expID <= 0 {
+		return 0, fmt.Errorf("%w: finding %d has no exploration context", ErrTrafficNotOwned, findingID)
+	}
+	return expID, nil
+}
+
 func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef) (out *db.FindingTraffic, err error) {
+	// Manual binding follows the same ownership rule as report_finding: the
+	// operator or agent may attach only exchanges this task actually recorded.
+	// Derive the owner from the database, never from a caller-supplied id.
+	expID, err := s.findingExploration(ctx, findingID)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.verifyOwnership(ctx, expID, refs); err != nil {
+		return nil, err
+	}
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
+			return err
+		}
+		// Re-derive owner + re-validate ownership inside the transaction,
+		// after locks, using the same tx (closes the TOCTOU window).
+		expIDTx, err := s.findingExplorationTx(ctx, tx, findingID)
+		if err != nil {
+			return err
+		}
+		if err := s.verifyOwnershipTx(ctx, tx, expIDTx, refs); err != nil {
 			return err
 		}
 		prepared, err := s.prepare(ctx, refs)
@@ -627,4 +727,57 @@ func verifyRawBody(raw []byte, expectedLength int64, expectedHash string) error 
 		}
 	}
 	return nil
+}
+
+// verifyOwnershipTx re-validates traffic ownership inside the persistence
+// transaction using the same tx handle, after evidence locks are acquired.
+// This closes the time-of-check/time-of-use gap between verifyOwnership and
+// evidence persistence for ownership reads: a concurrent change to the citing
+// activity row cannot slip in between. The outer verifyOwnership is retained
+// as fail-fast + traffic-read gating; this inside-tx check is authoritative.
+func (s *Store) verifyOwnershipTx(ctx context.Context, tx *sql.Tx, explorationID int64, refs []db.TrafficRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	if explorationID <= 0 {
+		return fmt.Errorf("%w: finding has no exploration context", ErrTrafficNotOwned)
+	}
+	normalized, err := db.NormalizeTrafficRefs(refs)
+	if err != nil {
+		return err
+	}
+	for _, ref := range normalized {
+		ok, err := db.ActivityCitesTrafficIDTx(ctx, tx, explorationID, ref.TrafficID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrTrafficNotOwned, ref.TrafficID)
+		}
+	}
+	return nil
+}
+
+// findingExplorationTx re-reads the finding's trusted task->exploration linkage
+// inside the persistence transaction (after LockFindingEvidenceTx locks the
+// finding + task rows), so a concurrent re-parenting cannot change the owner
+// between the outer check and persistence.
+func (s *Store) findingExplorationTx(ctx context.Context, tx *sql.Tx, findingID int64) (int64, error) {
+	if findingID <= 0 {
+		return 0, fmt.Errorf("%w: invalid finding id", ErrTrafficNotOwned)
+	}
+	var expID int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(t.exploration_id,0) FROM findings f JOIN tasks t ON t.id=f.task_id WHERE f.id=$1`,
+		findingID).Scan(&expID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w: finding %d has no owning task", ErrTrafficNotOwned, findingID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if expID <= 0 {
+		return 0, fmt.Errorf("%w: finding %d has no exploration context", ErrTrafficNotOwned, findingID)
+	}
+	return expID, nil
 }

@@ -39,8 +39,8 @@ var (
 	jarOnce   sync.Once
 	jarShared http.CookieJar
 
-	sessMu       sync.RWMutex
-	sessHeaders  = map[string]map[string]string{} // host -> header -> value
+	sessMu      sync.RWMutex
+	sessHeaders = map[string]map[string]string{} // host -> header -> value
 )
 
 func sessionJar() http.CookieJar {
@@ -366,7 +366,7 @@ func doHTTP(ctx context.Context, c httpCall) (*httpResult, error) {
 		req.Header.Set(k, v)
 	}
 
-	proxy := captureProxyURL()
+	proxy := captureProxyFor(ctx)
 	dial := dialPinnedContext
 	if proxy != nil {
 		// The logical target already passed scopeGuard; the transport dials the

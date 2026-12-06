@@ -7,6 +7,7 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -73,6 +74,19 @@ CREATE TABLE IF NOT EXISTS blob_refs (
   PRIMARY KEY (hash, exchange_id)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
+
+-- Gate A 1.5: durable capture-time ownership. One exchange has at most one
+-- owner, and the row is written in the same SQLite transaction as the exchange
+-- itself, so an exchange can never exist with a half-written owner. Historical
+-- exchanges have no row here: they stay agent-inaccessible (operator-only)
+-- until a trusted citation authorizes them.
+CREATE TABLE IF NOT EXISTS capture_ownership (
+  exchange_id TEXT PRIMARY KEY,
+  task_id     INTEGER NOT NULL,
+  captured_at INTEGER NOT NULL,
+  source      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_capture_ownership_task ON capture_ownership(task_id, exchange_id);
 `
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
@@ -138,7 +152,7 @@ type Traffic struct {
 	dir   string
 	addr  string
 	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	wmu   sync.RWMutex // record()/DeleteHost take Lock; scoped reads take RLock
 	seq   atomic.Int64
 	proxy *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
@@ -188,6 +202,37 @@ type Traffic struct {
 	guard      *proxyGuard
 	publicAddr string
 	proxyToken string
+	// ownershipVerifier gates agent raw reads (Gate A 1.3). nil + rawReadAuthz=
+	// agent mode → fail closed. rawReadAuthz=false preserves operator-global.
+	ownershipVerifier atomic.Value // stores OwnershipVerifier
+	// scopedRead is the Gate A 1.4 cross-store authorization lease installed by
+	// the server. It enumerates the exact ids the current task may read under a
+	// PG transaction and runs the SQLite read before that transaction commits.
+	scopedRead   atomic.Value // stores ScopedRead
+	rawReadAuthz atomic.Bool
+
+	// blobVerified caches content-hash verification by (size, mtime). Blobs are
+	// content-addressed and written once, so one full read per file per process
+	// is enough; the cache is bounded and reset when full.
+	blobVerifiedMu sync.Mutex
+	blobVerified   map[string]blobVerifyEntry
+
+	// Gate A 1.5 capture attribution. captureTokens maps an opaque capability to
+	// its task id; captureByTask is the reverse index used for reissue/revoke;
+	// captureConns stores the capability authenticated on a proxy connection, so
+	// inner (CONNECT-tunnelled) requests can be resolved again at response time.
+	// captureMu serializes issue/revoke so a token can never be published after
+	// its revocation; response-time resolution makes revocation effective on
+	// already-open connections too.
+	captureMu     sync.Mutex
+	captureTokens sync.Map // string token -> int64 task id
+	captureByTask sync.Map // int64 task id -> string token
+	captureConns  sync.Map // connection id (uuid.UUID) -> string token
+}
+
+type blobVerifyEntry struct {
+	size  int64
+	mtime int64
 }
 
 // freeLoopbackAddr returns an OS-chosen loopback "host:port". The socket is
@@ -260,7 +305,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	// answers (egress_dial.go), and the private mproxy listener only the gate can
 	// reach. A deployment that needs upstream verification should get an env
 	// switch, not a flipped default.
-p, err := mproxy.NewProxy(&mproxy.Options{
+	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        mproxyAddr,
 		SslInsecure: true,
 		CaRootPath:  filepath.Join(dir, "_ca"),
@@ -316,7 +361,7 @@ p, err := mproxy.NewProxy(&mproxy.Options{
 		return nil, err
 	}
 	require := proxyAuthMode() == proxyAuthRequired
-	gate, err := newProxyGuard(addr, mproxyAddr, token, require)
+	gate, err := newProxyGuard(addr, mproxyAddr, token, require, t.captureTaskForToken)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -521,11 +566,51 @@ type sink struct {
 	t *Traffic
 }
 
+// Requestheaders runs before mproxy forwards a request upstream. It resolves
+// the proxy credential to a trusted task id (Gate A 1.5) and remembers the
+// capability for the connection: a CONNECT request authenticates once, and
+// every inner HTTPS request on that connection inherits the same identity.
+// The credential itself is always stripped so it can never reach the target.
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f == nil || f.Request == nil {
+		return
+	}
+	if f.ConnContext != nil && f.ConnContext.ClientConn != nil {
+		if tok, ok := s.t.captureCredentialFromHeader(f.Request.Header); ok {
+			s.t.captureConns.Store(f.ConnContext.Id(), tok)
+		} else if strings.TrimSpace(f.Request.Header.Get("Proxy-Authorization")) != "" {
+			// A credential that was presented but is no longer valid (revoked or
+			// unknown) must not inherit the connection's previous identity.
+			s.t.captureConns.Delete(f.ConnContext.Id())
+		}
+	}
+	f.Request.Header.Del("Proxy-Authorization")
+}
+
+// ClientDisconnected drops the connection's attribution so a reused connection
+// id can never inherit a task.
+func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
+	if c != nil {
+		s.t.captureConns.Delete(c.Id)
+	}
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
-	s.t.record(f)
+	var taskID int64
+	if f.ConnContext != nil && f.ConnContext.ClientConn != nil {
+		if v, ok := s.t.captureConns.Load(f.ConnContext.Id()); ok {
+			// Resolve the capability again at response time. Revoking a token
+			// therefore stops owning new exchanges even on a keep-alive
+			// connection that authenticated before the revocation.
+			if tok, _ := v.(string); tok != "" {
+				taskID, _ = s.t.captureTaskForToken(tok)
+			}
+		}
+	}
+	s.t.recordFor(f, taskID)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -562,10 +647,17 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
-// record persists one exchange entirely in SQLite: metadata, bodies and the
-// full-text index. Nothing is written to a per-request directory — only bodies
-// above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) {
+// record persists one exchange with no capture owner. It is kept for tests and
+// for call sites that have no trusted task identity; production capture goes
+// through recordFor from the addon.
+func (t *Traffic) record(f *mproxy.Flow) { t.recordFor(f, 0) }
+
+// recordFor persists one exchange entirely in SQLite: metadata, bodies, the
+// full-text index and (Gate A 1.5) the capture owner. The exchange id is
+// collision-resistant and inserted with a plain INSERT, so a duplicate can
+// never silently replace another exchange. When taskID > 0 the ownership row is
+// written in the SAME transaction: either both exist or neither does.
+func (t *Traffic) recordFor(f *mproxy.Flow, taskID int64) {
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
@@ -575,7 +667,11 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id, err := newExchangeID(now, n)
+	if err != nil {
+		log.Printf("[traffic] 记录 %s 失败（生成唯一 id）：%v", f.Request.URL, err)
+		return
+	}
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -595,7 +691,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body))
@@ -609,7 +705,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		return
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+	if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
@@ -622,6 +718,16 @@ VALUES(?,?,?,?,?,?,?)`,
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
 			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
+			return
+		}
+	}
+
+	// Gate A 1.5: the owner is persisted atomically with the exchange. An
+	// unauthenticated capture (taskID 0) writes no row and stays operator-only.
+	if taskID > 0 {
+		if _, err := tx.Exec(`INSERT INTO capture_ownership(exchange_id,task_id,captured_at,source)
+VALUES(?,?,?,'proxy')`, id, taskID, now.Unix()); err != nil {
+			log.Printf("[traffic] 记录 %s 失败（写捕获归属）：%v", url, err)
 			return
 		}
 	}
@@ -639,6 +745,19 @@ VALUES(?,?,?,?,?,?,?)`,
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
 	}
+}
+
+// newExchangeID returns a collision-resistant exchange id that keeps the
+// historical "unix-<suffix>" shape (so archives and evidence bindings stay
+// opaque strings) but uses 128 random bits. A duplicate is caught by the
+// exchanges primary key: recordFor uses INSERT, so the transaction fails
+// instead of overwriting another exchange.
+func newExchangeID(now time.Time, _ int64) (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d-%s", now.Unix(), hex.EncodeToString(b[:])), nil
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -838,6 +957,7 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 // Streaming matters here: the driver exposes no incremental BLOB API, so keeping
 // large bodies on disk is what lets them be served without loading them whole.
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
+	hash = strings.ToLower(strings.TrimSpace(hash))
 	p, err := t.blobPath(hash)
 	if err != nil {
 		return nil, 0, err
@@ -851,7 +971,46 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 		f.Close()
 		return nil, 0, err
 	}
+	if err := t.verifyBlob(f, hash, st); err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, 0, err
+	}
 	return f, st.Size(), nil
+}
+
+// verifyBlob checks that the bytes on disk still hash to their content address
+// before any of them are returned. A blob is written once and named by its
+// digest, but on-disk corruption or an out-of-band edit must not be served as
+// authenticated traffic. The digest is computed once per (size, mtime) and
+// cached, so paging through a large body does not re-hash it on every call.
+func (t *Traffic) verifyBlob(f *os.File, hash string, st os.FileInfo) error {
+	size, mtime := st.Size(), st.ModTime().UnixNano()
+	t.blobVerifiedMu.Lock()
+	if v, ok := t.blobVerified[hash]; ok && v.size == size && v.mtime == mtime {
+		t.blobVerifiedMu.Unlock()
+		return nil
+	}
+	t.blobVerifiedMu.Unlock()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(got, hash) {
+		return fmt.Errorf("blob %s 校验失败（内容哈希 %s）", hash, got)
+	}
+	t.blobVerifiedMu.Lock()
+	if t.blobVerified == nil || len(t.blobVerified) >= 1024 {
+		t.blobVerified = map[string]blobVerifyEntry{}
+	}
+	t.blobVerified[hash] = blobVerifyEntry{size: size, mtime: mtime}
+	t.blobVerifiedMu.Unlock()
+	return nil
 }
 
 // BlobRange reads at most length bytes of a blob from offset, and reports the
@@ -932,7 +1091,7 @@ func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
 	}
-	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
+	return `exchanges.rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
 }
 
 // ftsQuote wraps a term as an FTS5 string literal so that punctuation and query
@@ -2041,6 +2200,19 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	rows, _, err := t.queryScoped(context.Background(), host, contains, bodyContains, page, limit, nil, 0)
+	return rows, err
+}
+
+// queryScoped is query with an optional exact-id scope. A nil scope means
+// operator-global (no filter). A non-nil scope is applied BEFORE COUNT, LIMIT
+// and OFFSET via a per-connection temp table, so pagination and the reported
+// total describe only the authorized set. When ownedBy > 0 the task's durable
+// capture ownership rows join the same temp table, so a task can discover the
+// traffic it captured without a prior search citation. An empty authorized set
+// short-circuits without touching exchanges, which also avoids revealing
+// whether a host exists.
+func (t *Traffic) queryScoped(ctx context.Context, host, contains, bodyContains string, page, limit int, scope []string, ownedBy int64) ([]ExchangeMeta, int, error) {
 	if limit <= 0 {
 		limit = 3
 	}
@@ -2050,22 +2222,32 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
-	args := []any{}
+	if scope != nil && len(scope) == 0 && ownedBy <= 0 {
+		return nil, 0, nil
+	}
+	where := ""
+	var args []any
+	add := func(cond string, vs ...any) {
+		if where == "" {
+			where = " WHERE "
+		} else {
+			where += " AND "
+		}
+		where += cond
+		args = append(args, vs...)
+	}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		q += ` AND host=?`
-		args = append(args, hostName)
+		add(`host=?`, hostName)
 		if port != "" {
 			// Recorded rows historically store URL.Hostname() (without the port),
 			// so constrain the original URL authority as a compatibility fallback.
 			// New and old captures therefore share the same search contract.
 			authority := net.JoinHostPort(hostName, port)
-			q += ` AND (url LIKE ? OR url LIKE ? OR url LIKE ?)`
-			args = append(args,
+			add(`(url LIKE ? OR url LIKE ? OR url LIKE ?)`,
 				"%://"+authority+"/%",
 				"%://"+authority+"?%",
 				"%://"+authority,
@@ -2073,36 +2255,100 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		}
 	}
 	if contains != "" {
-		q += ` AND (url LIKE ? OR url_template LIKE ?)`
-		args = append(args, "%"+contains+"%", "%"+contains+"%")
+		add(`(url LIKE ? OR url_template LIKE ?)`, "%"+contains+"%", "%"+contains+"%")
 	}
 	if b := strings.TrimSpace(bodyContains); b != "" {
 		cond, arg, ok := t.ftsFilter(b)
 		if !ok {
 			if !t.fts {
-				return nil, fmt.Errorf("当前实例未启用全文索引，无法按正文搜索")
+				return nil, 0, fmt.Errorf("当前实例未启用全文索引，无法按正文搜索")
 			}
-			return nil, fmt.Errorf("正文搜索关键词至少需要 %d 个字符（当前 %d 个）", minTrigram, utf8.RuneCountInString(b))
+			return nil, 0, fmt.Errorf("正文搜索关键词至少需要 %d 个字符（当前 %d 个）", minTrigram, utf8.RuneCountInString(b))
 		}
-		q += ` AND ` + cond
-		args = append(args, arg)
+		add(cond, arg)
 	}
-	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
-	args = append(args, limit, page*limit)
-	rows, err := t.db.Query(q, args...)
+
+	conn, err := t.db.Conn(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	defer rows.Close()
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	join := ""
+	if scope != nil {
+		if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS traffic_scope(traffic_id TEXT PRIMARY KEY)`); err != nil {
+			return nil, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_scope`); err != nil {
+			return nil, 0, err
+		}
+		for start := 0; start < len(scope); start += 200 {
+			end := start + 200
+			if end > len(scope) {
+				end = len(scope)
+			}
+			chunk := scope[start:end]
+			placeholders := strings.TrimSuffix(strings.Repeat("(?),", len(chunk)), ",")
+			insertArgs := make([]any, len(chunk))
+			for i, id := range chunk {
+				insertArgs[i] = id
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO traffic_scope(traffic_id) VALUES `+placeholders, insertArgs...); err != nil {
+				return nil, 0, err
+			}
+		}
+		if ownedBy > 0 {
+			// Gate A 1.5: durable capture ownership is part of the same scope,
+			// still applied before COUNT/LIMIT/OFFSET.
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO traffic_scope(traffic_id)
+SELECT exchange_id FROM capture_ownership WHERE task_id=?`, ownedBy); err != nil {
+				return nil, 0, err
+			}
+		}
+		var scoped int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM traffic_scope`).Scan(&scoped); err != nil {
+			return nil, 0, err
+		}
+		if scoped == 0 {
+			return nil, 0, nil
+		}
+		join = ` JOIN traffic_scope s ON s.traffic_id=exchanges.id`
+	}
+	var total int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM exchanges`+join+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` + join + where +
+		` ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`
+	qargs := append(append([]any{}, args...), limit, page*limit)
+	rows, err := tx.QueryContext(ctx, q, qargs...)
+	if err != nil {
+		return nil, 0, err
+	}
 	var out []ExchangeMeta
 	for rows.Next() {
 		var m ExchangeMeta
 		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
-			return nil, err
+			rows.Close()
+			return nil, 0, err
 		}
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 // normalizeSearchHost accepts the forms agents commonly have at hand while
@@ -2165,7 +2411,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Host, Contains string
 				BodyContains   string `json:"body_contains"`
@@ -2176,11 +2422,69 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("host 为必填参数：请指定裸主机、主机:端口或完整 URL，避免全库扫描。"), nil
 			}
-			rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
+			limit, page := a.Limit, a.Page
+			if limit <= 0 {
+				limit = 3
+			}
+			if limit > 10 {
+				limit = 10
+			}
+			if page < 0 {
+				page = 0
+			}
+			var rows []ExchangeMeta
+			var total int
+			var err error
+			// Gate A 1.5: capture ownership is part of the task scope. The id is
+			// the trusted context value, never a tool argument.
+			ownerID, _ := strconv.ParseInt(strings.TrimSpace(trafficTaskIDFromCtx(ctx)), 10, 64)
+			switch {
+			case !t.rawReadAuthz.Load():
+				// Operator-authorised global path: no task scope.
+				rows, total, err = t.queryScoped(ctx, a.Host, a.Contains, a.BodyContains, page, limit, nil, 0)
+			case t.hasScopedRead():
+				// Task-scoped path: the trusted lease enumerates the exact ids
+				// this task may see and holds the PG+SQLite lease while the
+				// scoped query runs. Scoping happens in SQL before COUNT/LIMIT,
+				// so pagination and total describe only the authorized set.
+				err = t.withScopedLease(ctx, func(ids []string) error {
+					if ids == nil {
+						return ErrTrafficNotAuthorized
+					}
+					if len(ids) == 0 && ownerID <= 0 {
+						rows, total = nil, 0
+						return nil
+					}
+					var qerr error
+					rows, total, qerr = t.queryScoped(ctx, a.Host, a.Contains, a.BodyContains, page, limit, ids, ownerID)
+					return qerr
+				})
+			default:
+				// Legacy 1.3 wiring without a cross-store lease: output
+				// filtering only (pagination remains incomplete). Production
+				// installs ScopedRead via HostTools.
+				if err := t.authzReady(ctx); err != nil {
+					return actool.Errorf(ErrTrafficNotAuthorized.Error()), nil
+				}
+				rows, err = t.query(a.Host, a.Contains, a.BodyContains, page, limit)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				owned := rows[:0]
+				for _, r := range rows {
+					if err := t.rawReadAuthorized(ctx, r.ID); err == nil {
+						owned = append(owned, r)
+					}
+				}
+				rows, total = owned, len(owned)
+			}
 			if err != nil {
+				if errors.Is(err, ErrTrafficNotAuthorized) {
+					return actool.Errorf(ErrTrafficNotAuthorized.Error()), nil
+				}
 				return actool.Errorf(err.Error()), nil
 			}
-			if len(rows) == 0 {
+			if total == 0 {
 				return actool.Text("无匹配流量。"), nil
 			}
 			// 精简为最小索引：仅保留定位所需字段 + 响应码/长度，不带任何响应内容。
@@ -2195,7 +2499,12 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			for _, r := range rows {
 				lite = append(lite, liteRow{ID: r.ID, Method: r.Method, URL: r.URL, Status: r.Status, RespLen: r.RespLen})
 			}
-			b, _ := json.Marshal(lite)
+			b, _ := json.Marshal(struct {
+				Total   int       `json:"total"`
+				Page    int       `json:"page"`
+				Limit   int       `json:"limit"`
+				Results []liteRow `json:"results"`
+			}{total, page, limit, lite})
 			return actool.Text(string(b)), nil
 		},
 	})
@@ -2210,11 +2519,46 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct{ ID string }
 			_ = json.Unmarshal(in, &a)
-			req, resp, err := t.Get(a.ID)
+			id := strings.TrimSpace(a.ID)
+			var req, resp string
+			read := func() error {
+				var rerr error
+				req, resp, rerr = t.Get(id)
+				return rerr
+			}
+			var err error
+			if t.rawReadAuthz.Load() && t.hasScopedRead() {
+				// The trusted lease locks the task/activity rows in PG, proves
+				// this exact id is in the task's structured citation set or was
+				// captured by it (Gate A 1.5), then reads SQLite under the
+				// traffic read lock; commit only after the read succeeds. No
+				// cross-store atomicity is claimed.
+				err = t.withScopedLease(ctx, func(ids []string) error {
+					if !trafficIDIn(ids, id) {
+						owned, oerr := t.captureOwnedByTask(ctx, id)
+						if oerr != nil {
+							return oerr
+						}
+						if !owned {
+							return ErrTrafficNotAuthorized
+						}
+					}
+					return read()
+				})
+			} else {
+				// Legacy 1.3 wiring or operator-global path.
+				if err := t.rawReadAuthorized(ctx, id); err != nil {
+					return actool.Errorf(ErrTrafficNotAuthorized.Error()), nil
+				}
+				err = t.withReadLease(read)
+			}
 			if err != nil {
+				if errors.Is(err, ErrTrafficNotAuthorized) {
+					return actool.Errorf(ErrTrafficNotAuthorized.Error()), nil
+				}
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text("=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)), nil
@@ -2235,18 +2579,67 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Hash   string
 				Offset int64
 				Length int64
 			}
 			_ = json.Unmarshal(in, &a)
+			hash := strings.ToLower(strings.TrimSpace(a.Hash))
 			if a.Length <= 0 || a.Length > maxBlobRead {
 				a.Length = maxBlobRead
 			}
-			data, total, err := t.BlobRange(a.Hash, a.Offset, a.Length)
+			var data []byte
+			var total int64
+			read := func() error {
+				var rerr error
+				data, total, rerr = t.BlobRange(hash, a.Offset, a.Length)
+				return rerr
+			}
+			var err error
+			if t.rawReadAuthz.Load() && t.hasScopedRead() {
+				// A blob hash is content-addressed: resolve it to the exchanges
+				// that reference it, then require at least one to be in this
+				// task's authorized set. Resolution and the read happen inside
+				// the same lease, so a concurrent delete cannot swap the blob
+				// between the ownership decision and the bytes returned.
+				err = t.withScopedLease(ctx, func(ids []string) error {
+					refs, rerr := t.exchangeIDsForBlob(hash)
+					if rerr != nil {
+						return rerr
+					}
+					allowed := false
+					for _, id := range refs {
+						if trafficIDIn(ids, id) {
+							allowed = true
+							break
+						}
+						owned, oerr := t.captureOwnedByTask(ctx, id)
+						if oerr != nil {
+							return oerr
+						}
+						if owned {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						return ErrTrafficNotAuthorized
+					}
+					return read()
+				})
+			} else {
+				// Legacy 1.3 wiring or operator-global path.
+				if err := t.blobReadAuthorized(ctx, hash); err != nil {
+					return actool.Errorf(ErrTrafficNotAuthorized.Error()), nil
+				}
+				err = t.withReadLease(read)
+			}
 			if err != nil {
+				if errors.Is(err, ErrTrafficNotAuthorized) {
+					return actool.Errorf(ErrTrafficNotAuthorized.Error()), nil
+				}
 				return actool.Errorf(err.Error()), nil
 			}
 			if len(data) == 0 {
@@ -2273,4 +2666,217 @@ func clip(s string, max int) string {
 		return s
 	}
 	return s[:max] + fmt.Sprintf("\n... [截断，共 %d 字节；完整在流量文件树] ...", len(s))
+}
+
+// ---------------------------------------------------------------------------
+// Task-scoped traffic read authorization (Gate A 1.3)
+// ---------------------------------------------------------------------------
+
+// trafficTaskCtxKey is an unexported context key for trusted task identity.
+type trafficTaskCtxKey int
+
+const trafficTaskIDKey trafficTaskCtxKey = 1
+
+// WithTaskContext injects a TRUSTED task identifier. It must only be called by
+// the trusted server/agent execution layer; it is never derived from
+// model-generated tool arguments. An empty/absent value means no trusted task
+// context, which authorization layers treat as fail-closed.
+func WithTaskContext(ctx context.Context, taskID string) context.Context {
+	return context.WithValue(ctx, trafficTaskIDKey, taskID)
+}
+
+func trafficTaskIDFromCtx(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(trafficTaskIDKey).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// TaskIDFromContext exposes the trusted task id to the server's authorization
+// lease without exporting the context key itself.
+func TaskIDFromContext(ctx context.Context) string { return trafficTaskIDFromCtx(ctx) }
+
+// ScopedRead is the Gate A 1.4 cross-store authorization lease. The trusted
+// server implementation must, before invoking read, hold a PostgreSQL
+// transaction that locks the task row and the citing activity rows FOR SHARE and
+// enumerate the exact traffic ids the task may read. read then runs the SQLite
+// query under the traffic read lock, and the transaction commits only after read
+// returns nil. This orders PG before traffic (matching record/DeleteHost's
+// traffic-only lock order) and prevents a concurrent activity/task delete from
+// removing the authorization while the bytes are read. It is a lease, not
+// distributed atomicity: a crash between stores is still possible.
+type ScopedRead func(ctx context.Context, read func(authorized []string) error) error
+
+// SetScopedRead installs the trusted cross-store read lease. A nil lease leaves
+// the legacy per-id verifier path in place (and fails closed when authz is on
+// but no verifier exists).
+func (t *Traffic) SetScopedRead(s ScopedRead) {
+	if s != nil {
+		t.scopedRead.Store(s)
+	}
+}
+
+func (t *Traffic) hasScopedRead() bool {
+	_, ok := t.scopedRead.Load().(ScopedRead)
+	return ok
+}
+
+// withReadLease excludes record/DeleteHost/DeleteAll for the duration of a read.
+// Callers must not already hold wmu and must not acquire PG locks inside fn
+// unless they entered through withScopedLease (PG-before-traffic order).
+func (t *Traffic) withReadLease(fn func() error) error {
+	t.wmu.RLock()
+	defer t.wmu.RUnlock()
+	return fn()
+}
+
+// withScopedLease runs fn inside the server-provided PG+traffic lease. It fails
+// closed when the trusted task id or lease is missing, and treats a nil
+// authorized set as a wiring error rather than "unscoped".
+func (t *Traffic) withScopedLease(ctx context.Context, fn func(authorized []string) error) error {
+	if trafficTaskIDFromCtx(ctx) == "" {
+		return ErrTrafficNotAuthorized
+	}
+	s, _ := t.scopedRead.Load().(ScopedRead)
+	if s == nil {
+		return ErrTrafficNotAuthorized
+	}
+	return s(ctx, func(ids []string) error {
+		if ids == nil {
+			return ErrTrafficNotAuthorized
+		}
+		return t.withReadLease(func() error { return fn(ids) })
+	})
+}
+
+func trafficIDIn(ids []string, id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	for _, v := range ids {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
+// OwnershipVerifier reports whether the exact Traffic ID is recorded in the
+// trusted task's activity ledger. It is provided by the trusted layer that has
+// access to the activity store; traffic itself stays separate from PostgreSQL.
+// A nil verifier on an agent-scoped path means NO authorization is possible and
+// raw reads must fail closed.
+type OwnershipVerifier func(ctx context.Context, taskID, trafficID string) (bool, error)
+
+// ErrTrafficNotAuthorized is returned when a task may not read a traffic id.
+var ErrTrafficNotAuthorized = errors.New("traffic id is not authorized for this task")
+
+// ownershipVerifier, when non-nil, gates raw traffic reads. authzRequired when
+// true makes raw reads fail closed even if verifier is nil (agent mode).
+// SetOwnershipVerifier installs the trusted ownership check for raw reads.
+func (t *Traffic) SetOwnershipVerifier(v OwnershipVerifier) { t.ownershipVerifier.Store(v) }
+
+// SetRawReadAuthz enables fail-closed agent raw-read authorization. When true,
+// raw reads require a trusted task id + a verifier that proves ownership. When
+// false, raw reads are operator-global (explicitly authorized path).
+func (t *Traffic) SetRawReadAuthz(on bool) { t.rawReadAuthz.Store(on) }
+
+func (t *Traffic) rawReadAuthorized(ctx context.Context, id string) error {
+	if !t.rawReadAuthz.Load() {
+		return nil // operator-authorized global path
+	}
+	taskID := trafficTaskIDFromCtx(ctx)
+	if taskID == "" {
+		return ErrTrafficNotAuthorized // missing trusted task: fail closed
+	}
+	v, _ := t.ownershipVerifier.Load().(OwnershipVerifier)
+	if v == nil {
+		return ErrTrafficNotAuthorized // no verifier: fail closed
+	}
+	ok, err := v(ctx, taskID, id)
+	if err != nil {
+		return err // ownership lookup failed: fail closed
+	}
+	if !ok {
+		return ErrTrafficNotAuthorized // not owned / unknown / foreign: safe
+	}
+	return nil
+}
+
+// authzReady reports whether the fail-closed preconditions for a scoped read
+// hold: operator mode passes; agent mode requires a trusted task id AND a
+// verifier. It lets list/search operations deny uniformly before returning
+// anything, even an empty result.
+func (t *Traffic) authzReady(ctx context.Context) error {
+	if !t.rawReadAuthz.Load() {
+		return nil
+	}
+	if trafficTaskIDFromCtx(ctx) == "" {
+		return ErrTrafficNotAuthorized
+	}
+	if v, _ := t.ownershipVerifier.Load().(OwnershipVerifier); v == nil {
+		return ErrTrafficNotAuthorized
+	}
+	return nil
+}
+
+// exchangeIDsForBlob resolves a content-addressed blob hash to the exchange
+// ids whose request/response bodies reference it.
+func (t *Traffic) exchangeIDsForBlob(hash string) ([]string, error) {
+	rows, err := t.db.Query(`SELECT id FROM exchange_bodies WHERE req_blob=? OR resp_blob=? ORDER BY id`, hash, hash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]struct{}{}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// blobReadAuthorized authorizes a blob read by mapping the content-addressed
+// hash back to the exchanges that reference it. Ownership of ANY referencing
+// exchange is sufficient because the bytes are identical to what that owned
+// exchange already exposes. An unknown hash (no referencing exchange) is
+// denied, so blob reads cannot be used as an existence oracle.
+func (t *Traffic) blobReadAuthorized(ctx context.Context, hash string) error {
+	if !t.rawReadAuthz.Load() {
+		return nil
+	}
+	if err := t.authzReady(ctx); err != nil {
+		return err
+	}
+	if strings.TrimSpace(hash) == "" {
+		return ErrTrafficNotAuthorized
+	}
+	ids, err := t.exchangeIDsForBlob(hash)
+	if err != nil {
+		return err
+	}
+	var lookupErr error
+	for _, id := range ids {
+		if err := t.rawReadAuthorized(ctx, id); err == nil {
+			return nil
+		} else if err != ErrTrafficNotAuthorized {
+			lookupErr = err // remember a real backend error
+		}
+	}
+	if lookupErr != nil {
+		return lookupErr
+	}
+	return ErrTrafficNotAuthorized
 }
