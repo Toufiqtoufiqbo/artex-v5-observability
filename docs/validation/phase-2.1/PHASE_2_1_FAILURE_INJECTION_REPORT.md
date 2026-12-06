@@ -30,7 +30,7 @@ Test: `TestPhase21CaptureStoreFailureIsContained` (server package).
 | Process kill mid-write | NOT VERIFIED | in-process tests cannot simulate an OS kill |
 | Proxy startup failure | NOT VERIFIED | would require occupying the port or denying permissions; not exercised |
 | Interrupted archive / persistence | NOT VERIFIED | archive staging recovery exists in code but was not fault-injected |
-| Restart during incomplete task lifecycle | PARTIAL | `TestPhase21ServerRestartCycles` and `TestPhase21EvidenceOwnershipSurvivesRestart` cover clean restarts, not crashes |
+| Restart during incomplete task lifecycle | PARTIAL | `TestPhase21ServerReconstructionCycles` and `TestPhase21EvidenceOwnershipSurvivesStoreReopen` cover clean server reconstruction and store reopen, not process restarts or crashes |
 
 ## Assessment
 

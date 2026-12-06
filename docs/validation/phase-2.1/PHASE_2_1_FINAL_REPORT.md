@@ -27,9 +27,9 @@ No production source file was changed.
 |---|---|---|
 | A lifecycle + evidence + archive | `TestPhase21LifecycleCaptureEvidenceArchive` | PASS |
 | B concurrent task isolation | `TestPhase21ConcurrentTaskCaptureIsolation` | PASS |
-| C shutdown/restart cycles | `TestPhase21ServerRestartCycles` | PASS |
+| C server reconstruction and worker shutdown | `TestPhase21ServerReconstructionCycles` | PASS |
 | D traffic-store failure | `TestPhase21CaptureStoreFailureIsContained` | PASS |
-| E evidence/ownership across restart | `TestPhase21EvidenceOwnershipSurvivesRestart` | PASS |
+| E evidence/ownership across traffic-store reopen | `TestPhase21EvidenceOwnershipSurvivesStoreReopen` | PASS |
 
 Exact command:
 

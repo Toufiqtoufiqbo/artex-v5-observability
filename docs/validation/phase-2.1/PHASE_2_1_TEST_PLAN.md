@@ -13,9 +13,9 @@ deterministically in-process, it is marked NOT VERIFIED rather than mocked.
 |---|---|---|
 | A | `TestPhase21LifecycleCaptureEvidenceArchive` | task create -> real proxy capture -> ownership -> citation -> evidence record -> read back -> archive -> capability revoked |
 | B | `TestPhase21ConcurrentTaskCaptureIsolation` | two tasks capturing concurrently; per-exchange ownership; cross-task tool denial |
-| C | `TestPhase21ServerRestartCycles` | repeated server start/cancel/join with persisted task; temp tree removable each cycle; task state stable |
+| C | `TestPhase21ServerReconstructionCycles` | repeated server start/cancel/join with persisted task; temp tree removable each cycle; task state stable |
 | D | `TestPhase21CaptureStoreFailureIsContained` | forced traffic-store close during concurrent capture; no panic/hang; reopened store integrity check; ownership/exchange consistency |
-| E | `TestPhase21EvidenceOwnershipSurvivesRestart` | traffic ownership + evidence binding identity stable across store reopen |
+| E | `TestPhase21EvidenceOwnershipSurvivesStoreReopen` | traffic ownership + evidence binding identity stable across store reopen |
 | Deadlock | `TestBlackboardToolsReadDirectSources` repeated under load | reproduce or document SQLSTATE 40P01 |
 
 Not deterministically injectable in-process and therefore NOT VERIFIED:
