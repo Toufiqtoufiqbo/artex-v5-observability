@@ -18,10 +18,18 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
 
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, td, td, td)
+	// Join the server's background workers before the manager and TempDirs
+	// are cleaned up; otherwise async work writes during removal.
+	t.Cleanup(func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	h := s.Handler()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {

@@ -326,19 +326,31 @@ func TestCompanyScopeAttribution(t *testing.T) {
 		d.Close()
 		t.Fatalf("startMax: %v", err)
 	}
+	var cid int64
 	t.Cleanup(func() {
 		_, _ = d.Exec(`DELETE FROM assets WHERE id > $1`, startMax)
+		if cid > 0 {
+			// The company and its scope rows outlive the test otherwise; a later
+			// run would then match the same CIDR and attribute to this company.
+			_ = cs.DeleteCompany(cid)
+		}
 		d.Close()
 	})
 
-	uniq := startMax + 1
+	// A monotonic stamp keeps names unique across runs: MAX(assets.id) is
+	// reused after this test deletes its own assets, which made the next run
+	// collide with the previous one's domain. The CIDR is likewise derived from
+	// the stamp so a concurrent package's company cannot match it.
+	uniq := time.Now().UnixNano()
+	segment := uint32(uniq) & 0xffff
+	cidr := fmt.Sprintf("198.51.100.%d/32", 1+segment%254)
+	ipIn := fmt.Sprintf("198.51.100.%d", 1+segment%254)
+	ipOut := fmt.Sprintf("198.51.101.%d", 1+segment%254)
 	root := fmt.Sprintf("scopetest%d.com", uniq)
 	sub := "api." + root
-	ipIn := "198.51.100.9"
-	ipOut := "203.0.113.9"
 	outDomain := fmt.Sprintf("other%d.net", uniq)
 
-	cid, _, err := cs.UpsertCompany(fmt.Sprintf("ScopeCo %d", uniq), "")
+	cid, _, err = cs.UpsertCompany(fmt.Sprintf("ScopeCo %d", uniq), "")
 	if err != nil {
 		t.Fatalf("UpsertCompany: %v", err)
 	}
@@ -354,7 +366,7 @@ func TestCompanyScopeAttribution(t *testing.T) {
 		t.Fatalf("pre-scope asset should be unattributed, got %v", *preCompanyID)
 	}
 
-	cs.AddScope(cid, []string{root, "198.51.100.0/24"}, "unit test")
+	cs.AddScope(cid, []string{root, cidr}, "unit test")
 
 	mustCid := func(id int64, want int64, label string) {
 		var cID *int64

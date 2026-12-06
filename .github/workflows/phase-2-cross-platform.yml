@@ -1,0 +1,92 @@
+name: Cross-platform validation (Phase 2.0)
+
+# Runs the repository's full test suite on Linux and Windows with an isolated
+# PostgreSQL database per job. Go version follows go.mod.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - work/phase-2-stability
+  workflow_dispatch:
+
+jobs:
+  validate:
+    name: ${{ matrix.os }} / ${{ matrix.package }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        package: [traffic, db, evidence, agent, server]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: artex
+          POSTGRES_DB: artex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CGO_ENABLED: "0"
+      ARTEX_PG_DSN: postgres://artex:artex@127.0.0.1:5432/artex_phase2_${{ matrix.package }}?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and vet
+        run: |
+          go build ./...
+          go vet ./...
+      - name: Create isolated database (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          PGPASSWORD=artex psql -h 127.0.0.1 -U artex -d postgres \
+            -c 'CREATE DATABASE artex_phase2_${{ matrix.package }}'
+      - name: Create isolated database (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pgBin = (Get-Command psql -ErrorAction Stop).Source
+          $env:PGPASSWORD = 'artex'
+          & $pgBin -h 127.0.0.1 -U artex -d postgres -c "CREATE DATABASE artex_phase2_${{ matrix.package }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: go test
+        shell: bash
+        run: |
+          set +e
+          go test ./${{ matrix.package }} -count=1 -timeout 30m 2>&1 \
+            | tee race-${{ matrix.package }}.log
+          code=${PIPESTATUS[0]}
+          echo "EXIT_CODE=$code" >> "$GITHUB_ENV"
+          exit $code
+      - name: Annotate results
+        if: always()
+        shell: bash
+        run: |
+          log="race-${{ matrix.package }}.log"
+          code="${EXIT_CODE:-unknown}"
+          fails=$(grep -c '^--- FAIL' "$log" || true)
+          cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
+          echo "::notice title=${{ matrix.package }} summary on ${{ matrix.os }}::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
+          grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" | head -n 30 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              echo "::error title=${{ matrix.package }} ${{ matrix.os }}::$line"
+            done
+      - name: Preserve log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-log-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: race-${{ matrix.package }}.log
+          if-no-files-found: warn

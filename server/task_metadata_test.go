@@ -15,16 +15,25 @@ import (
 func TestTaskMetadataPatchReturnsRenameAndPin(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
 	task, err := m.CreateTask("metadata patch", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
 	defer func() { _ = m.pg.DeleteTask(taskID) }()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	// Stop the server's background workers before the manager and TempDirs go
+	// away, otherwise async goal seeding writes into the temp tree while it is
+	// being removed (the TempDir RemoveAll cleanup failure).
+	t.Cleanup(func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -65,8 +74,16 @@ func TestConversationBatchDeleteReportsMissing(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	// Join the server's background workers before the manager and TempDirs
+	// are cleaned up; otherwise async work writes during removal.
+	t.Cleanup(func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	first, err := m.pg.CreateConversation("mainagent", "batch-http-first", nil)
 	if err != nil {
 		t.Fatal(err)

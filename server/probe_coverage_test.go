@@ -293,7 +293,6 @@ func TestTaskProbeCoveragePG(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
 	task, err := m.CreateTask("probe coverage", "probe coverage", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -342,6 +341,13 @@ func TestTaskProbeCoveragePG(t *testing.T) {
 		Summary: "HTTP", Detail: "oracle=sqli_boolean param=q\nVERDICT: CONFIRMED — not a probe row\n"})
 
 	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	// t.Context is cancelled before cleanups run; join the server's workers
+	// before the manager and TempDirs are removed.
+	t.Cleanup(func() {
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
