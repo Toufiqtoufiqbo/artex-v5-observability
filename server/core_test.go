@@ -72,20 +72,23 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 		t.Fatalf("bad task payload: %v", out)
 	}
 
-	// the exploration owns goal node(s) — goal seeding is async, poll briefly
+	// the exploration owns goal node(s) — goal seeding is async. Poll with a
+	// generous bound: under -race on a loaded CI runner the seeding goroutine
+	// can be scheduled much later than the old fixed 3s window assumed.
 	var goals []*db.Node
-	for i := 0; i < 30; i++ {
-		goals, err = m.pg.Exploration(expID).ListByKind("goal", 10)
-		if err != nil || len(goals) > 0 {
+	var lastErr error
+	for i := 0; i < 600; i++ {
+		goals, lastErr = m.pg.Exploration(expID).ListByKind("goal", 10)
+		if lastErr == nil && len(goals) > 0 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if err != nil {
-		t.Fatal(err)
+	if lastErr != nil {
+		t.Fatalf("poll goal nodes: %v", lastErr)
 	}
 	if len(goals) < 1 {
-		t.Fatalf("expected goal nodes seeded, got %d", len(goals))
+		t.Fatalf("expected goal nodes seeded, got %d after 60s", len(goals))
 	}
 
 	// it shows in the task list

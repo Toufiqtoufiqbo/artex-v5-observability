@@ -59,13 +59,32 @@ jobs:
             -c 'CREATE DATABASE artex_race_${{ matrix.package }}'
       - name: go test -race
         run: |
-          set -o pipefail
+          set +e
           go test -race ./${{ matrix.package }} -count=1 -timeout 30m 2>&1 \
             | tee race-${{ matrix.package }}.log
+          code=${PIPESTATUS[0]}
+          echo "EXIT_CODE=$code" >> "$GITHUB_ENV"
+          exit $code
+      - name: Annotate race results
+        if: always()
+        run: |
+          log="race-${{ matrix.package }}.log"
+          code="${EXIT_CODE:-unknown}"
+          races=$(grep -c 'WARNING: DATA RACE' "$log" || true)
+          fails=$(grep -c '^--- FAIL' "$log" || true)
+          echo "::notice title=race ${{ matrix.package }} summary::exit=${code} races=${races} failing_tests=${fails}"
+          grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" | head -n 30 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              echo "::error title=race ${{ matrix.package }}::$line"
+            done
+          grep -E '^    [A-Za-z0-9_]+_test\.go:[0-9]+:' "$log" | head -n 20 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              echo "::error title=race ${{ matrix.package }} detail::$line"
+            done
       - name: Preserve race log
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: race-log-${{ matrix.package }}
+          name: race-log-${{ matrix.package }}-${{ github.run_id }}
           path: race-${{ matrix.package }}.log
-          if-no-files-found: ignore
+          if-no-files-found: warn
