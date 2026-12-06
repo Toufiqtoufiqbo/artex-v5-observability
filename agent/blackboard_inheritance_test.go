@@ -25,7 +25,7 @@ func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 	return out
 }
 
-func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
+func TestCompanyScopeExpandsAssociatedAssetsAndCoverage(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()
 

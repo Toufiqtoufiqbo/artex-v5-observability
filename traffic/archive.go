@@ -41,9 +41,9 @@ type ArchiveExchange struct {
 	RespBlob    string `json:"resp_blob,omitempty"`
 }
 
-// ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
-// lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
+// ExportHosts writes an exact-host snapshot to dir. It holds the traffic reader
+// lock while reading SQLite and blobs, so writers (record/delete) are excluded
+// and each body and its index row come from one consistent point in time.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil

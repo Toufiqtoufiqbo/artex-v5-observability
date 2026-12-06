@@ -9,7 +9,7 @@
 `8f37c3af38f1ff22a87e009a8500579b4f338c7f`, root `b28fed0c48c4f053387293ace098691cd4c7bad1`, `8f37c3af`==remote main, fsck=0, object closure complete, 1278 tracked, baseline build. **revalidated.** 
 
 ## 2) workspace + branch
-**`C:\Users\Rahim\AppData\Local\Temp\opencode\obs-repo-ironbound-gate-a`.** independent clone `--no-hardlinks`, not damaged obs-repo, not modify source baseline. branch **`work/ironbound-gate-a`** from `8f37c3af`. local only. 
+**`[REDACTED_LOCAL_WORKSPACE]\obs-repo-ironbound-gate-a`.** independent clone `--no-hardlinks`, not damaged obs-repo, not modify source baseline. branch **`work/ironbound-gate-a`** from `8f37c3af`. local only. 
 
 ## 3) Gate A applied (24→11; only Gate A)
 **10 modified + `evidence/provenance_test.go`.** 

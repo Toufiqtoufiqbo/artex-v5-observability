@@ -9,7 +9,7 @@ No commit/push/merge/tag/release.
 
 - The active workspace was preserved untouched.
 - A clean baseline tree was materialized with `git archive HEAD` into
-  `C:\Users\Rahim\AppData\Local\Temp\opencode\gate-a-baseline-1.7\tree`
+  `[REDACTED_LOCAL_WORKSPACE]\gate-a-baseline-1.7\tree`
   (1278 tracked files).
 - Each test was run **alone** 6 independent times on each side, with a separate
   fresh PostgreSQL database per test per side:

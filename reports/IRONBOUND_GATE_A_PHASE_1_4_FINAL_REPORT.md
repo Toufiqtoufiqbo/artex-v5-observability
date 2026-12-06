@@ -38,7 +38,7 @@ echoes are rejected.
 
 - Official baseline `8f37c3af…`, root tree `b28fed0c…`.
 - `HEAD == 8f37c3af…`; branch `work/ironbound-gate-a`; baseline is an ancestor.
-- Workspace: `C:\Users\Rahim\AppData\Local\Temp\opencode\obs-repo-ironbound-gate-a`.
+- Workspace: `[REDACTED_LOCAL_WORKSPACE]\obs-repo-ironbound-gate-a`.
 - Fresh database: `artex_gate_a_14_p14`
   (`postgres://artex@127.0.0.1:55432/artex_gate_a_14_p14?sslmode=disable`).
   No prior database reused, deleted, or migrated. No production DB.

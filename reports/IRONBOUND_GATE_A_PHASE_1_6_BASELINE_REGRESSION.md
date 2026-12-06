@@ -8,7 +8,7 @@
 - The active workspace was preserved untouched.
 - The clean baseline was materialized with
   `git archive --format=zip HEAD` into
-  `C:\Users\Rahim\AppData\Local\Temp\opencode\gate-a-baseline-1.6\tree`
+  `[REDACTED_LOCAL_WORKSPACE]\gate-a-baseline-1.6\tree`
   (1278 tracked files). No clone replaced the workspace and no backup was
   overwritten.
 - Two fresh PostgreSQL databases on the same local server:

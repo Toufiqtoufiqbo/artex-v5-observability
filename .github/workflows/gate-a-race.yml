@@ -85,6 +85,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: race-log-${{ matrix.package }}-${{ github.run_id }}
+          name: race-log-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: race-${{ matrix.package }}.log
           if-no-files-found: warn

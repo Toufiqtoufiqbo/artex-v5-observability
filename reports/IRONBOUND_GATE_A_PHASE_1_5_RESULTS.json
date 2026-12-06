@@ -3,7 +3,7 @@
   "baseline_commit": "8f37c3af38f1ff22a87e009a8500579b4f338c7f",
   "baseline_root_tree": "b28fed0c48c4f053387293ace098691cd4c7bad1",
   "development_branch": "work/ironbound-gate-a",
-  "workspace": "C:\\Users\\Rahim\\AppData\\Local\\Temp\\opencode\\obs-repo-ironbound-gate-a",
+  "workspace": "[REDACTED_LOCAL_WORKSPACE]\\obs-repo-ironbound-gate-a",
   "workspace_verified": true,
   "head_equals_baseline": true,
   "baseline_ancestor": true,

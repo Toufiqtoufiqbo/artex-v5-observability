@@ -3,7 +3,7 @@
 **Scope:** Gate A finalization. Database:
 `artex_gate_a_16_current` (`postgres://artex@127.0.0.1:55432/...`), SQLite in
 per-test temp dirs. Synthetic traffic only. Full log:
-`C:\Users\Rahim\AppData\Local\Temp\opencode\gate-a-1.6-security-matrix.log`.
+`[REDACTED_LOCAL_WORKSPACE]\gate-a-1.6-security-matrix.log`.
 
 All commands below were actually run. `-v` was used so each test's PASS/FAIL is
 recorded; the log is preserved.

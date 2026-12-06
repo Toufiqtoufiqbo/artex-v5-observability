@@ -7,7 +7,7 @@
   "development_branch": "work/ironbound-gate-a",
   "head_commit": "8f37c3af38f1ff22a87e009a8500579b4f338c7f",
   "head_tree": "b28fed0c48c4f053387293ace098691cd4c7bad1",
-  "workspace": "C:/Users/Rahim/AppData/Local/Temp/opencode/obs-repo-ironbound-gate-a",
+  "workspace": "[REDACTED_LOCAL_WORKSPACE]/obs-repo-ironbound-gate-a",
   "workspace_verified": true,
   "working_tree_state": {
     "status_entries": 90,
@@ -27,10 +27,10 @@
     "no_real_secrets_in_reports": true
   },
   "backup": {
-    "path": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-phase-1.7-backup",
+    "path": "[REDACTED_LOCAL_WORKSPACE]/gate-a-phase-1.7-backup",
     "files": 1331,
     "bytes": 21481134,
-    "manifest": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-backup-manifest.sha256",
+    "manifest": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-backup-manifest.sha256",
     "verified_against_workspace_at_creation": true,
     "missing_at_creation": 0,
     "hash_mismatches_at_creation": 0,
@@ -54,13 +54,13 @@
       "command": "go build ./...",
       "exit": 0,
       "seconds": 8.39,
-      "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-build/build.log"
+      "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-build/build.log"
     },
     "vet": {
       "command": "go vet ./...",
       "exit": 0,
       "seconds": 2.95,
-      "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-build/vet.log"
+      "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-build/vet.log"
     },
     "gofmt_changed_files_clean": true,
     "git_diff_check_clean": true
@@ -78,7 +78,7 @@
         "fail": 0,
         "exit": 0,
         "seconds": 6.67,
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/traffic.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-security/traffic.log"
       },
       {
         "name": "security-db",
@@ -88,7 +88,7 @@
         "fail": 0,
         "exit": 0,
         "seconds": 4.57,
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/db.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-security/db.log"
       },
       {
         "name": "security-server-including-lifecycle",
@@ -98,7 +98,7 @@
         "fail": 0,
         "exit": 0,
         "seconds": 13.0,
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/server.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-security/server.log"
       },
       {
         "name": "security-lifecycle-recheck",
@@ -108,14 +108,14 @@
         "fail": 0,
         "exit": 0,
         "seconds": 1.55,
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-security/lifecycle.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-security/lifecycle.log"
       }
     ],
     "full_traffic_package": {
       "command": "go test ./traffic -count=1",
       "result": "PASS",
       "seconds": 15.612,
-      "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-traffic-full.log"
+      "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-traffic-full.log"
     }
   },
   "full_suite": {
@@ -146,8 +146,8 @@
         "classification": "ENVIRONMENT_DEPENDENT"
       }
     ],
-    "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-full/full.log",
-    "exit_file": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-full/exit.txt"
+    "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-full/full.log",
+    "exit_file": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-full/exit.txt"
   },
   "regression": {
     "attempts_per_test_per_side": 6,
@@ -236,7 +236,7 @@
         "exit": 1,
         "seconds": 92.7,
         "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestSyntheticSecretsNotExposedViaProfilesAPI", "TestConversationBatchDeleteReportsMissing"],
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/baseline.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-shared/baseline.log"
       },
       {
         "side": "baseline",
@@ -244,7 +244,7 @@
         "exit": 1,
         "seconds": 88.18,
         "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestAuthStatusDoesNotExposeSecrets", "TestTaskMetadataPatchReturnsRenameAndPin", "TestConversationPatchReturnsPinState"],
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/baseline2.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-shared/baseline2.log"
       },
       {
         "side": "current",
@@ -252,7 +252,7 @@
         "exit": 1,
         "seconds": 99.16,
         "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestMgmtAPI", "TestTaskCategoryBatchRoute", "TestTaskMetadataPatchReturnsRenameAndPin"],
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/current.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-shared/current.log"
       },
       {
         "side": "current",
@@ -260,7 +260,7 @@
         "exit": 1,
         "seconds": 98.77,
         "failures": ["TestGraphOverviewExpandsAssociatedCompanyScope", "TestCoreTaskLifecyclePG", "TestSyntheticSecretsNotExposedViaProfilesAPI", "TestTaskMetadataPatchReturnsRenameAndPin", "TestConversationPatchReturnsPinState"],
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-shared/current2.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-shared/current2.log"
       }
     ],
     "classification_counts": {
@@ -343,19 +343,19 @@
         "command": "go test -race ./traffic -run '^TestConcurrentCaptureIsolation$' -count=1",
         "exit": 2,
         "error": "go: -race requires cgo; enable cgo by setting CGO_ENABLED=1",
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-race/attempt1-default.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-race/attempt1-default.log"
       },
       {
         "command": "CGO_ENABLED=1 CC=gcc go test -race ./traffic -run '^TestConcurrentCaptureIsolation$' -count=1",
         "exit": 1,
         "error": "cgo: C compiler \"gcc\" not found: exec: \"gcc\": executable file not found in %PATH%",
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-race/attempt2-gcc.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-race/attempt2-gcc.log"
       },
       {
         "command": "CGO_ENABLED=1 CC=clang go test -race ./traffic -run '^TestConcurrentCaptureIsolation$' -count=1",
         "exit": 1,
         "error": "cgo: C compiler \"clang\" not found: exec: \"clang\": executable file not found in %PATH%",
-        "log": "C:/Users/Rahim/AppData/Local/Temp/opencode/gate-a-1.7-race/attempt3-clang.log"
+        "log": "[REDACTED_LOCAL_WORKSPACE]/gate-a-1.7-race/attempt3-clang.log"
       }
     ],
     "workflow": {

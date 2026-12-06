@@ -711,3 +711,59 @@ VALUES('fixed-id',2,'id.local','GET','/','http://id.local/',200,'text/plain',0,0
 		t.Fatal("second owner for one exchange was accepted")
 	}
 }
+
+// Deleting exchanges must also delete their capture ownership rows in the same
+// transaction: ownership only authorizes reads of one exchange and is neither
+// exported nor restored by archives, so a row for a deleted exchange is stale
+// lookup metadata, not historical evidence. Rows for other hosts must survive.
+func TestDeletingExchangesRemovesCaptureOwnership(t *testing.T) {
+	tf, err := Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tf.Close()
+
+	seed := func(id, host string, taskID int64) {
+		t.Helper()
+		if _, err := tf.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,'')`, id, 1, host, "GET", "/", "http://"+host+"/", 200, "text/plain", 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tf.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES(?,'','',NULL,'','',NULL)`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tf.DB().Exec(`INSERT INTO capture_ownership(exchange_id,task_id,captured_at,source) VALUES(?,?,1,'proxy')`, id, taskID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owners := func(id string) int {
+		t.Helper()
+		var n int
+		if err := tf.DB().QueryRow(`SELECT COUNT(*) FROM capture_ownership WHERE exchange_id=?`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	seed("del-a", "a.local", 11)
+	seed("del-b", "a.local", 11)
+	seed("keep-c", "c.local", 22)
+
+	if n, err := tf.DeleteHost("a.local"); err != nil || n != 2 {
+		t.Fatalf("DeleteHost=(%d,%v), want (2,nil)", n, err)
+	}
+	if owners("del-a") != 0 || owners("del-b") != 0 {
+		t.Fatalf("capture ownership of deleted exchanges survived")
+	}
+	if owners("keep-c") != 1 {
+		t.Fatalf("capture ownership of an unrelated exchange was deleted")
+	}
+
+	if _, _, err := tf.DeleteAll(); err != nil {
+		t.Fatal(err)
+	}
+	if owners("keep-c") != 0 {
+		t.Fatalf("DeleteAll left capture ownership behind")
+	}
+}

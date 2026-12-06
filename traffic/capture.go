@@ -33,10 +33,11 @@ import (
 var ErrNoCaptureTask = errors.New("capture attribution requires a positive task id")
 
 // ensureTaskCaptureToken returns the task's current capability, creating one if
-// needed. One capability per task: re-issuing replaces the previous token, so a
-// rebuilt agent bundle cannot keep using a stale credential. Issue and revoke
-// share captureMu, so a token can never be published after its task has been
-// revoked.
+// needed. One capability per task: while one exists it is reused; after a
+// revoke (bundle rebuild, archive, delete) the next request issues a fresh one,
+// so a rebuilt agent bundle cannot keep using a stale credential. Issue and
+// revoke share captureMu, so a token can never be published after its task has
+// been revoked.
 func (t *Traffic) ensureTaskCaptureToken(taskID int64) (string, error) {
 	if taskID <= 0 {
 		return "", ErrNoCaptureTask

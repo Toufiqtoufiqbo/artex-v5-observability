@@ -24,7 +24,7 @@ must not be reported as CI success.
 | GitHub CLI (`gh`) | not installed |
 | Git remote | local only; no GitHub remote |
 
-Evidence: `C:\Users\Rahim\AppData\Local\Temp\opencode\gate-a-1.7-race\environment.txt`.
+Evidence: `[REDACTED_LOCAL_WORKSPACE]\gate-a-1.7-race\environment.txt`.
 
 ## 3. Actual attempts
 

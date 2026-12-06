@@ -174,7 +174,7 @@ To move to PASS:
   Phase 1.7 report files); no commit made.
 - Pre-1.7 backup `gate-a-phase-1.7-backup`: 1,331 files, 21,481,134 bytes;
   SHA-256 manifest at
-  `C:\Users\Rahim\AppData\Local\Temp\opencode\gate-a-1.7-backup-manifest.sha256`.
+  `[REDACTED_LOCAL_WORKSPACE]\gate-a-1.7-backup-manifest.sha256`.
 - Test databases: `artex_gate_a_17_b01..b08`, `c01..c08`, `baseline`,
   `baseline2`, `current`, `current2`, `security`, `full`.
 

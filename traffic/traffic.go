@@ -221,6 +221,13 @@ type Traffic struct {
 	// its task id; captureByTask is the reverse index used for reissue/revoke;
 	// captureConns stores the capability authenticated on a proxy connection, so
 	// inner (CONNECT-tunnelled) requests can be resolved again at response time.
+	// Attribution is per connection and the most recently presented capability
+	// wins: this assumes one credential per connection, which holds because each
+	// task's client process/transport carries exactly one capability (scoped
+	// in-process clients also disable keep-alive). A client that deliberately
+	// interleaved two valid capabilities on one connection would need to hold
+	// both already, so it gains no privilege, but its exchanges could be
+	// misattributed between those two tasks.
 	// captureMu serializes issue/revoke so a token can never be published after
 	// its revocation; response-time resolution makes revocation effective on
 	// already-open connections too.
@@ -1482,8 +1489,11 @@ func (t *Traffic) compactIndex() error {
 }
 
 // deleteWhere removes every trace of the exchanges matching the condition:
-// full-text index rows, bodies, blob references, and finally the index rows.
-// Order matters — each sub-select reads exchanges, so that table is emptied last.
+// full-text index rows, bodies, blob references, capture ownership, and finally
+// the index rows. Order matters — each sub-select reads exchanges, so that table
+// is emptied last. Ownership is deleted in the same transaction: it authorizes
+// reads of one exchange and has no meaning (or audit value) once that exchange
+// is gone; a rollback restores both together.
 func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, error) {
 	if t.fts {
 		// ex_fts is contentless and addressed by rowid, hence the rowid sub-select.
@@ -1496,6 +1506,9 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 	}
 	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("删除 blob 引用: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM capture_ownership WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+		return 0, fmt.Errorf("删除捕获归属: %w", err)
 	}
 	res, err := tx.Exec(`DELETE FROM exchanges WHERE `+where, args...)
 	if err != nil {

@@ -31,6 +31,12 @@ const (
 // not a request for "<root>/x". Remaining paths are cleaned on a rooted copy so
 // nothing can climb above the root; symlinks are then resolved so a link pointing
 // outside the workspace cannot escape either.
+//
+// Residual filesystem limits (documented, not solved): validation returns a
+// path string and the caller opens it later, so a local attacker able to swap a
+// component for a symlink in between retains a TOCTOU window; hard links are not
+// detectable by path containment at all. Both require access to the host
+// filesystem beyond the authenticated API boundary.
 func (s *Server) wsResolve(rel string) (string, bool) {
 	base := filepath.Clean(s.m.dir)
 	rel = strings.TrimSpace(rel)

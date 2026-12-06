@@ -4,7 +4,7 @@
   "baseline_root_tree": "b28fed0c48c4f053387293ace098691cd4c7bad1",
   "development_branch": "work/ironbound-gate-a",
   "workspace_verified": true,
-  "workspace": "C:\\Users\\Rahim\\AppData\\Local\\Temp\\opencode\\obs-repo-ironbound-gate-a",
+  "workspace": "[REDACTED_LOCAL_WORKSPACE]\\obs-repo-ironbound-gate-a",
   "head_equals_baseline": true,
   "baseline_ancestor": true,
   "existing_gate_a_changes_preserved": true,
