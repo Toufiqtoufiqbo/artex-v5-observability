@@ -1,0 +1,82 @@
+name: Gate A baseline diagnostics
+
+# TEMPORARY diagnostic workflow for the baseline commit 8f37c3af.
+# It exists only on diagnostics/ironbound-gate-a-baseline to reproduce the
+# first Linux race run against the pristine baseline. No application source is
+# changed on this branch.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - diagnostics/ironbound-gate-a-baseline
+  workflow_dispatch:
+
+jobs:
+  race:
+    name: baseline race ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [agent, server]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: artex
+          POSTGRES_DB: artex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CGO_ENABLED: "1"
+      ARTEX_PG_DSN: postgres://artex:artex@127.0.0.1:5432/artex_race_${{ matrix.package }}?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Create isolated database
+        run: |
+          PGPASSWORD=artex psql -h 127.0.0.1 -U artex -d postgres \
+            -c 'CREATE DATABASE artex_race_${{ matrix.package }}'
+      - name: go test -race
+        run: |
+          set +e
+          go test -race ./${{ matrix.package }} -count=1 -timeout 30m 2>&1 \
+            | tee race-${{ matrix.package }}.log
+          code=${PIPESTATUS[0]}
+          echo "EXIT_CODE=$code" >> "$GITHUB_ENV"
+          exit $code
+      - name: Annotate results
+        if: always()
+        run: |
+          log="race-${{ matrix.package }}.log"
+          code="${EXIT_CODE:-unknown}"
+          races=$(grep -c 'WARNING: DATA RACE' "$log" || true)
+          fails=$(grep -c '^--- FAIL' "$log" || true)
+          echo "::notice title=baseline ${{ matrix.package }} summary::exit=${code} races=${races} failing_tests=${fails}"
+          grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" | head -n 30 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              echo "::error title=baseline ${{ matrix.package }}::$line"
+            done
+          grep -E '^    [A-Za-z0-9_]+_test\.go:[0-9]+:' "$log" | head -n 20 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              echo "::error title=baseline ${{ matrix.package }} detail::$line"
+            done
+      - name: Preserve log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-race-log-${{ matrix.package }}-${{ github.run_id }}
+          path: race-${{ matrix.package }}.log
+          if-no-files-found: warn
