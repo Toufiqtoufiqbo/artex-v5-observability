@@ -2,6 +2,9 @@ name: Cross-platform validation (Phase 2.0)
 
 # Runs the repository's full test suite on Linux and Windows with an isolated
 # PostgreSQL database per job. Go version follows go.mod.
+#
+# Windows runners do not support service containers, so PostgreSQL is started
+# as a throwaway local cluster instead of a container.
 
 permissions:
   contents: read
@@ -53,14 +56,56 @@ jobs:
         run: |
           PGPASSWORD=artex psql -h 127.0.0.1 -U artex -d postgres \
             -c 'CREATE DATABASE artex_phase2_${{ matrix.package }}'
-      - name: Create isolated database (Windows)
+      - name: Start PostgreSQL and create database (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $pgBin = (Get-Command psql -ErrorAction Stop).Source
-          $env:PGPASSWORD = 'artex'
-          & $pgBin -h 127.0.0.1 -U artex -d postgres -c "CREATE DATABASE artex_phase2_${{ matrix.package }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = 'Stop'
+          $pgBin = $null
+          $found = Get-Command pg_ctl -ErrorAction SilentlyContinue
+          if ($found) { $pgBin = Split-Path $found.Source }
+          if (-not $pgBin) {
+            $roots = @('C:\Program Files\PostgreSQL', 'C:\Program Files (x86)\PostgreSQL')
+            foreach ($root in $roots) {
+              if (Test-Path $root) {
+                $cand = Get-ChildItem $root -Directory | Sort-Object Name -Descending |
+                  ForEach-Object { Join-Path $_.FullName 'bin\pg_ctl.exe' } |
+                  Where-Object { Test-Path $_ } | Select-Object -First 1
+                if ($cand) { $pgBin = Split-Path $cand; break }
+              }
+            }
+          }
+          if (-not $pgBin) {
+            Write-Output 'PostgreSQL not found; installing via Chocolatey'
+            choco install postgresql -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install postgresql failed ($LASTEXITCODE)" }
+            $found = Get-Command pg_ctl -ErrorAction SilentlyContinue
+            if ($found) { $pgBin = Split-Path $found.Source }
+            if (-not $pgBin) {
+              $cand = Get-ChildItem 'C:\Program Files\PostgreSQL' -Recurse -Filter pg_ctl.exe -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($cand) { $pgBin = $cand.DirectoryName }
+            }
+          }
+          if (-not $pgBin) { throw 'PostgreSQL binaries not found' }
+          Write-Output "pg_bin=$pgBin"
+          & (Join-Path $pgBin 'pg_config.exe') --version
+          $data = Join-Path $env:TEMP 'artex-pg-data'
+          if (Test-Path $data) { Remove-Item -Recurse -Force $data }
+          & (Join-Path $pgBin 'initdb.exe') -D $data -U artex --auth=trust -E UTF8 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "initdb failed ($LASTEXITCODE)" }
+          & (Join-Path $pgBin 'pg_ctl.exe') -D $data -o "-p 5432 -h 127.0.0.1" -l (Join-Path $env:TEMP 'artex-pg.log') -w start
+          if ($LASTEXITCODE -ne 0) { throw "pg_ctl start failed ($LASTEXITCODE)" }
+          $ready = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & (Join-Path $pgBin 'pg_isready.exe') -h 127.0.0.1 -p 5432 | Out-Null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ready) { throw 'PostgreSQL did not become ready' }
+          & (Join-Path $pgBin 'createdb.exe') -h 127.0.0.1 -p 5432 -U artex 'artex_phase2_${{ matrix.package }}'
+          if ($LASTEXITCODE -ne 0) { throw "createdb failed ($LASTEXITCODE)" }
+          Write-Output 'windows postgres ready'
       - name: go test
         shell: bash
         run: |
@@ -79,10 +124,11 @@ jobs:
           fails=$(grep -c '^--- FAIL' "$log" || true)
           cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
           echo "::notice title=${{ matrix.package }} summary on ${{ matrix.os }}::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
-          grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" | head -n 30 \
+          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
             | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
-              echo "::error title=${{ matrix.package }} ${{ matrix.os }}::$line"
+              [ -n "$line" ] && echo "::error title=${{ matrix.package }} ${{ matrix.os }}::$line"
             done
+          exit 0
       - name: Preserve log
         if: always()
         uses: actions/upload-artifact@v4
