@@ -14,6 +14,9 @@ on:
   push:
     branches:
       - work/phase-2-stability
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
