@@ -43,8 +43,17 @@ func TestSyntheticSecretsNotExposedViaProfilesAPI(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	root := t.TempDir()
-	s := New(context.Background(), m, root, root, root)
-	defer m.Close() // LIFO: close the server (and its goroutines) before root cleanup.
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, root, root, root)
+	// Cancel the server context and join its workers before the manager and
+	// TempDirs are cleaned up; closing PG while they run is what produced the
+	// TempDir RemoveAll cleanup failures.
+	t.Cleanup(func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -87,8 +96,16 @@ func TestAuthStatusDoesNotExposeSecrets(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	root := t.TempDir()
-	s := New(context.Background(), m, root, root, root)
-	defer m.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, root, root, root)
+	// Join the server's background workers before the manager and TempDirs are
+	// cleaned up; otherwise async work writes into the temp tree during removal.
+	t.Cleanup(func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	_, body := v5DoAPI(t, s.Handler(), "", "GET", "/api/auth/status", nil)
 	if strings.Contains(body, testSyntheticKey) || strings.Contains(body, "password_hash") {
 		t.Fatalf("auth status leaked secrets: %s", body)

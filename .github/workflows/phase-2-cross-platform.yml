@@ -1,0 +1,255 @@
+name: Cross-platform validation (Phase 2.0)
+
+# Runs the repository's full test suite on Linux and Windows with an isolated
+# PostgreSQL database per job. Go version follows go.mod.
+#
+# Windows runners cannot start service containers, so the Windows job runs a
+# throwaway local PostgreSQL cluster instead. Keep the two jobs' test
+# commands identical.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - work/phase-2-stability
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  validate-linux:
+    name: ubuntu-latest / ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [traffic, db, evidence, agent, server]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: artex
+          POSTGRES_DB: artex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CGO_ENABLED: "0"
+      ARTEX_PG_DSN: postgres://artex:artex@127.0.0.1:5432/artex_phase2_${{ matrix.package }}?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and vet
+        run: |
+          go build ./...
+          go vet ./...
+      - name: Create isolated database
+        run: |
+          PGPASSWORD=artex psql -h 127.0.0.1 -U artex -d postgres \
+            -c 'CREATE DATABASE artex_phase2_${{ matrix.package }}'
+      - name: go test
+        shell: bash
+        run: |
+          set +e
+          go test ./${{ matrix.package }} -count=1 -timeout 30m 2>&1 \
+            | tee race-${{ matrix.package }}.log
+          code=${PIPESTATUS[0]}
+          echo "EXIT_CODE=$code" >> "$GITHUB_ENV"
+          exit $code
+      - name: Annotate results
+        if: always()
+        shell: bash
+        run: |
+          log="race-${{ matrix.package }}.log"
+          code="${EXIT_CODE:-unknown}"
+          fails=$(grep -c '^--- FAIL' "$log" || true)
+          cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
+          echo "::notice title=${{ matrix.package }} summary on ubuntu-latest::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
+          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=${{ matrix.package }} ubuntu-latest::$line"
+            done
+          exit 0
+      - name: Preserve log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-log-${{ matrix.package }}-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: race-${{ matrix.package }}.log
+          if-no-files-found: warn
+
+  validate-windows:
+    name: windows-latest / ${{ matrix.package }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [traffic, db, evidence, agent, server]
+    env:
+      CGO_ENABLED: "0"
+      ARTEX_PG_DSN: postgres://artex:artex@127.0.0.1:5432/artex_phase2_${{ matrix.package }}?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and vet
+        run: |
+          go build ./...
+          go vet ./...
+      - name: Start PostgreSQL and create database
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pgBin = $null
+          $found = Get-Command pg_ctl -ErrorAction SilentlyContinue
+          if ($found) { $pgBin = Split-Path $found.Source }
+          if (-not $pgBin) {
+            $roots = @('C:\Program Files\PostgreSQL', 'C:\Program Files (x86)\PostgreSQL')
+            foreach ($root in $roots) {
+              if (Test-Path $root) {
+                $cand = Get-ChildItem $root -Directory | Sort-Object Name -Descending |
+                  ForEach-Object { Join-Path $_.FullName 'bin\pg_ctl.exe' } |
+                  Where-Object { Test-Path $_ } | Select-Object -First 1
+                if ($cand) { $pgBin = Split-Path $cand; break }
+              }
+            }
+          }
+          if (-not $pgBin) {
+            Write-Output 'PostgreSQL not found; installing via Chocolatey'
+            choco install postgresql -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install postgresql failed ($LASTEXITCODE)" }
+            $found = Get-Command pg_ctl -ErrorAction SilentlyContinue
+            if ($found) { $pgBin = Split-Path $found.Source }
+            if (-not $pgBin) {
+              $cand = Get-ChildItem 'C:\Program Files\PostgreSQL' -Recurse -Filter pg_ctl.exe -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($cand) { $pgBin = $cand.DirectoryName }
+            }
+          }
+          if (-not $pgBin) { throw 'PostgreSQL binaries not found' }
+          Write-Output "pg_bin=$pgBin"
+          & (Join-Path $pgBin 'pg_config.exe') --version
+          $data = Join-Path $env:TEMP 'artex-pg-data'
+          if (Test-Path $data) { Remove-Item -Recurse -Force $data }
+          & (Join-Path $pgBin 'initdb.exe') -D $data -U artex --auth=trust -E UTF8 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "initdb failed ($LASTEXITCODE)" }
+          & (Join-Path $pgBin 'pg_ctl.exe') -D $data -o "-p 5432 -h 127.0.0.1" -l (Join-Path $env:TEMP 'artex-pg.log') -w start
+          if ($LASTEXITCODE -ne 0) { throw "pg_ctl start failed ($LASTEXITCODE)" }
+          $ready = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & (Join-Path $pgBin 'pg_isready.exe') -h 127.0.0.1 -p 5432 | Out-Null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ready) { throw 'PostgreSQL did not become ready' }
+          & (Join-Path $pgBin 'createdb.exe') -h 127.0.0.1 -p 5432 -U artex 'artex_phase2_${{ matrix.package }}'
+          if ($LASTEXITCODE -ne 0) { throw "createdb failed ($LASTEXITCODE)" }
+          Write-Output 'windows postgres ready'
+      - name: go test
+        shell: bash
+        run: |
+          set +e
+          go test ./${{ matrix.package }} -count=1 -timeout 30m 2>&1 \
+            | tee race-${{ matrix.package }}.log
+          code=${PIPESTATUS[0]}
+          echo "EXIT_CODE=$code" >> "$GITHUB_ENV"
+          exit $code
+      - name: Annotate results
+        if: always()
+        shell: bash
+        run: |
+          log="race-${{ matrix.package }}.log"
+          code="${EXIT_CODE:-unknown}"
+          fails=$(grep -c '^--- FAIL' "$log" || true)
+          cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
+          echo "::notice title=${{ matrix.package }} summary on windows-latest::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
+          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=${{ matrix.package }} windows-latest::$line"
+            done
+          exit 0
+      - name: Preserve log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-log-${{ matrix.package }}-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: race-${{ matrix.package }}.log
+          if-no-files-found: warn
+
+  race-linux:
+    name: ubuntu-latest race / ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [traffic, db, evidence, agent, server]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: artex
+          POSTGRES_DB: artex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CGO_ENABLED: "1"
+      ARTEX_PG_DSN: postgres://artex:artex@127.0.0.1:5432/artex_phase2_race_${{ matrix.package }}?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Create isolated database
+        run: |
+          PGPASSWORD=artex psql -h 127.0.0.1 -U artex -d postgres \
+            -c 'CREATE DATABASE artex_phase2_race_${{ matrix.package }}'
+      - name: go test -race
+        shell: bash
+        run: |
+          set +e
+          go test -race ./${{ matrix.package }} -count=1 -timeout 30m 2>&1 \
+            | tee race-${{ matrix.package }}.log
+          code=${PIPESTATUS[0]}
+          echo "EXIT_CODE=$code" >> "$GITHUB_ENV"
+          exit $code
+      - name: Annotate results
+        if: always()
+        shell: bash
+        run: |
+          log="race-${{ matrix.package }}.log"
+          code="${EXIT_CODE:-unknown}"
+          races=$(grep -c 'WARNING: DATA RACE' "$log" || true)
+          fails=$(grep -c '^--- FAIL' "$log" || true)
+          echo "::notice title=race ${{ matrix.package }} summary::exit=${code} races=${races} failing_tests=${fails}"
+          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+            | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=race ${{ matrix.package }}::$line"
+            done
+          exit 0
+      - name: Preserve log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-race-log-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: race-${{ matrix.package }}.log
+          if-no-files-found: warn

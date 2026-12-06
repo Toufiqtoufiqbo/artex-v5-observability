@@ -24,8 +24,14 @@ func TestCustomToolTestRequiresSavedTool(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
 	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	// t.Context is cancelled before cleanups run; join the server's workers
+	// before the manager and TempDirs are removed.
+	t.Cleanup(func() {
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 
 	marker := filepath.Join(t.TempDir(), "unsaved-exec-ran")
 	body := map[string]any{

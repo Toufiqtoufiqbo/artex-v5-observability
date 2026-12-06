@@ -19,8 +19,16 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	// Join the server's background workers before the manager and TempDirs are
+	// cleaned up; otherwise async work writes into the temp tree during removal.
+	t.Cleanup(func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	h := s.Handler()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
@@ -89,8 +97,16 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	// Join the server's background workers before the manager and TempDirs are
+	// cleaned up; otherwise async work writes into the temp tree during removal.
+	t.Cleanup(func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		_ = m.Close()
+	})
 	conversation, err := m.pg.CreateConversation("mainagent", "pin through http", nil)
 	if err != nil {
 		t.Fatal(err)
