@@ -554,7 +554,7 @@ func (s *Server) runHTTPToolWith(ctx context.Context, execRaw json.RawMessage, p
 			return checkCustomToolHTTPRuntimeTarget(req.Context(), req.URL.String())
 		}
 	}
-	if tr := s.httpProxyTransport(spec); tr != nil {
+	if tr := s.httpProxyTransport(ctx, spec); tr != nil {
 		client.Transport = tr
 	} else if opts.blockInternal {
 		client.Transport = newGuardedHTTPTransport()
@@ -583,14 +583,21 @@ func (s *Server) runHTTPToolWith(ctx context.Context, execRaw json.RawMessage, p
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+// Gate A 1.5: when the execution context carries a trusted task id, the request
+// presents that task's capture capability so the exchange is attributed at
+// capture time.
+func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec) *http.Transport {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
 		// ProxyAuthAddr (Z2) already carries the credential go-mitmproxy's gate
 		// requires; Manager.ProxyAddr returns a full URL, so never prefix another
 		// scheme onto it (that produced "http://http://host:port").
-		if addr := s.m.ProxyAuthAddr(); addr != "" {
+		taskID := int64(0)
+		if ctx != nil {
+			taskID = agent.RunInfoFrom(ctx).TaskID
+		}
+		if addr := s.m.ProxyAuthAddrForTask(taskID); addr != "" {
 			proxyStr = addr
 			caFile = s.m.ProxyCACert()
 		}

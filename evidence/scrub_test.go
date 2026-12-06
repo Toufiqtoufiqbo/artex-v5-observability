@@ -55,6 +55,7 @@ func TestBoundSnapshotScrubsSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	citeTraffic(t, store, in.ExplorationID, id)
 
 	in.Name = t.Name()
 	in.Evidence = "GET http://127.0.0.1:19006/api/account -> HTTP/1.1 200"

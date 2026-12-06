@@ -25,12 +25,25 @@ const (
 )
 
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
-// dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root; symlinks are
-// then resolved so a link pointing outside the workspace cannot escape either.
+// dir. It returns ok=false if the path would escape the root. Explicit ".."
+// components are rejected outright (under either separator) instead of being
+// collapsed back into the workspace: a request for "../x" is a traversal attempt,
+// not a request for "<root>/x". Remaining paths are cleaned on a rooted copy so
+// nothing can climb above the root; symlinks are then resolved so a link pointing
+// outside the workspace cannot escape either.
+//
+// Residual filesystem limits (documented, not solved): validation returns a
+// path string and the caller opens it later, so a local attacker able to swap a
+// component for a symlink in between retains a TOCTOU window; hard links are not
+// detectable by path containment at all. Both require access to the host
+// filesystem beyond the authenticated API boundary.
 func (s *Server) wsResolve(rel string) (string, bool) {
 	base := filepath.Clean(s.m.dir)
-	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
+	rel = strings.TrimSpace(rel)
+	if wsHasDotDot(rel) {
+		return "", false
+	}
+	rel = strings.TrimPrefix(rel, "/")
 	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
 	abs := filepath.Clean(filepath.Join(base, clean))
 	if !wsWithinBase(abs, base) {
@@ -45,6 +58,19 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 		return "", false
 	}
 	return abs, true
+}
+
+// wsHasDotDot reports whether rel contains an explicit ".." component under
+// either separator ("/" or "\"). Clients on Windows may send backslashes, so a
+// POSIX-only check would miss "..\\..\\x". It is intentionally component-based:
+// "..." or "a..b" are ordinary names, not traversal.
+func wsHasDotDot(rel string) bool {
+	for _, part := range strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // wsWithinBase reports whether p is base or lives under it. Windows paths are

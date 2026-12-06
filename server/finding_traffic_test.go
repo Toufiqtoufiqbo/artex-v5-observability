@@ -65,7 +65,30 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	return s, f, request
 }
 
-func seedServerEvidenceFlow(t *testing.T, s *Server, id string, body []byte) {
+// citeServerTraffic records a structured traffic_search result that cites id
+// for the given exploration. Traffic ids are global; the activity ledger is what
+// proves the finding's own task saw the exchange, so fixtures must create it
+// exactly like the real search tool does.
+func citeServerTraffic(t *testing.T, pg *db.DB, explorationID int64, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := pg.Exec(`INSERT INTO activity(exploration_id,kind,tool,detail,metadata)
+VALUES($1,'tool_result','traffic_search',$2,'{}'::jsonb)`, explorationID, fmt.Sprintf(`[{"id":%q,"status":200}]`, id)); err != nil {
+			t.Fatalf("cite traffic %q: %v", id, err)
+		}
+	}
+}
+
+func findingExplorationID(t *testing.T, pg *db.DB, findingID int64) int64 {
+	t.Helper()
+	var expID int64
+	if err := pg.QueryRow(`SELECT COALESCE(t.exploration_id,0) FROM findings f JOIN tasks t ON t.id=f.task_id WHERE f.id=$1`, findingID).Scan(&expID); err != nil || expID == 0 {
+		t.Fatalf("finding %d exploration: %v", findingID, err)
+	}
+	return expID
+}
+
+func seedServerEvidenceFlowAt(t *testing.T, s *Server, explorationID int64, id string, body []byte) {
 	t.Helper()
 	_, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,1,'evidence.local','POST','/','http://evidence.local/',200,'application/octet-stream',0,?,'')`, id, len(body))
 	if err != nil {
@@ -75,6 +98,12 @@ func seedServerEvidenceFlow(t *testing.T, s *Server, id string, body []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	citeServerTraffic(t, s.m.pg, explorationID, id)
+}
+
+func seedServerEvidenceFlow(t *testing.T, s *Server, findingID int64, id string, body []byte) {
+	t.Helper()
+	seedServerEvidenceFlowAt(t, s, findingExplorationID(t, s.m.pg, findingID), id, body)
 }
 
 func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
@@ -144,7 +173,7 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
 	body := bytes.Repeat([]byte{0, 255, 65, 66}, 5000)
 	for _, id := range []string{"a", "b", "c"} {
-		seedServerEvidenceFlow(t, s, id, body)
+		seedServerEvidenceFlow(t, s, f.FindingID, id, body)
 	}
 	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
 	w := req("POST", base, `{"traffic_refs":[{"traffic_id":"a","role":"baseline"},{"traffic_id":"b","role":"proof","note":"proof note"},{"traffic_id":"c"}]}`)
@@ -251,7 +280,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	ctx := context.Background()
 	s.ctx = ctx
 	body := []byte("evidence without original traffic\x00\xff")
-	seedServerEvidenceFlow(t, s, "original", body)
+	seedServerEvidenceFlow(t, s, f.FindingID, "original", body)
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "original", Role: "proof", Note: "keep note"}})
 	if err != nil {
 		t.Fatal(err)
@@ -267,7 +296,11 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	}
 	sid, _ := strconv.ParseInt(sharedTask.ID, 10, 64)
 	defer s.m.pg.DeleteTask(sid)
-	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, []db.TrafficRef{{TrafficID: "original"}})
+	// Task B records its own copy of the same bytes: snapshots are
+	// content-addressed, so this exercises cross-task body sharing without
+	// pretending task B owns task A's exchange.
+	seedServerEvidenceFlowAt(t, s, sharedTask.ExpID, "original-shared", body)
+	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, []db.TrafficRef{{TrafficID: "original-shared"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +423,7 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
 	ctx := context.Background()
 	text := strings.Repeat("中文证据🙂", 2000)
-	seedServerEvidenceFlow(t, s, "unicode", []byte(text))
+	seedServerEvidenceFlow(t, s, f.FindingID, "unicode", []byte(text))
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "unicode"}})
 	if err != nil {
 		t.Fatal(err)

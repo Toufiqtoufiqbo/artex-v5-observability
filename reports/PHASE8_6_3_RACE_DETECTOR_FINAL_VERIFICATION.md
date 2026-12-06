@@ -142,6 +142,6 @@ All focused VIII.6.3 security-critical tests pass as ordinary tests; the VVIII.6
 
 **`PARTIAL â€” ENVIRONMENTAL TEST BLOCKERS`**
 
-Exact blocker: `go test -race` cannot execute â€” `go: -race requires cgo; enable cgo by setting CGO_ENABLED=1` (default) and, with `CGO_ENABLED=1`, `cgo: C compiler "gcc" not found: exec: "gcc": executable file not found in %PATH%`. No compatible race-capable environment exists on this host after exhaustive discovery (no gcc/cl/clang/zig on PATH or in any Program Files/Windows Kits/D:\pc\Disktop search; no WSL distributions registered; no Docker/Podman; the repo's only CI is a release pipeline with no race jobs; software installation is unauthorized).
+Exact blocker: `go test -race` cannot execute â€” `go: -race requires cgo; enable cgo by setting CGO_ENABLED=1` (default) and, with `CGO_ENABLED=1`, `cgo: C compiler "gcc" not found: exec: "gcc": executable file not found in %PATH%`. No compatible race-capable environment exists on this host after exhaustive discovery (no gcc/cl/clang/zig on PATH or in any Program Files/Windows Kits/[REDACTED_LOCAL_WORKSPACE] search; no WSL distributions registered; no Docker/Podman; the repo's only CI is a release pipeline with no race jobs; software installation is unauthorized).
 
 The master security register keeps: **`PARTIAL â€” RACE DETECTOR UNKNOWN`** (VIII.6.3). All previously closed security findings remain closed (no regressions: no ordinary tests or builds affected by this task). **Phase IX remains blocked until the race gate is resolved or formally accepted.**

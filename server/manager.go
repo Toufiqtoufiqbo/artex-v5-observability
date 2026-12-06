@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -220,9 +221,9 @@ type Manager struct {
 	pg              *pgdb.DB
 	egressAuditPath string // durable, secret-free egress decision log (VIII.6.1 Gate B)
 	assets          *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	traffic         *traffic.Traffic       // process-wide recording proxy (may be nil)
+	enrich          *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor     *intercept.Interceptor // user-configured tool-call interception rules
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -754,7 +755,106 @@ func (m *Manager) HostTools() []actool.CoreTool {
 	if m.traffic == nil || !m.TrafficEnabled() {
 		return nil
 	}
-	return m.traffic.Tools()
+	// Gate A 1.3: agent-facing traffic tools are task-scoped and fail closed.
+	// The trusted task id is injected at runtime from agent.RunInfo by
+	// taskScopedTrafficTool (and additionally by server/engine). Ownership is
+	// verified against the PG activity ledger. Operator-global raw access is a
+	// separate path (rawReadAuthz stays off until this point).
+	// Gate A 1.4: reads run inside a PG transaction + traffic read lease, and
+	// search is scoped in SQL before pagination rather than filtered afterwards.
+	m.traffic.SetScopedRead(m.scopedTrafficRead)
+	m.traffic.SetRawReadAuthz(true)
+	if m.pg != nil {
+		m.traffic.SetOwnershipVerifier(m.trafficOwnershipVerifier)
+	}
+	raw := m.traffic.Tools()
+	out := make([]actool.CoreTool, len(raw))
+	for i, t := range raw {
+		out[i] = &taskScopedTrafficTool{CoreTool: t}
+	}
+	return out
+}
+
+// taskScopedTrafficTool injects the trusted task id from agent.RunInfo into
+// the context before delegating to a traffic tool. The id is produced by the
+// agent runtime (worker/planner/mainagent) from the task registry — never by
+// model-generated tool arguments — so a tool call cannot spoof it. When no
+// trusted task is present, no id is injected and the tool's fail-closed
+// authorization rejects the read.
+type taskScopedTrafficTool struct {
+	actool.CoreTool
+}
+
+func (t *taskScopedTrafficTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		ctx = traffic.WithTaskContext(ctx, strconv.FormatInt(ri.TaskID, 10))
+	}
+	return t.CoreTool.Call(ctx, in, tc)
+}
+
+// trafficOwnershipVerifier authorizes an agent raw-read against the trusted
+// task's activity ledger. taskID is injected by trusted execution context, not
+// model arguments. Returns false (fail closed) on any mismatch; errors propagate.
+func (m *Manager) trafficOwnershipVerifier(ctx context.Context, taskID, id string) (bool, error) {
+	if m.pg == nil {
+		return false, nil
+	}
+	tid, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || tid <= 0 {
+		return false, nil
+	}
+	var expID int64
+	if err := m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, tid).Scan(&expID); err != nil {
+		return false, err
+	}
+	if expID <= 0 {
+		return false, nil
+	}
+	return m.pg.Exploration(expID).ActivityCitesTrafficID(ctx, strings.TrimSpace(id))
+}
+
+// scopedTrafficRead is the Gate A 1.4 cross-store authorization lease behind
+// traffic.ScopedRead. It locks the task row and every citing activity row FOR
+// SHARE, enumerates the task's exact authorized id set, and lets the traffic
+// layer read SQLite while that PostgreSQL transaction is still open. The
+// transaction commits only after the read succeeds; any denial, read failure or
+// cancellation rolls it back. This is a lease that prevents authorization from
+// being withdrawn mid-read, not distributed atomicity between PG and SQLite.
+func (m *Manager) scopedTrafficRead(ctx context.Context, read func([]string) error) error {
+	if m == nil || m.pg == nil || read == nil {
+		return traffic.ErrTrafficNotAuthorized
+	}
+	tid, err := strconv.ParseInt(strings.TrimSpace(traffic.TaskIDFromContext(ctx)), 10, 64)
+	if err != nil || tid <= 0 {
+		return traffic.ErrTrafficNotAuthorized
+	}
+	tx, err := m.pg.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	var expID int64
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1 FOR SHARE`, tid).Scan(&expID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return traffic.ErrTrafficNotAuthorized
+	}
+	if err != nil {
+		return err
+	}
+	if expID <= 0 {
+		return traffic.ErrTrafficNotAuthorized
+	}
+	ids, err := pgdb.AuthorizedTrafficIDsTx(ctx, tx, expID)
+	if err != nil {
+		return err
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	if err := read(ids); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
@@ -821,6 +921,17 @@ func (m *Manager) ProxyAuthAddr() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
+}
+
+// ProxyAuthAddrForTask is ProxyAuthAddr with a capture capability bound to the
+// trusted task id (Gate A 1.5). Callers must pass an id from a verified task
+// record, never model input. taskID <= 0 falls back to the process token, which
+// authenticates the proxy but carries no capture ownership.
+func (m *Manager) ProxyAuthAddrForTask(taskID int64) string {
+	if m.traffic != nil && m.TrafficEnabled() {
+		return m.traffic.ProxyAuthAddrForTask(taskID)
+	}
+	return m.ProxyAuthAddr()
 }
 
 // ProxyCACert returns the CA cert path agents must trust to verify HTTPS through

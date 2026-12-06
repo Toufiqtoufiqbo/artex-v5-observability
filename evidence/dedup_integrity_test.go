@@ -12,8 +12,8 @@ func TestFindingDedupPreservesEvidenceIntegrity_v921(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
 
-	seedExchange(t, s, "dedup-a", []byte("baseline body"), false)
-	seedExchange(t, s, "dedup-b", []byte("proof body"), false)
+	seedExchange(t, s, in.ExplorationID, "dedup-a", []byte("baseline body"), false)
+	seedExchange(t, s, in.ExplorationID, "dedup-b", []byte("proof body"), false)
 	refs := []db.TrafficRef{{TrafficID: "dedup-a", Role: "baseline", Note: "original baseline"}, {TrafficID: "dedup-b", Role: "proof", Note: "original proof"}}
 
 	first, err := s.Record(ctx, in, refs)
@@ -22,7 +22,7 @@ func TestFindingDedupPreservesEvidenceIntegrity_v921(t *testing.T) {
 	}
 
 	// A second observation of the SAME logical finding carries NEW evidence.
-	seedExchange(t, s, "dedup-c", []byte("verification body"), false)
+	seedExchange(t, s, in.ExplorationID, "dedup-c", []byte("verification body"), false)
 	dup, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "dedup-c", Role: "verification", Note: "second observation"}})
 	if err != nil || dup.Outcome != "duplicate" {
 		t.Fatalf("duplicate record: recorded=%+v err=%v", dup, err)
