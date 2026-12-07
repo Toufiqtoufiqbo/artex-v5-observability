@@ -59,12 +59,23 @@ Pre-fix reproduction evidence (same machine):
 
 ## CI
 
-To be filled with the run for the exact final HEAD (push → PR → cross-platform
-Linux/Windows + race matrices). Green checks from earlier commits are not
-reused as evidence for a later HEAD; a docs-only update re-triggers CI and
-its run is recorded here too.
+PR #4 (`work/phase-2-security-hardening` → `main`), HEAD
+`c7578a841dfda90e7a89a2b34e866a7b890c6f84` — all runs **completed / success**:
 
-- PR: (see final report) — cross-platform (Linux + Windows, PG 18 isolated
-  per package) and Gate A race (Linux, PG 18 isolated per package).
+| Workflow | Run | Jobs |
+|---|---|---|
+| Cross-platform validation (Phase 2.0) | [47903249692](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47903249692) | 15/15 success (Linux + Windows + Linux race, PG 18 isolated per package) |
+| Cross-platform validation (Phase 2.0) | [47904119207](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47904119207) | 15/15 success |
+| Gate A race validation | [47903256465](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47903256465) | 5/5 success |
+| Gate A race validation | [47904119017](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47904119017) | 5/5 success |
+
+The first pair was dispatched manually on the branch (the draft PR produced
+no `pull_request` runs); after marking the PR ready, GitHub ran the pair
+again on the same SHA. This docs-only update to the validation report is
+itself a new HEAD and carries its own fresh CI runs on PR #4 (see PR checks
+for the final HEAD).
+
 - Windows race: **not performed by these workflows** (requires cgo) — not
-  claimed.
+  claimed. Linux race matrices above are the race evidence.
+- No green check from an earlier commit is reused as evidence for a later
+  HEAD.
