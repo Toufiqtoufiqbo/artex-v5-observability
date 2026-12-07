@@ -460,7 +460,7 @@ func createPhase212ChildDB(t *testing.T) string {
 	}
 	u, err := url.Parse(dsn)
 	if err != nil || u.Host == "" || u.Path == "" {
-		t.Skipf("unparseable ARTEX_PG_DSN: %v", err)
+		t.Fatalf("unparseable ARTEX_PG_DSN: %v", err)
 	}
 	base := strings.TrimPrefix(u.Path, "/")
 	name := fmt.Sprintf("%s_p212_%d", base, time.Now().UnixNano()%1e9)
@@ -475,7 +475,7 @@ func createPhase212ChildDB(t *testing.T) string {
 	}
 	if _, err := adm.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
 		_ = adm.Close()
-		t.Skipf("cannot create child database: %v", err)
+		t.Fatalf("create child database %s: %v", name, err)
 	}
 	t.Cleanup(func() {
 		_, _ = adm.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`)
@@ -484,4 +484,19 @@ func createPhase212ChildDB(t *testing.T) string {
 	child := *u
 	child.Path = "/" + name
 	return child.String()
+}
+
+// phase212NewManager keeps a missing local PostgreSQL an explicit skip, but a
+// configured ARTEX_PG_DSN that cannot be opened is a failure: CI must never
+// report these crash/worker tests as passing when they silently skipped.
+func phase212NewManager(t *testing.T, dataDir string) *Manager {
+	t.Helper()
+	m, err := NewManager(dataDir, "")
+	if err != nil {
+		if os.Getenv("ARTEX_PG_DSN") == "" {
+			t.Skipf("postgres unavailable (%v) - skipping", err)
+		}
+		t.Fatalf("ARTEX_PG_DSN is set but postgres is unavailable: %v", err)
+	}
+	return m
 }

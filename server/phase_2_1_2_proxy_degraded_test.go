@@ -14,10 +14,7 @@ import (
 )
 
 func TestPhase212TrafficCaptureDegradedWhenProxyPortUnavailable(t *testing.T) {
-	m0, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m0 := phase212NewManager(t, t.TempDir())
 	previous := m0.pg.GetBool(settingTrafficCapture, false)
 	if err := m0.pg.SetBool(settingTrafficCapture, true); err != nil {
 		_ = m0.Close()

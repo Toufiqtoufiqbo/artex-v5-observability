@@ -29,10 +29,11 @@ type phase212WorkerFixture struct {
 
 func newPhase212WorkerFixture(t *testing.T, name string) *phase212WorkerFixture {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := phase212NewManager(t, t.TempDir())
+	// Worker assembly consults the package-global agent.ToolResolve. Production
+	// wires it in NewServer; point it at this test's DB so it never reads a
+	// previous test's closed database.
+	wireTools(m.pg, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		ctx: ctx, m: m, engine: NewEngine(m),
@@ -329,10 +330,8 @@ func TestPhase212ArchiveFailureDuringActiveTaskTransition(t *testing.T) {
 }
 
 func TestPhase212ShutdownWaitsForArchiveWorkerBeforeStoreClose(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := phase212NewManager(t, t.TempDir())
+	wireTools(m.pg, nil)
 	dataDir := m.dir
 	task, err := m.CreateTask("shutdown archive join", "archive join", nil, 0, 0)
 	if err != nil {
