@@ -184,6 +184,28 @@ The regression test:
 7. Re-queues the failed task and asserts the same archive id is reused and
    reaches `ready`.
 
+## Pre-merge audit follow-up
+
+At test head `dc0aa79ba231f894dd0ad490861c8343d982870a` the final audit hardened
+checks that could previously pass without exercising their claim:
+
+- `TestPhase21ProxyStartupFailureIsClean` now forces the requested capture
+  preference and asserts that effective capture is disabled, requested is true,
+  the degraded detail is non-empty, and `SetTrafficEnabled(true)` returns an
+  error. Previously it only logged a finding.
+- Phase 2.1.1 PostgreSQL fixtures go through `phase21NewManager`, which skips
+  only when `ARTEX_PG_DSN` is absent and fails when it is set but unusable;
+  malformed DSNs and child-database creation failures are fatal instead of
+  silent skips.
+- `TestPhase212ArchiveExtractorRejectsUnsafeEntries` pins extractor containment
+  for parent, nested and Windows backslash traversal, absolute entry names,
+  symlink and hardlink entry types, duplicate names, and a safe nested positive
+  control.
+
+Repeated locally: gate/extractor cases 20 times, PostgreSQL lifecycle tests 3
+times, proxy startup test 3 times; all PASS. The full serialized suite after the
+change also PASSes (server package 147.752 s).
+
 ## Regression matrix
 
 Local, on the verified code/test head:
