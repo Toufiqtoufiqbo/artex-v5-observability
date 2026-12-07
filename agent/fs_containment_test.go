@@ -71,6 +71,35 @@ func TestFsContainmentWriteAllowsInsidePaths(t *testing.T) {
 	}
 }
 
+// Phase 2.2 — a hard link inside the workspace references the *same inode* as
+// a file outside it. Lexical/symlink containment sees only an inside path,
+// and an in-place write (truncate) would modify the outside file. The write
+// tools must refuse to write through a multiply-linked target.
+func TestFsContainmentWriteBlocksHardLinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("ORIGINAL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link.txt")
+	if err := os.Link(secret, link); err != nil {
+		t.Skipf("hard links unavailable here: %v", err)
+	}
+	tc := &actool.ToolContext{WorkingDir: root}
+
+	res := callContained(t, fsContainedTool{actool.NewEdit()}, map[string]any{
+		"file_path": "link.txt", "old_string": "ORIGINAL", "new_string": "PWNED",
+	}, tc)
+	if !res.IsError || !strings.Contains(res.Flatten(), "hard link") {
+		t.Fatalf("edit through a hard link must be rejected, res=%+v", res)
+	}
+	got, err := os.ReadFile(secret)
+	if err != nil || string(got) != "ORIGINAL" {
+		t.Fatalf("outside file modified through hard link: %q err=%v", got, err)
+	}
+}
+
 func TestFsContainmentAllowsEmptyWorkingDir(t *testing.T) {
 	outside := t.TempDir()
 	target := filepath.Join(outside, "anywhere.txt")

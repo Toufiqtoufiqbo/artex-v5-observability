@@ -100,6 +100,21 @@ func fsContainmentPath(tc *actool.ToolContext, p string) (string, error) {
 	return cand, nil
 }
 
+// rejectHardLinkTarget refuses an in-place write through a multiply-linked
+// file. A hard link inside the workspace shares the inode of a file outside
+// it; lexical and symlink containment both see an innocent inside path, and
+// truncation would modify the outside file. Phase 2.2.
+func rejectHardLinkTarget(p string) error {
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return nil // new file or directory: nothing to write through
+	}
+	if n, ok := hardLinkCount(p); ok && n > 1 {
+		return fmt.Errorf("path is a hard link (link count %d); refusing to write through it: %q", n, p)
+	}
+	return nil
+}
+
 // fsContainedTool rejects any input path that escapes the session working
 // directory, then delegates to the inner tool.
 type fsContainedTool struct {
@@ -113,6 +128,7 @@ func (t fsContainedTool) Call(ctx context.Context, in json.RawMessage, tc *actoo
 			return actool.Result{}, err
 		}
 	}
+	contained := tc != nil && strings.TrimSpace(tc.WorkingDir) != ""
 	for _, k := range fsContainFields {
 		raw, ok := m[k]
 		if !ok || len(raw) == 0 {
@@ -122,8 +138,14 @@ func (t fsContainedTool) Call(ctx context.Context, in json.RawMessage, tc *actoo
 		if err := json.Unmarshal(raw, &s); err != nil {
 			continue // non-string fields ignored
 		}
-		if _, err := fsContainmentPath(tc, s); err != nil {
+		cand, err := fsContainmentPath(tc, s)
+		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		if contained && cand != "" {
+			if err := rejectHardLinkTarget(cand); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 		}
 	}
 	return t.CoreTool.Call(ctx, in, tc)
