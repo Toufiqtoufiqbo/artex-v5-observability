@@ -48,6 +48,12 @@ reproduced in this phase.
   shared multiply-linked files (e.g. `git clone --local` objects, pnpm store
   files) are now refused for *writes* with a clear error — a fail-closed
   trade-off, reads unaffected.
+- **Follow-up (audit):** the first implementation failed *open* when the
+  target could not be inspected. With the outside file held for write without
+  read sharing on Windows, `TestFsContainmentWriteBlocksHardLinkWhenLinkCountUnavailable`
+  observed `Overwrote link.txt` before the correction. `rejectHardLinkTarget`
+  now refuses the write when `Stat` fails for any reason other than
+  not-exist, or when the link count cannot be read.
 
 ## F-2.2-03 — Low — CONFIRMED — FIXED — Over-permissive extracted/imported file modes
 
@@ -58,6 +64,10 @@ reproduced in this phase.
   export path uses `0600`.
 - **Remediation:** extraction masks `&^0o022`; imported blobs now `0600`.
   Setuid/setgid/sticky bits were already stripped by `&0o777`.
+- **Regression tests:** `TestPhase22ArchiveExtractionStripsGroupWorldWrite`
+  (Unix only — Windows does not expose Unix mode bits) and
+  `TestPhase22ImportArchiveWritesBlobsOwnerOnly` (mode asserted on Unix,
+  content on every platform).
 
 ## F-2.2-04 — Medium — POTENTIAL — Symlink-swap TOCTOU in file-tool containment
 
@@ -78,6 +88,27 @@ reproduced in this phase.
   re-authorized per message. Revocation during an open tunnel takes effect
   at tunnel close / next connection. Documented in `proxy_guard.go`.
 
+## F-2.2-06 — Medium — CONFIRMED (code path) — FIXED — Dangling symlink bypassed write containment
+
+- **Component:** `agent/fs_containment.go` (`fsContainmentPath`)
+- **Trust boundary:** LLM-invoked file tools → host filesystem
+- **Preconditions:** a dangling symlink inside the session workspace whose
+  target is outside it, followed by a Write/Edit/MultiEdit through that name.
+- **Root cause:** `filepath.EvalSymlinks` fails for a dangling target, so
+  `fsResolveDeepest` re-appended the final component lexically and the
+  containment check saw an inside path. The hard-link `Stat` also failed with
+  not-exist, so nothing rejected it. norma's `os.WriteFile` follows the link
+  and creates the target.
+- **Impact:** creation of a file outside the workspace (an existing outside
+  file is not overwritten because the link then resolves and is rejected).
+- **Reproduction:** `TestFsContainmentWriteRejectsDanglingSymlinkEscape`. It
+  cannot execute on this Windows host (symlink privilege); it executes in the
+  Linux CI job.
+- **Remediation:** a final symlink that cannot be resolved is rejected;
+  resolvable inside links keep working
+  (`TestFsContainmentWriteAllowsResolvableSymlinkInside`).
+- **Residual:** the documented symlink-swap TOCTOU (F-2.2-04 / R-1) remains.
+
 ## Verified without defect (this phase, code + existing tests)
 
 - **Egress dial pinning** (`traffic/egress_dial.go`): resolves itself, rejects
@@ -93,8 +124,11 @@ reproduced in this phase.
   non-regular entries rejected, `O_EXCL` duplicate protection, SHA-256 check.
 - **Traffic blob import:** hash-format regex + SHA-256 verification before
   write; content-addressed destination.
-- **Proxy credential:** 128-bit `crypto/rand` token, constant-time compare,
-  per-task capabilities resolvable/revocable in the store.
+- **Proxy credential:** 128-bit `crypto/rand` token. The process-wide token is
+  compared in constant time; per-task capabilities are opaque random secrets
+  resolved in the capture registry and revocable. The registry lookup is a map
+  access, not a constant-time compare, but the 128-bit secret has no practical
+  timing oracle.
 
 ## Historical: PostgreSQL `40P01`
 

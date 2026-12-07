@@ -4,78 +4,98 @@
 
 | Item | Value |
 |---|---|
-| Starting `main` | `9b7586459db69384f0e59a8afa6c1b037368aadc` (verified: remote `main` HEAD, `compare` = identical) |
+| Starting `main` | `9b7586459db69384f0e59a8afa6c1b037368aadc` (verified remote `main` HEAD; the expected Phase 2.1 merge is an ancestor) |
 | Branch | `work/phase-2-security-hardening` |
-| Fix commits | `fix(proxy): …`, `fix(fs): …`, `fix(security): …` (see PR) |
-| Final HEAD | recorded in PR #N (head SHA at merge-review time); docs-only updates after CI carry their own fresh CI run |
+| Audit starting head | `92b4cf09a14442e117779e27f429b8021c186aa9` (existing PR #4 work, resumed without rewrite) |
+| Follow-up commits | see PR #4; the docs update cannot cite its own SHA |
+| Final HEAD | recorded in PR #4 at handoff time; every claim below names its SHA |
 
-## Environment (local)
+## Environment
 
-- Windows host, Go `go1.26.3 windows/amd64` (extracted from official
-  `go1.26.3.windows-amd64.zip`; first extraction via `Expand-Archive` was
-  incomplete, re-extracted with `tar.exe` — noted because the corrupt SDK
-  initially produced bogus "package not in std" vet errors).
-- `CGO_ENABLED=0` locally. No C compiler → `-race` not executable locally.
-- No local PostgreSQL (`ARTEX_PG_DSN` unset, no server binaries) → PostgreSQL
-  dependent `server` tests fail fast on missing DSN (pre-existing contract);
-  PostgreSQL evidence comes from CI jobs with isolated PG 18 databases.
-- All network fixtures were loopback-only (httptest/ephemeral listeners);
-  no external target was contacted. The only downloads were the Go toolchain
-  and Go module dependencies.
+### Pre-audit run (recorded by the original Phase 2.2 work)
 
-## Commands and results (local, HEAD = last fix commit)
+- Windows host, Go `go1.26.3 windows/amd64`, `CGO_ENABLED=0`, no local PostgreSQL.
+- PostgreSQL-backed `server` tests therefore failed fast on the missing DSN (33 environmental failures); CI supplied isolated PostgreSQL 18 databases.
+- `-race` was not executable without cgo.
+
+### Independent pre-merge audit (this validation)
+
+- Windows host, Go `go1.26.11 windows/amd64`, `CGO_ENABLED=0`, no C compiler.
+- Local PostgreSQL 18.7 at `127.0.0.1:55432`:
+  `postgres://artex@127.0.0.1:55432/artex_phase_2_1?sslmode=disable`.
+- All fixtures remain loopback-only; no external target was contacted.
+
+## Commands and results
+
+### At the audit starting head `92b4cf0`
 
 ```
-go build ./...                                    # exit 0
 go vet ./...                                      # exit 0
-go test ./traffic/ -count=1                       # ok (27.9s)
-go test ./agent/ -run TestFsContainment -count=1  # ok (6/6 incl. new hard-link test)
-go test ./server/ -run TestTaskArchive -count=1   # ok
-go test ./... -p 1 -count=1                       # see below
+go build ./...                                    # exit 0
+go test ./... -p 1 -count=1 (with ARTEX_PG_DSN)    # PASS, all packages; server 169.681s
 ```
 
-Full suite (`-p 1`, serialized per PostgreSQL discipline):
+### Follow-up changes (hard-link fail-closed, dangling symlink, permission tests)
 
-- `agent`, `benchmark`, `cmd/artex`, `config`, `db`, `enrich`, `evidence`,
-  `guard`, `intercept`, `llmpool`, `llmrec`, `mcphttp`, `notify`,
-  `selfupdate`, `sidequestion`, `telemetry`, `traffic`: **ok**
-- `server`: **33 failures, all environmental** — every failure is the
-  fail-fast `ARTEX_PG_DSN 未设置` (DSN not configured) message; verified by
-  scanning the full log (33/33 blocks contain the DSN message, 0 other
-  failures). These tests are executed with a real isolated PostgreSQL in CI.
-- Repetition: keep-alive/revocation tests `-count=20` → pass.
-- Race: **not executed locally** (`-race requires cgo`); Linux race evidence
-  is from CI (`gate-a-race` / cross-platform race jobs).
+```
+go test ./agent -run 'TestFsContainmentWriteBlocksHardLink' -count=1 -v
+  # PASS after the correction; the new Windows test failed pre-fix with
+  #   "Overwrote link.txt (5 bytes)"
 
-Pre-fix reproduction evidence (same machine):
+go test ./traffic -run 'TestProxyGuardReauthorizesKeepAliveRequestsAfterRevocation|TestProxyGuardKeepAliveStillWorksWhileCapabilityIsLive|TestPhase22ImportArchiveWritesBlobsOwnerOnly' -count=20
+  # PASS 3.823s
 
-- `TestProxyGuardReauthorizesKeepAliveRequestsAfterRevocation` (new):
-  FAIL — "revoked capability reused … backend saw 2 requests, want 1".
-- `TestFsContainmentWriteBlocksHardLinkEscape` (new):
-  FAIL — edit through hard link succeeded.
-- Existing `TestRevokedCapabilityDoesNotOwnExistingConnection` initially
-  failed under the new semantics (exchange absent), then was updated to
-  assert the stronger Phase 2.2 contract (see remediation report §1).
+go test ./agent -run TestFsContainment -count=20
+  # PASS 3.631s (dangling/resolvable symlink cases skip on Windows)
+
+go test ./server -run TestPhase22ArchiveExtractionStripsGroupWorldWrite -count=1 -v
+  # SKIP on Windows (Unix mode bits not observable); executes on Linux CI
+
+go test ./traffic -run TestPhase22ImportArchiveWritesBlobsOwnerOnly -count=1 -v
+  # PASS 0.17s (mode asserted only on Unix; content checked everywhere)
+
+go vet ./...                                      # exit 0
+go build ./...                                    # exit 0
+go test ./... -p 1 -count=1 (final follow-up)      # PASS, all packages; server 176.105s
+```
 
 ## CI
 
-PR #4 (`work/phase-2-security-hardening` → `main`), HEAD
-`c7578a841dfda90e7a89a2b34e866a7b890c6f84` — all runs **completed / success**:
+Every run below concluded **success**.
 
-| Workflow | Run | Jobs |
-|---|---|---|
-| Cross-platform validation (Phase 2.0) | [47903249692](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47903249692) | 15/15 success (Linux + Windows + Linux race, PG 18 isolated per package) |
-| Cross-platform validation (Phase 2.0) | [47904119207](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47904119207) | 15/15 success |
-| Gate A race validation | [47903256465](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47903256465) | 5/5 success |
-| Gate A race validation | [47904119017](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47904119017) | 5/5 success |
+| Head | Workflow | Run | Jobs |
+|---|---|---|---|
+| `c7578a8` | Cross-platform validation | [47903249692](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47903249692) | 15/15 |
+| `c7578a8` | Gate A race validation | [47903256465](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47903256465) | 5/5 |
+| `c7578a8` | Cross-platform validation | [47904119207](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47904119207) | 15/15 |
+| `c7578a8` | Gate A race validation | [47904119017](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47904119017) | 5/5 |
+| `92b4cf0` (audit start) | Cross-platform validation | [47905781959](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47905781959) | 15/15 |
+| `92b4cf0` (audit start) | Gate A race validation | [47905781971](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/47905781971) | 5/5 |
 
-The first pair was dispatched manually on the branch (the draft PR produced
-no `pull_request` runs); after marking the PR ready, GitHub ran the pair
-again on the same SHA. This docs-only update to the validation report is
-itself a new HEAD and carries its own fresh CI runs on PR #4 (see PR checks
-for the final HEAD).
+On `92b4cf0`, every Ubuntu/Windows job reports
+`exit=0 failing_tests=0 tempdir_cleanup_failures=0` and every race job reports
+`exit=0 races=0 failing_tests=0`. The follow-up commits carry fresh CI runs on
+their exact head; see PR #4 checks.
 
-- Windows race: **not performed by these workflows** (requires cgo) — not
-  claimed. Linux race matrices above are the race evidence.
-- No green check from an earlier commit is reused as evidence for a later
-  HEAD.
+- Windows race: **not performed** by these workflows (requires cgo) — not
+  claimed. Linux race matrices are the race evidence.
+- No green check from an earlier commit is reused as evidence for a later head.
+
+## Skips and known failures
+
+- Windows host: `TestFsContainmentWriteRejectsDanglingSymlinkEscape`,
+  `TestFsContainmentWriteAllowsResolvableSymlinkInside` and the Unix-mode
+  archive assertion skip because this host cannot create symlinks or expose
+  Unix mode bits. The Linux CI job executes them.
+- `TestPhase212ArchiveCrashChild`, `TestPhase212ServerProcessChild` and
+  `TestPhase21ProcessChild` skip in the parent by design; parent tests run the
+  subprocesses.
+- **Pre-existing flake (not introduced by this PR):**
+  `agent/TestSQLiBooleanNonDeterministicBodyDoesNotConfirm` failed in two
+  full-package runs and passed 20× in isolation. The fixture varies response
+  bodies only by `time.Now()`, which on Windows can repeat across rapid
+  requests, making three samples look reproducible and letting the oracle
+  confirm a non-deterministic target. Repeating the single test 200×
+  reproduced the failure. The test file is not modified by this PR; the
+  `agent` package passes on its own (`PASS 39.635s`). It remains an open
+  pre-existing test-determinism defect.

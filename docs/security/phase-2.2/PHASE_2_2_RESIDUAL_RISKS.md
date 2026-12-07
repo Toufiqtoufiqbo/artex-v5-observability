@@ -13,9 +13,10 @@ Unresolved items stay visible. Non-reproduction is not resolution.
 - **R-2 (Low, potential): read-side hard-link alias to secret files.** Read
   tools deny secret *names* (`jwt.key`, `config.json`, `.env*`, `pgdata`).
   A hard link under an innocent name pointing at a secret inode is not
-  caught by name. Writes through multiply-linked files are now refused
-  (F-2.2-02); reads of multiply-linked files remain allowed because
-  legitimate workspaces contain them (git objects, pnpm store).
+  caught by name. Writes through multiply-linked files are refused, and the
+  write guard now fails closed if the target cannot be inspected
+  (F-2.2-02 follow-up); reads of multiply-linked files remain allowed
+  because legitimate workspaces contain them (git objects, pnpm store).
 - **R-3 (Informational — F-2.2-05): CONNECT tunnels** are authorized at
   establishment; tunneled bytes cannot be re-authorized per message.
   Revocation mid-tunnel applies at close/next connection.
@@ -45,11 +46,12 @@ Unresolved items stay visible. Non-reproduction is not resolution.
   provider calls already in flight cannot always be forcibly terminated;
   protected downstream operations remain gated by the checks above, but a
   cancelled turn can still complete provider-side. Documented, unchanged.
-- **R-10: local validation gaps filled by CI only.** Local Windows host has
-  no PostgreSQL and no C compiler: `server` package DB tests fail fast on
-  missing `ARTEX_PG_DSN` (33 tests), `-race` requires cgo. Linux/Windows/PG
-  and race evidence comes from GitHub Actions on the PR (see validation
-  report), not from the local run.
+- **R-10: platform validation split.** `-race` requires cgo and is not
+  executable on the Windows host, so race evidence is Linux CI only. On a
+  host without PostgreSQL, `server` DB tests fail fast; the pre-merge audit
+  ran the full suite against local PostgreSQL 18.7 and it passed. Windows
+  does not expose Unix permission bits, so the extraction/blob mode
+  assertions execute on Linux, while the content checks run on both.
 - **R-11: Windows-specific filesystem semantics** (junctions, drive-relative
   paths, 8.3 names) are handled where the platform APIs expose them
   (symlink resolution, link counts) but were not exhaustively fuzzed;

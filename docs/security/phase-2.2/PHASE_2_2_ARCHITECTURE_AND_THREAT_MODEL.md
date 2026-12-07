@@ -25,10 +25,10 @@ PR #3). Phase 2.2 branch: `work/phase-2-security-hardening`.
    destination itself, rejects mixed/forbidden DNS answers, and dials the
    validated IP literal (hostname preserved for SNI via CONNECT authority).
 2. **LLM → file tools.** `fsContainedTool` validates Write/Edit/MultiEdit
-   paths against the symlink-resolved session working directory (and, after
-   this phase, refuses multiply-linked targets) before delegating to norma.
-   Read tools carry a secret-name guard (`jwt.key`, `config.json`, `.env*`,
-   `pgdata` components).
+   paths against the symlink-resolved session working directory, rejects
+   unresolvable (dangling) symlinks and (after this phase) refuses
+   multiply-linked targets before delegating to norma. Read tools carry a
+   secret-name guard (`jwt.key`, `config.json`, `.env*`, `pgdata` components).
 3. **Archive publish/restore.** `extractTaskArchivePackage` verifies SHA-256,
    bounds entry count/total bytes, rejects absolute/`..` paths and non-regular
    entries (symlinks/hardlinks), and creates files with `O_EXCL`.

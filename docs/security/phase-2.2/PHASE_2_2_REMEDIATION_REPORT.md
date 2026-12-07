@@ -51,6 +51,11 @@ Branch: `work/phase-2-security-hardening`.
   for Linux via cross-vet; Linux CI exercises the Unix branch).
 - **Compatibility:** multiply-linked files are refused for writes with an
   explicit error; reads untouched.
+- **Follow-up (audit):** the guard originally skipped the check when the
+  target could not be inspected. `TestFsContainmentWriteBlocksHardLinkWhenLinkCountUnavailable`
+  reproduced a successful `Overwrote link.txt` while the outside file was
+  held write-only. `rejectHardLinkTarget` now fails closed on inspection or
+  link-count errors.
 
 ## 3. Archive/blob permission tightening (F-2.2-03, Low)
 
@@ -61,8 +66,28 @@ Branch: `work/phase-2-security-hardening`.
   (matching the export path).
 - **Invariant:** ARTEX-restored content is never group/world-writable by
   archive metadata alone.
-- **Tests:** existing archive round-trip/extraction suites
-  (`server` TestTaskArchive*, `traffic` archive tests) pass locally.
+- **Tests:** `TestPhase22ArchiveExtractionStripsGroupWorldWrite` (Unix
+  mode assertion; skipped on Windows where mode bits are not observable)
+  and `TestPhase22ImportArchiveWritesBlobsOwnerOnly` (mode on Unix, content
+  everywhere), plus the existing archive round-trip suites.
+
+## 4. Dangling-symlink containment bypass (F-2.2-06, Medium)
+
+- **Commit:** `fix(fs): reject dangling symlink writes and fail closed on link inspection`
+- **Before:** a dangling symlink inside the workspace made `EvalSymlinks`
+  fail; the containment check fell back to the lexical inside path and a
+  Write followed the link, creating a file outside the root.
+- **Root cause:** the deepest-existing-ancestor resolution re-appended an
+  unresolvable final component lexically, so an unresolvable link looked
+  contained.
+- **After:** `fsContainmentPath` rejects a final symlink that cannot be
+  resolved. Resolvable links whose target is inside the workspace still work.
+- **Invariant:** an unresolvable link cannot redirect a contained write.
+- **Regression tests:** `TestFsContainmentWriteRejectsDanglingSymlinkEscape`
+  and `TestFsContainmentWriteAllowsResolvableSymlinkInside` (both require
+  symlink privilege; they skip on this Windows host and execute in Linux CI).
+- **Compatibility:** dangling-link writes are refused; ordinary and
+  resolvable inside links unchanged.
 
 ## Not changed (deliberately)
 

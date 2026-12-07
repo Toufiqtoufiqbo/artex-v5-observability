@@ -16,15 +16,20 @@
     reproduced pre-fix, fixed per-request, `-count=20` locally, full
     `traffic` package green.
   - F-2.2-02 (Medium): hard-link write-through — reproduced pre-fix, fixed
-    for contained writes on Windows + Unix, tests pass locally (Windows)
-    and compile for Linux.
-  - F-2.2-03 (Low): archive/blob permission tightening.
-- **Regression/compatibility (Gate 5):** `go build`, `go vet`, full
-  `-p 1` suite locally: everything green except 33 `server` tests that fail
-  fast on the absent local PostgreSQL DSN (environmental, pre-existing);
-  those run with isolated PG 18 in CI. The one intentional semantic change
-  (revocation on live connections) is covered by the updated capture
-  ownership test and documented.
+    for contained writes on Windows + Unix; the audit then reproduced a
+    fail-open inspection path (`Overwrote link.txt`) and corrected it to
+    fail closed.
+  - F-2.2-03 (Low): archive/blob permission tightening, now with
+    mode-asserting regression tests on Unix.
+  - F-2.2-06 (Medium): dangling-symlink containment bypass, fixed; the
+    regression tests require symlink privilege and execute on Linux CI.
+- **Regression/compatibility (Gate 5):** `go build`, `go vet`, and the full
+  `-p 1` suite against PostgreSQL 18.7 pass (server package 169.681 s at the
+  audit starting head). A pre-existing Windows clock-resolution flake in
+  `agent/TestSQLiBooleanNonDeterministicBodyDoesNotConfirm` is documented in
+  the validation report; it is not caused by this PR. The one intentional
+  semantic change (revocation on live connections) is covered by the updated
+  capture ownership test and documented.
 - **CI (Gate 7):** PR runs the existing cross-platform (Linux/Windows) and
   race (Linux) matrices on the exact final HEAD; run IDs are recorded in the
   validation report / PR. No merge performed (human-owned).
@@ -35,7 +40,7 @@ Residual risks R-1…R-11 remain open and visible: same-user TOCTOU in
 path-based tool APIs, CONNECT-tunnel authorization binding, read-side
 hard-link aliases, the unreproduced-but-unresolved PostgreSQL `40P01`,
 crash/power-loss windows, and platform limits that local Windows execution
-cannot cover (race detector, PostgreSQL-backed server tests). Claiming
+cannot cover (race detector; Unix permission-bit assertions). Claiming
 "SECURITY HARDENING VALIDATED" without qualification would overstate the
 evidence.
 
