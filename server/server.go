@@ -729,6 +729,17 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 	return s.chatAgent
 }
 
+// Wait joins the background workers that write through the manager's shared
+// PostgreSQL and traffic stores. Shutdown must call it after the HTTP listener
+// stops and before Manager.Close, so an in-flight archive job can settle (or
+// roll back) instead of racing a closed store.
+func (s *Server) Wait() {
+	s.archiveWG.Wait()
+	if s.side != nil {
+		<-s.side.done
+	}
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerSideRoutes(mux)
@@ -3309,8 +3320,15 @@ func taskActivityDetail(t *Task, seq int64) (string, error) {
 
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
+	degraded, degradedErr := s.m.TrafficCaptureDegraded()
 	if tr == nil {
-		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
+		writeJSON(w, 200, map[string]any{
+			"enabled":   false,
+			"requested": s.m.TrafficCaptureRequested(),
+			"degraded":  degraded,
+			"error":     degradedErr,
+			"exchanges": []any{},
+		})
 		return
 	}
 	q := r.URL.Query()
@@ -3330,7 +3348,10 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
+		"enabled":   s.m.TrafficEnabled(), // reflect the effective capture state
+		"requested": s.m.TrafficCaptureRequested(),
+		"degraded":  degraded,
+		"error":     degradedErr,
 		"proxy":     s.m.ProxyAddr(),
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
@@ -3498,20 +3519,24 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	trafficDegraded, trafficErr := s.m.TrafficCaptureDegraded()
 	return map[string]any{
-		"traffic_capture":          s.m.TrafficEnabled(),
-		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, true),
-		"llm_record":               s.m.LLMRecordEnabled(),
-		"web_search_enabled":       on,
-		"web_search_backend":       backend,
-		"brave_key_set":            strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
-		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
-		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(开启后默认5)
+		"traffic_capture":           s.m.TrafficEnabled(),
+		"traffic_capture_requested": s.m.TrafficCaptureRequested(),
+		"traffic_capture_degraded":  trafficDegraded,
+		"traffic_capture_error":     trafficErr,
+		"agent_traffic_binding":     s.m.pg.GetBool(settingAgentTrafficBinding, true),
+		"llm_record":                s.m.LLMRecordEnabled(),
+		"web_search_enabled":        on,
+		"web_search_backend":        backend,
+		"brave_key_set":             strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":            strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":          proxy,                       // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":              s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"python_interpreter":        strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
+		"workers":                   s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"task_concurrency_enabled":  concOn,                      // 任务并发上限开关(默认关)
+		"task_concurrency_limit":    concLimit,                   // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
