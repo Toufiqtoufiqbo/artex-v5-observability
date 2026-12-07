@@ -100,6 +100,50 @@ func TestFsContainmentWriteBlocksHardLinkEscape(t *testing.T) {
 	}
 }
 
+// Phase 2.2 follow-up: a *dangling* symlink defeats EvalSymlinks, so the
+// containment check falls back to the lexical inside path while the write tool
+// would follow the link and create the target outside the workspace.
+func TestFsContainmentWriteRejectsDanglingSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "created.txt")
+	if err := os.Symlink(target, filepath.Join(root, "escape.txt")); err != nil {
+		t.Skipf("symlink creation unavailable on this platform: %v", err)
+	}
+	res := callContained(t, fsContainedTool{actool.NewWrite()}, map[string]any{
+		"file_path": "escape.txt", "content": "PWNED",
+	}, &actool.ToolContext{WorkingDir: root})
+	if !res.IsError || !strings.Contains(res.Flatten(), "dangling symlink") {
+		t.Fatalf("write through a dangling symlink must be rejected, res=%+v", res)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("outside target created through dangling symlink: %v", err)
+	}
+}
+
+// The dangling-link rejection must stay narrow: a resolvable symlink whose
+// target is inside the workspace keeps working for writes.
+func TestFsContainmentWriteAllowsResolvableSymlinkInside(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "real.txt")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "link.txt")); err != nil {
+		t.Skipf("symlink creation unavailable on this platform: %v", err)
+	}
+	res := callContained(t, fsContainedTool{actool.NewWrite()}, map[string]any{
+		"file_path": "link.txt", "content": "new",
+	}, &actool.ToolContext{WorkingDir: root})
+	if res.IsError {
+		t.Fatalf("resolvable inside symlink must stay writable: %v", res.Flatten())
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "new" {
+		t.Fatalf("symlink target = %q (%v), want %q", got, err, "new")
+	}
+}
+
 func TestFsContainmentAllowsEmptyWorkingDir(t *testing.T) {
 	outside := t.TempDir()
 	target := filepath.Join(outside, "anywhere.txt")

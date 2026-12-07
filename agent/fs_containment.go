@@ -97,6 +97,16 @@ func fsContainmentPath(tc *actool.ToolContext, p string) (string, error) {
 	if !fsWithinLex(resRoot, resCand) {
 		return "", fmt.Errorf("path escapes working directory: %q", p)
 	}
+	// A dangling symlink makes EvalSymlinks fail, so fsResolveDeepest falls back
+	// to the lexical path and the containment check above sees an inside name.
+	// A later write would follow the link and create its target outside the
+	// root. Resolvable links were already checked above; reject only the ones
+	// that cannot be resolved.
+	if info, lerr := os.Lstat(cand); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		if _, rerr := filepath.EvalSymlinks(cand); rerr != nil {
+			return "", fmt.Errorf("path is a dangling symlink: %q", p)
+		}
+	}
 	return cand, nil
 }
 
@@ -104,12 +114,26 @@ func fsContainmentPath(tc *actool.ToolContext, p string) (string, error) {
 // file. A hard link inside the workspace shares the inode of a file outside
 // it; lexical and symlink containment both see an innocent inside path, and
 // truncation would modify the outside file. Phase 2.2.
+//
+// The check fails closed: if an existing target cannot be inspected or its
+// link count cannot be read (for example a Windows file held open without read
+// sharing), the write is refused rather than allowed uninspected.
 func rejectHardLinkTarget(p string) error {
 	info, err := os.Stat(p)
-	if err != nil || info.IsDir() {
-		return nil // new file or directory: nothing to write through
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // new file: nothing to write through
+		}
+		return fmt.Errorf("cannot inspect write target %q: %w", p, err)
 	}
-	if n, ok := hardLinkCount(p); ok && n > 1 {
+	if info.IsDir() {
+		return nil
+	}
+	n, ok := hardLinkCount(p)
+	if !ok {
+		return fmt.Errorf("cannot determine hard link count for %q; refusing to write", p)
+	}
+	if n > 1 {
 		return fmt.Errorf("path is a hard link (link count %d); refusing to write through it: %q", n, p)
 	}
 	return nil
