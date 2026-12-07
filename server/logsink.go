@@ -53,7 +53,12 @@ func StartLogCapture() { log.SetOutput(logSink) }
 //  1. Restores the last 100 log rows from DB into the ring so the /logs page
 //     shows history immediately after restart.
 //  2. Starts an async goroutine that persists every subsequent log line to DB.
-func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
+//
+// start registers the writer with the caller's shutdown tracker before it runs;
+// a nil start runs it untracked, and a false result means shutdown has begun so
+// the writer is not started. Because the sink is process-global, only the first
+// caller owns the writer's lifetime.
+func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB, start func(func()) bool) {
 	if pg == nil {
 		return
 	}
@@ -88,7 +93,7 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 
 		// Async writer: picks from channel and inserts into server_logs.
 		// Uses os.Stderr directly to report errors and avoids recursive log calls.
-		go func() {
+		writer := func() {
 			for {
 				select {
 				case req, ok := <-ch:
@@ -113,7 +118,12 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 					return
 				}
 			}
-		}()
+		}
+		if start != nil {
+			start(writer)
+		} else {
+			go writer()
+		}
 	})
 }
 

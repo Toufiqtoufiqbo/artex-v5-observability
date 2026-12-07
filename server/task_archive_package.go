@@ -50,6 +50,18 @@ type taskArchiveFileStage struct {
 	done    bool
 }
 
+// taskArchiveCheckpointHook is an unexported fault-injection seam for tests
+// that need to interrupt the archive pipeline at a named, deterministic point
+// without exposing a public API or a production flag. It is nil in production.
+var taskArchiveCheckpointHook func(string) error
+
+func taskArchiveCheckpoint(point string) error {
+	if taskArchiveCheckpointHook == nil {
+		return nil
+	}
+	return taskArchiveCheckpointHook(point)
+}
+
 type restoredArchivePath struct {
 	Source      string
 	Destination string
@@ -438,8 +450,20 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 		if err := stage.rollback(); err != nil {
 			errs = append(errs, err)
 		}
-		if archive != nil && archive.ArchivePath != "" {
-			_ = os.Remove(archive.ArchivePath)
+		// A crash after the final rename but before CompleteTaskArchive records
+		// archive_path leaves a published package (or its synced .partial) with
+		// no database reference. Derive the path from the journal so recovery
+		// removes it; otherwise the bytes leak until the archive is retried.
+		pkg := taskArchivePath(dataDir, journal.ArchiveID, journal.TaskID)
+		for _, candidate := range []string{pkg, pkg + ".partial"} {
+			if err := os.Remove(candidate); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+		}
+		if archive != nil && archive.ArchivePath != "" && archive.ArchivePath != pkg {
+			if err := os.Remove(archive.ArchivePath); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -628,7 +652,13 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	}
 	compressedSize = stat.Size()
 	checksum = hex.EncodeToString(hasher.Sum(nil))
+	if err := taskArchiveCheckpoint("archive_partial_written"); err != nil {
+		return 0, 0, "", err
+	}
 	if err := os.Rename(temporary, path); err != nil {
+		return 0, 0, "", err
+	}
+	if err := taskArchiveCheckpoint("archive_published"); err != nil {
 		return 0, 0, "", err
 	}
 	if err := os.Chmod(path, archiveFileMode); err != nil {

@@ -33,33 +33,44 @@ type archiveBatchItem struct {
 	Archive int64  `json:"archive_id,omitempty"`
 }
 
+// taskArchiveRecoverJobs is the mandatory database recovery step for the
+// archive worker. It is a variable only so tests can inject a failure; there is
+// no public fault-injection API.
+var taskArchiveRecoverJobs = func(pg *pgdb.DB) error { return pg.RecoverTaskArchiveJobs() }
+
 func (s *Server) startTaskArchiveWorker() {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
-	if err := s.m.pg.RecoverTaskArchiveJobs(); err != nil {
-		log.Printf("[task-archive] recover jobs: %v", err)
-	}
 	recoveryFailed := false
+	var recoveryErrs []error
+	if err := taskArchiveRecoverJobs(s.m.pg); err != nil {
+		log.Printf("[task-archive] recover jobs: %v", err)
+		recoveryFailed = true
+		recoveryErrs = append(recoveryErrs, fmt.Errorf("recover jobs: %w", err))
+	}
 	if err := recoverTaskArchiveStages(s.m.dir, s.m.pg); err != nil {
 		log.Printf("[task-archive] recover file staging: %v", err)
 		recoveryFailed = true
+		recoveryErrs = append(recoveryErrs, fmt.Errorf("recover file staging: %w", err))
 	}
 	if err := recoverTaskArchiveRestoreStages(s.m.dir, s.m.pg); err != nil {
 		log.Printf("[task-archive] recover restore staging: %v", err)
 		recoveryFailed = true
+		recoveryErrs = append(recoveryErrs, fmt.Errorf("recover restore staging: %w", err))
 	}
 	if err := recoverTaskArchiveDeletePackages(s.m.dir, s.m.pg); err != nil {
 		log.Printf("[task-archive] recover delete packages: %v", err)
 		recoveryFailed = true
+		recoveryErrs = append(recoveryErrs, fmt.Errorf("recover delete packages: %w", err))
 	}
 	if recoveryFailed {
-		log.Printf("[task-archive] worker disabled because startup recovery is incomplete")
+		s.archiveRecoveryErr = errors.Join(recoveryErrs...)
+		log.Printf("[task-archive] worker disabled because startup recovery is incomplete: %v", s.archiveRecoveryErr)
 		return
 	}
-	s.archiveWG.Add(1)
-	go func() {
-		defer s.archiveWG.Done()
+	s.archiveRecoveryErr = nil
+	if !s.background.GoWithWaitGroup(&s.archiveWG, func() {
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
 		for {
@@ -73,7 +84,10 @@ func (s *Server) startTaskArchiveWorker() {
 			case <-ticker.C:
 			}
 		}
-	}()
+	}) {
+		log.Printf("[task-archive] worker not started: server is shutting down")
+		return
+	}
 	s.notifyTaskArchiveWorker()
 }
 
@@ -151,6 +165,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			runErr = errors.Join(runErr, fileStage.rollback())
 		}
 	}()
+	if err := taskArchiveCheckpoint("archive_staging"); err != nil {
+		return err
+	}
 	streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
 	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
 		return err
@@ -199,6 +216,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			_ = os.Remove(archivePath)
 		}
 	}()
+	if err := taskArchiveCheckpoint("archive_published_before_db"); err != nil {
+		return err
+	}
 	var trafficStage *traffic.HostDeleteStage
 	if s.m.traffic != nil && len(snapshot.ExclusiveHosts) > 0 {
 		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_traffic", 68)

@@ -222,6 +222,7 @@ type Manager struct {
 	egressAuditPath string // durable, secret-free egress decision log (VIII.6.1 Gate B)
 	assets          *pgdb.AssetStore
 	traffic         *traffic.Traffic       // process-wide recording proxy (may be nil)
+	trafficOpenErr  error                  // non-nil when the recording proxy failed to open at startup
 	enrich          *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor     *intercept.Interceptor // user-configured tool-call interception rules
 
@@ -380,6 +381,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
+			m.trafficOpenErr = err
 		} else {
 			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
 				if taskID <= 0 {
@@ -466,17 +468,53 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	return m, nil
 }
 
-// TrafficEnabled reports whether traffic capture is on (default off). When off,
-// no proxy/traffic tools/prompt are injected into agents (nothing is recorded).
+// TrafficEnabled reports whether traffic capture is actually active (default
+// off). The persisted toggle is necessary but not sufficient: if the recording
+// proxy failed to open at startup, capture is degraded and must not be
+// advertised as active. When inactive, no proxy/traffic tools/prompt are
+// injected into agents (nothing is recorded).
 func (m *Manager) TrafficEnabled() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.trafficOn && m.traffic != nil
+}
+
+// TrafficCaptureRequested reports the persisted operator preference, including
+// a preference that could not be applied because the proxy is unavailable.
+func (m *Manager) TrafficCaptureRequested() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.trafficOn
 }
 
+// TrafficCaptureDegraded reports whether capture was requested but the
+// recording proxy is unavailable, with the startup error for diagnostics.
+func (m *Manager) TrafficCaptureDegraded() (bool, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.trafficOn || m.traffic != nil {
+		return false, ""
+	}
+	if m.trafficOpenErr != nil {
+		return true, m.trafficOpenErr.Error()
+	}
+	return true, "traffic recording proxy is disabled"
+}
+
 // SetTrafficEnabled persists and applies the traffic-capture toggle. Callers must
 // rebuild the agents (applyLLM) afterwards so the new proxy/tools/prompt take hold.
 func (m *Manager) SetTrafficEnabled(on bool) error {
+	if on {
+		m.mu.RLock()
+		unavailable, openErr := m.traffic == nil, m.trafficOpenErr
+		m.mu.RUnlock()
+		if unavailable {
+			if openErr != nil {
+				return fmt.Errorf("traffic capture unavailable: %w", openErr)
+			}
+			return errors.New("traffic capture unavailable: traffic recording proxy is disabled")
+		}
+	}
 	if err := m.pg.SetBool(settingTrafficCapture, on); err != nil {
 		return err
 	}
