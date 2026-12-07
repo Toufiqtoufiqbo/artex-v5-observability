@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -157,9 +158,15 @@ func (g *proxyGuard) serve() {
 }
 
 // handle reads the client's first request head, checks the proxy credential,
-// and then pipes the connection verbatim to the mproxy backend. Replaying the
-// original bytes (instead of re-encoding) keeps CONNECT tunnels, HTTP/2 preface
-// bytes and pipelined data intact.
+// and then forwards the client stream request by request. Authorization is
+// resolved for *every* request on the connection, not only the first: a
+// capability revoked after connection establishment (task archived/deleted)
+// must fail closed on the next keep-alive request instead of riding the
+// already-authorized connection. Request heads and bodies are replayed
+// verbatim (no re-encoding). CONNECT tunnels, protocol upgrades and the
+// HTTP/2 client preface become opaque after their head - tunneled bytes
+// cannot be re-authorized per message, so the tunnel is bound by the
+// authorization of the request that established it.
 func (g *proxyGuard) handle(client net.Conn) {
 	defer client.Close()
 
@@ -188,12 +195,9 @@ func (g *proxyGuard) handle(client net.Conn) {
 		return
 	}
 	defer backend.Close()
-	if _, err := backend.Write(head); err != nil {
-		return
-	}
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(backend, br) // br owns bytes already buffered past the head
+		g.forwardClientRequests(backend, br, head) // br owns bytes buffered past the head
 		done <- struct{}{}
 		if tc, ok := backend.(*net.TCPConn); ok {
 			_ = tc.CloseWrite() // let mproxy observe client EOF
@@ -204,6 +208,138 @@ func (g *proxyGuard) handle(client net.Conn) {
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+// forwardClientRequests writes the already-authorized first head, then loops:
+// copy one request body per its framing, read the next head, re-authorize it,
+// and only then forward it. An unauthorized later head ends the connection
+// without the request ever reaching the backend.
+func (g *proxyGuard) forwardClientRequests(dst net.Conn, br *bufio.Reader, firstHead []byte) {
+	head := firstHead
+	for {
+		contentLength, chunked, opaque, err := requestFraming(head)
+		if err != nil {
+			return
+		}
+		if _, err := dst.Write(head); err != nil {
+			return
+		}
+		if opaque {
+			_, _ = io.Copy(dst, br)
+			return
+		}
+		if err := copyRequestBody(dst, br, contentLength, chunked); err != nil {
+			return
+		}
+		next, err := readRequestHead(br)
+		if err != nil {
+			return
+		}
+		if !g.authorized(next) {
+			return // revoked/expired capability: fail closed, forward nothing
+		}
+		head = next
+	}
+}
+
+// requestFraming reports how to forward the body that follows a request head.
+// opaque is true for CONNECT tunnels, protocol upgrades and the HTTP/2 client
+// preface, after which the byte stream is no longer HTTP/1.1 requests.
+func requestFraming(head []byte) (contentLength int64, chunked, opaque bool, err error) {
+	req, perr := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
+	if perr != nil {
+		return 0, false, false, perr
+	}
+	if req.Method == http.MethodConnect || req.Method == "PRI" || req.Header.Get("Upgrade") != "" {
+		return 0, false, true, nil
+	}
+	for _, enc := range req.TransferEncoding {
+		if strings.EqualFold(enc, "chunked") {
+			chunked = true
+		}
+	}
+	return req.ContentLength, chunked, false, nil
+}
+
+func copyRequestBody(dst io.Writer, src *bufio.Reader, contentLength int64, chunked bool) error {
+	if chunked {
+		return copyChunkedBody(dst, src)
+	}
+	if contentLength < 0 {
+		return fmt.Errorf("proxy guard: request without a bounded body")
+	}
+	if contentLength == 0 {
+		return nil
+	}
+	_, err := io.CopyN(dst, src, contentLength)
+	return err
+}
+
+// copyChunkedBody forwards a chunked request body verbatim, chunk by chunk,
+// including extensions and trailers, without buffering it.
+func copyChunkedBody(dst io.Writer, src *bufio.Reader) error {
+	for {
+		line, err := readGuardLine(src)
+		if err != nil {
+			return err
+		}
+		if _, err := dst.Write(line); err != nil {
+			return err
+		}
+		sizeText := strings.TrimRight(string(line), "\r\n")
+		if ext := strings.Index(sizeText, ";"); ext >= 0 {
+			sizeText = sizeText[:ext]
+		}
+		size, perr := strconv.ParseInt(strings.TrimSpace(sizeText), 16, 64)
+		if perr != nil || size < 0 {
+			return fmt.Errorf("proxy guard: malformed chunk size")
+		}
+		if size == 0 {
+			// Trailers follow until the blank line.
+			for {
+				trailer, terr := readGuardLine(src)
+				if terr != nil {
+					return terr
+				}
+				if _, werr := dst.Write(trailer); werr != nil {
+					return werr
+				}
+				if strings.TrimRight(string(trailer), "\r\n") == "" {
+					return nil
+				}
+			}
+		}
+		if _, err := io.CopyN(dst, src, size); err != nil {
+			return err
+		}
+		var crlf [2]byte
+		if _, err := io.ReadFull(src, crlf[:]); err != nil {
+			return err
+		}
+		if _, err := dst.Write(crlf[:]); err != nil {
+			return err
+		}
+	}
+}
+
+const proxyGuardMaxChunkLine = 8 << 10
+
+func readGuardLine(br *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		fragment, err := br.ReadSlice('\n')
+		line = append(line, fragment...)
+		if len(line) > proxyGuardMaxChunkLine {
+			return nil, fmt.Errorf("proxy guard: chunk line exceeds %d bytes", proxyGuardMaxChunkLine)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return line, nil
+	}
 }
 
 // readRequestHead reads one request head, terminated by a blank line, without
