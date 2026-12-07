@@ -124,6 +124,20 @@ type Server struct {
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
+
+	// background tracks server-owned goroutines that can touch PostgreSQL or
+	// the traffic store. Wait shuts the gate and joins them before the caller
+	// closes the Manager. archiveWG is kept as a legacy mirror for callers that
+	// only need the archive worker.
+	background backgroundTasks
+	// cancelServer stops the server's derived context; Wait calls it so a
+	// shutdown is always propagated before joining. stopParentWatch detaches the
+	// parent-cause forwarder once Wait owns cancellation.
+	cancelServer    func()
+	stopParentWatch func() bool
+	// archiveRecoveryErr records a mandatory startup recovery failure that
+	// disabled the archive worker, so the reason is inspectable after New.
+	archiveRecoveryErr error
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -150,12 +164,19 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
+	// Own cancellation so Wait can always propagate shutdown before joining.
+	// The parent's abort cause is forwarded instead of being flattened to
+	// context.Canceled, preserving agent diagnostics.
+	parent := ctx
+	ctx, cancel := context.WithCancelCause(parent)
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	s.cancelServer = func() { cancel(agent.AbortShutdown) }
+	s.stopParentWatch = context.AfterFunc(parent, func() { cancel(context.Cause(parent)) })
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -231,16 +252,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
-		go s.evidenceStore().RunGC(s.ctx)
-		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
-		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
+		s.background.Go(func() { s.evidenceStore().RunGC(s.ctx) })
+		s.seedPythonInterpreter()                              // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
+		s.background.Go(func() { newScheduler(s).Run(s.ctx) }) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
-		go newNotifier(s).Run(s.ctx)
+		s.background.Go(func() { newNotifier(s).Run(s.ctx) })
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
-		go s.discoverEmptyMCPsOnStartup()
-		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
+		s.background.Go(s.discoverEmptyMCPsOnStartup)
+		logSink.SetDB(ctx, m.pg, s.background.Go) // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.
 	// VIII.4.6 Gate A/B — install the operator's trusted provider host set
@@ -267,7 +288,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
-	go s.reconcileConcurrency()
+	s.background.Go(s.reconcileConcurrency)
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
@@ -729,11 +750,25 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 	return s.chatAgent
 }
 
-// Wait joins the background workers that write through the manager's shared
+// Wait propagates cancellation, refuses new background registrations, and
+// joins every server-owned routine that can write through the manager's shared
 // PostgreSQL and traffic stores. Shutdown must call it after the HTTP listener
-// stops and before Manager.Close, so an in-flight archive job can settle (or
-// roll back) instead of racing a closed store.
+// stops and before Manager.Close, so in-flight archive, scheduler, notifier,
+// evidence-GC, MCP-discovery, reconciliation and log-persistence work settles
+// instead of racing a closed store. It is idempotent and safe to call twice.
 func (s *Server) Wait() {
+	if s == nil {
+		return
+	}
+	if s.stopParentWatch != nil {
+		s.stopParentWatch()
+	}
+	if s.cancelServer != nil {
+		s.cancelServer()
+	}
+	s.background.Shutdown()
+	// Kept as an explicit mirror for callers/tests that join only the archive
+	// worker; the routine is also registered with background.
 	s.archiveWG.Wait()
 	if s.side != nil {
 		<-s.side.done
@@ -1713,7 +1748,7 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	// live slot and postpones an unavailable task's pause/queue transition until
 	// the call returns; a nudge lets an idle running task resume promptly.
 	t.Notify()
-	go s.reconcileConcurrency()
+	s.background.Go(s.reconcileConcurrency)
 	llmState := t.llmStateSnapshot()
 	result := map[string]any{
 		"id": t.ID, "llm_profile_ids": llmState.ProfileIDs,
@@ -3703,7 +3738,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 立即协调一次:关闭时放行全部排队,调高上限时补位启动,不必等下一个 tick。
-		go s.reconcileConcurrency()
+		s.background.Go(s.reconcileConcurrency)
 	}
 	if req.PythonInterp != nil {
 		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
