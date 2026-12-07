@@ -34,6 +34,22 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// phase21NewManager keeps a missing local PostgreSQL an explicit skip, but a
+// configured ARTEX_PG_DSN that cannot be opened is a failure: the Phase 2.1
+// PostgreSQL-backed tests must never report success after silently skipping in
+// CI.
+func phase21NewManager(t *testing.T, dataDir, proxyAddr string) *Manager {
+	t.Helper()
+	m, err := NewManager(dataDir, proxyAddr)
+	if err != nil {
+		if os.Getenv("ARTEX_PG_DSN") == "" {
+			t.Skipf("postgres unavailable (%v) - skipping", err)
+		}
+		t.Fatalf("ARTEX_PG_DSN is set but postgres is unavailable: %v", err)
+	}
+	return m
+}
+
 // TestPhase21LifecycleCaptureEvidenceArchive covers Scenario A: a real
 // capture through the proxy, task-scoped citation, evidence binding and read
 // back, then archive revocation, with the evidence still readable afterwards.
@@ -269,10 +285,7 @@ func TestPhase21ConcurrentTaskCaptureIsolation(t *testing.T) {
 // cycles with a persisted task must leave no workers writing into the temp tree
 // and must not duplicate task state.
 func TestPhase21ServerReconstructionCycles(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := phase21NewManager(t, t.TempDir(), "")
 	t.Cleanup(func() { _ = m.Close() })
 
 	task, err := m.CreateTask("phase21 reconstruction cycles", "fixture", nil, 0, 0)
@@ -429,10 +442,7 @@ func TestPhase21CaptureStoreFailureIsContained(t *testing.T) {
 // ownership and evidence binding identity are stable across a traffic-store
 // reopen.
 func TestPhase21EvidenceOwnershipSurvivesStoreReopen(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := phase21NewManager(t, t.TempDir(), "")
 	trafficDir := filepath.Join(m.dir, "traffic")
 	tf, err := traffic.Open(trafficDir, "127.0.0.1:0")
 	if err != nil {
@@ -560,10 +570,7 @@ func archiveEntry(t *testing.T, archivePath, needle string) (string, []byte) {
 // TestPhase21ProcessRestartRecoversState).
 func TestPhase21ManagerAndStoresReopenRecoversState(t *testing.T) {
 	dataDir := t.TempDir()
-	m, err := NewManager(dataDir, "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
-	}
+	m := phase21NewManager(t, dataDir, "")
 	trafficDir := filepath.Join(dataDir, "traffic")
 	tf, err := traffic.Open(trafficDir, "127.0.0.1:0")
 	if err != nil {
@@ -690,8 +697,32 @@ func TestPhase21ProxyStartupFailureIsClean(t *testing.T) {
 		_ = occupied.Close()
 		t.Fatal("traffic store is active despite the bind failure")
 	}
-	if enabled := m.TrafficEnabled(); enabled {
-		t.Logf("FINDING: Manager reports traffic enabled (%v) with no traffic store", enabled)
+	// The persisted preference may be off in this shared test database; force
+	// it on in memory so the bind-failure state must distinguish requested from
+	// effective capture. This is the regression guard for the 2.1.2 fix: the
+	// old TrafficEnabled returned the preference even with no proxy/store.
+	m.mu.Lock()
+	m.trafficOn = true
+	m.mu.Unlock()
+	if m.TrafficEnabled() {
+		_ = m.Close()
+		_ = occupied.Close()
+		t.Fatal("Manager reports traffic enabled with no traffic store")
+	}
+	if !m.TrafficCaptureRequested() {
+		_ = m.Close()
+		_ = occupied.Close()
+		t.Fatal("forced capture preference was not reported as requested")
+	}
+	if degraded, detail := m.TrafficCaptureDegraded(); !degraded || detail == "" {
+		_ = m.Close()
+		_ = occupied.Close()
+		t.Fatalf("degraded = %v detail = %q, want true with the startup error", degraded, detail)
+	}
+	if err := m.SetTrafficEnabled(true); err == nil {
+		_ = m.Close()
+		_ = occupied.Close()
+		t.Fatal("enabling capture succeeded without a traffic store")
 	}
 	if _, err := m.CreateTask("startup failure", "still usable", nil, 0, 0); err != nil {
 		_ = m.Close()
@@ -786,7 +817,7 @@ func TestPhase21PostgresConnectionLossRollsBack(t *testing.T) {
 	}
 	u, err := url.Parse(dsn)
 	if err != nil || u.Host == "" {
-		t.Skipf("unparseable ARTEX_PG_DSN: %v", err)
+		t.Fatalf("unparseable ARTEX_PG_DSN: %v", err)
 	}
 	proxy := newTCPFaultProxy(t, u.Host)
 	faulty := *u
@@ -840,7 +871,7 @@ func TestPhase21ProcessRestartRecoversState(t *testing.T) {
 	}
 	u, err := url.Parse(dsn)
 	if err != nil || u.Path == "" {
-		t.Skipf("unparseable ARTEX_PG_DSN: %v", err)
+		t.Fatalf("unparseable ARTEX_PG_DSN: %v", err)
 	}
 	baseDB := strings.TrimPrefix(u.Path, "/")
 	childDB := fmt.Sprintf("%s_child_%d", baseDB, time.Now().UnixNano()%1e9)
@@ -855,7 +886,7 @@ func TestPhase21ProcessRestartRecoversState(t *testing.T) {
 	}
 	defer adm.Close()
 	if _, err := adm.Exec(`CREATE DATABASE "` + childDB + `"`); err != nil {
-		t.Skipf("cannot create child database: %v", err)
+		t.Fatalf("cannot create child database: %v", err)
 	}
 	t.Cleanup(func() {
 		_, _ = adm.Exec(`DROP DATABASE IF EXISTS "` + childDB + `" WITH (FORCE)`)
