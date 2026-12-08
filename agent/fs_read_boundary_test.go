@@ -281,9 +281,9 @@ func TestReadBoundaryValidationSwapCannotEscape(t *testing.T) {
 	}
 	// Validate the write target too, before the swap: this is the TOCTOU
 	// window being tested (validation approves, the path then changes).
-	writeRoot, writeRel, legacy, err := fsWriteTarget(tc, "victim.txt")
-	if err != nil || legacy {
-		t.Fatalf("validate write: %v legacy=%v", err, legacy)
+	writeRoot, writeRel, err := fsWriteTarget(tc, "victim.txt")
+	if err != nil {
+		t.Fatalf("validate write: %v", err)
 	}
 	if err := os.Remove(insideFile); err != nil {
 		t.Fatal(err)
@@ -346,9 +346,9 @@ func TestReadBoundaryValidationSwapHardLinkCannotEscape(t *testing.T) {
 		t.Fatalf("rooted read followed a swapped hard link: %q err=%v", data, err)
 	}
 
-	rootDir, rel, legacy, err := fsWriteTarget(tc, "victim.txt")
-	if err != nil || legacy {
-		t.Fatalf("validate write: %v legacy=%v", err, legacy)
+	rootDir, rel, err = fsWriteTarget(tc, "victim.txt")
+	if err != nil {
+		t.Fatalf("validate write: %v", err)
 	}
 	w, err := os.OpenRoot(rootDir)
 	if err != nil {
@@ -428,6 +428,7 @@ func TestReadBoundaryWriteAndEditStayInWorkingDir(t *testing.T) {
 		t.Fatalf("extra read root changed by Write: %q err=%v", got, err)
 	}
 }
+
 // TestReadBoundaryEditReadModifyWriteUsesOneHandle deterministically swaps the
 // path between Edit's read and write. The single O_RDWR handle must keep
 // writing to the inode it read, so the replacement file stays intact and the
@@ -455,7 +456,7 @@ func TestReadBoundaryEditReadModifyWriteUsesOneHandle(t *testing.T) {
 	}
 
 	tc := &actool.ToolContext{WorkingDir: root}
-	rootDir, rel, err := fsEditTarget(tc, nil, "victim.txt")
+	rootDir, rel, err := fsEditTarget(tc, "victim.txt")
 	if err != nil {
 		t.Fatalf("edit target: %v", err)
 	}

@@ -213,15 +213,16 @@ func fsReadTarget(tc *actool.ToolContext, extra []string, requested string) (str
 }
 
 // fsWriteTarget confines a write to WorkingDir. Unlike reads, no extra root can
-// widen it: writes are per-run and must never reach a shared root.
-func fsWriteTarget(tc *actool.ToolContext, requested string) (root, rel string, legacy bool, err error) {
+// widen it: writes are per-run and must never reach a shared root. A missing
+// WorkingDir is refused - there is no unrestricted fallback.
+func fsWriteTarget(tc *actool.ToolContext, requested string) (root, rel string, err error) {
 	if tc == nil || strings.TrimSpace(tc.WorkingDir) == "" {
-		return "", "", true, nil
+		return "", "", fmt.Errorf("write refused: no per-run working directory is configured")
 	}
 	root = fsAbsRoot(tc.WorkingDir)
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
-		return "", "", false, fmt.Errorf("empty write path")
+		return "", "", fmt.Errorf("empty write path")
 	}
 	var cand string
 	if filepath.IsAbs(requested) {
@@ -244,13 +245,13 @@ func fsWriteTarget(tc *actool.ToolContext, requested string) (root, rel string, 
 		}
 	}
 	if !check {
-		return "", "", false, fmt.Errorf("path escapes working directory: %q", requested)
+		return "", "", fmt.Errorf("path escapes working directory: %q", requested)
 	}
 	rel, rerr := filepath.Rel(root, cand)
 	if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
-		return "", "", false, fmt.Errorf("path escapes working directory: %q", requested)
+		return "", "", fmt.Errorf("path escapes working directory: %q", requested)
 	}
-	return root, rel, false, nil
+	return root, rel, nil
 }
 
 // fsRootedEffectivePath resolves rel using the root's own view of the
@@ -475,6 +476,7 @@ func (t *fsRootedTool) readBytes(tc *actool.ToolContext, requested string) ([]by
 // reported in the tool output: a partial result is never presented as complete.
 var (
 	fsReadMaxFileBytes   int64 = 8 << 20  // one Read/Grep file
+	fsEditMaxFileBytes   int64 = 8 << 20  // Edit/MultiEdit input file and result
 	fsGrepMaxScanBytes   int64 = 64 << 20 // aggregate per Grep call
 	fsGrepMaxFiles             = 20000
 	fsGrepMaxResults           = 2000
@@ -1222,22 +1224,11 @@ func fsRootedWrite(root *os.Root, rel string, data []byte) (existed bool, err er
 	return existed, f.Sync()
 }
 
-func fsEditTarget(tc *actool.ToolContext, extra []string, requested string) (string, string, error) {
-	rootDir, rel, err := fsReadTarget(tc, extra, requested)
-	if err != nil {
-		return "", "", err
-	}
-	// Edit/MultiEdit are write tools: their target must satisfy the write
-	// boundary, not merely a read root. Without this an Edit naming a file in
-	// the task/skill/operator read roots would write outside WorkingDir.
-	writeRoot, writeRel, legacy, werr := fsWriteTarget(tc, requested)
-	if !legacy {
-		if werr != nil {
-			return "", "", werr
-		}
-		rootDir, rel = writeRoot, writeRel
-	}
-	return rootDir, rel, nil
+// fsEditTarget resolves Edit/MultiEdit's target exclusively from the write
+// boundary. It never consults fsReadTarget: an operator-approved, skill or
+// surface read root must not authorize a write.
+func fsEditTarget(tc *actool.ToolContext, requested string) (string, string, error) {
+	return fsWriteTarget(tc, requested)
 }
 
 // fsRootedReadModify performs Edit/MultiEdit's read-modify-write on a single
@@ -1245,7 +1236,9 @@ func fsEditTarget(tc *actool.ToolContext, extra []string, requested string) (str
 // validation-to-write window: a path swapped after the open cannot redirect the
 // write to another inode, so the worst outcome of a concurrent same-root swap is
 // that the edit is lost, never that an unrelated file is overwritten. The
-// hard-link refusal happens on the same handle before any truncation.
+// hard-link refusal happens on the same handle before any truncation, and both
+// the input file and the edited result are bounded: nothing is truncated or
+// written when either size check fails.
 func fsRootedReadModify(root *os.Root, rel string, modify func([]byte) ([]byte, error)) error {
 	f, err := root.OpenFile(rel, os.O_RDWR, 0)
 	if err != nil {
@@ -1266,13 +1259,19 @@ func fsRootedReadModify(root *os.Root, rel string, modify func([]byte) ([]byte, 
 	if n > 1 {
 		return fmt.Errorf("path is a hard link (link count %d); refusing to edit through it", n)
 	}
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, fsEditMaxFileBytes+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > fsEditMaxFileBytes {
+		return fmt.Errorf("original file exceeds the %d-byte edit limit; refusing to edit", fsEditMaxFileBytes)
 	}
 	updated, err := modify(data)
 	if err != nil {
 		return err
+	}
+	if int64(len(updated)) > fsEditMaxFileBytes {
+		return fmt.Errorf("resulting content would exceed the %d-byte edit limit; refusing to edit", fsEditMaxFileBytes)
 	}
 	if err := f.Truncate(0); err != nil {
 		return err
@@ -1286,7 +1285,7 @@ func fsRootedReadModify(root *os.Root, rel string, modify func([]byte) ([]byte, 
 	return f.Sync()
 }
 
-func fsWriteCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t *fsRootedTool) (actool.Result, error) {
+func fsWriteCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, _ *fsRootedTool) (actool.Result, error) {
 	var arg struct {
 		FilePath string `json:"file_path"`
 		Content  string `json:"content"`
@@ -1294,10 +1293,7 @@ func fsWriteCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, 
 	if err := json.Unmarshal(in, &arg); err != nil {
 		return actool.Result{}, err
 	}
-	rootDir, rel, legacy, err := fsWriteTarget(tc, arg.FilePath)
-	if legacy {
-		return t.CoreTool.Call(context.Background(), in, tc)
-	}
+	rootDir, rel, err := fsWriteTarget(tc, arg.FilePath)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
@@ -1333,7 +1329,7 @@ func fsEditCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 	if arg.OldString == arg.NewString {
 		return actool.Errorf("Error: old_string and new_string are identical"), nil
 	}
-	rootDir, rel, err := fsEditTarget(tc, t.extraRoots, arg.FilePath)
+	rootDir, rel, err := fsEditTarget(tc, arg.FilePath)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", arg.FilePath, err)), nil
 	}
@@ -1380,7 +1376,7 @@ func fsMultiEditCall(_ context.Context, in json.RawMessage, tc *actool.ToolConte
 	if len(arg.Edits) == 0 {
 		return actool.Errorf("Error: no edits provided"), nil
 	}
-	rootDir, rel, err := fsEditTarget(tc, t.extraRoots, arg.FilePath)
+	rootDir, rel, err := fsEditTarget(tc, arg.FilePath)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", arg.FilePath, err)), nil
 	}
