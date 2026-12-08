@@ -69,24 +69,32 @@ reproduced in this phase.
   `TestPhase22ImportArchiveWritesBlobsOwnerOnly` (mode asserted on Unix,
   content on every platform).
 
-## F-2.2-04 — Medium — POTENTIAL — Symlink-swap TOCTOU in file-tool containment
+## F-2.2-04 — Medium — POTENTIAL → FIXED (containment) — Symlink-swap TOCTOU in file-tool containment
 
 - **Component:** `agent/fs_containment.go` (`fsContainedTool`) + norma tools
-- **Status:** not independently reproduced end-to-end in this phase; the
-  check-then-delegate structure is visible in code (wrapper validates a
+- **Status:** originally not independently reproduced end-to-end; the
+  check-then-delegate structure was visible in code (wrapper validates a
   symlink-resolved path, norma re-opens by path later). Exploitation needs a
   concurrent writer able to swap a symlink inside the workspace during the
   call — i.e. precisely the same-OS-user adversary the threat model (§D)
-  excludes guarantees against. Carried from earlier phases; unchanged.
-  Proper elimination needs directory-handle-based operations inside the tool
-  implementations (e.g. `os.Root`), which norma's path-based API cannot
-  receive without replacing the tools.
+  excludes guarantees against.
+- **Phase 2.2.1 disposition:** fixed for containment. The file tools now run
+  through `os.Root` handles (`agent/fs_rooted.go`): validation is policy only,
+  and the open/stat/read/truncate/write happen on the same handle. A swap after
+  validation cannot redirect the operation outside an approved root.
+  Deterministic swap tests cover symlink (Linux), hard-link (Windows), and the
+  Edit read-modify-write handle.
+- **Remaining residual:** concurrent modification of the *same inode* between
+  Edit's read and write is a lost update (data integrity), not a containment
+  escape. See R-12.
 
-## F-2.2-05 — Informational — POTENTIAL (by design) — CONNECT tunnels bound at establishment
+## F-2.2-05 — Informational — POTENTIAL (by design) → PARTIALLY SUPERSEDED by F-2.2-07
 
 - After a CONNECT head is authorized, tunneled TLS bytes cannot be
-  re-authorized per message. Revocation during an open tunnel takes effect
-  at tunnel close / next connection. Documented in `proxy_guard.go`.
+  re-authorized per message. Revocation during an open tunnel takes effect by
+  terminating the tunnel (F-2.2-07, fixed in 2.2.1), not by re-reading
+  tunneled bytes. Per-message re-authorization of an opaque tunnel remains
+  impossible by protocol and is recorded as R-3.
 
 ## F-2.2-06 — Medium — CONFIRMED (code path) — FIXED — Dangling symlink bypassed write containment
 
@@ -108,6 +116,79 @@ reproduced in this phase.
   resolvable inside links keep working
   (`TestFsContainmentWriteAllowsResolvableSymlinkInside`).
 - **Residual:** the documented symlink-swap TOCTOU (F-2.2-04 / R-1) remains.
+
+## F-2.2-07 — High — CONFIRMED — FIXED (2.2.1) — Revoked capture capability did not terminate established tunnels
+
+- **Component:** `traffic/proxy_guard.go` (`handle`, `forwardClientRequests`,
+  revocation registry), `traffic/capture.go` (`RevokeTaskCaptureToken`)
+- **Trust boundary:** revoked task capability → recording proxy → egress
+- **Preconditions:** a task-scoped capability established a CONNECT tunnel
+  (or upgraded stream / HTTP/2 preface); the task's agents are invalidated
+  (rebuild, archive, delete) while the tunnel is open.
+- **Root cause:** authorization was evaluated when the head was forwarded, and
+  the tunnel then became an opaque `io.Copy`. The resolver entry was deleted on
+  revocation, which blocked *new* connections but did not touch established
+  ones.
+- **Impact:** a revoked capability kept full proxy egress through an open
+  tunnel until the peer closed it.
+- **Remediation:** connections are tracked per exact capability
+  (`proxyGuard.byToken`); revocation deletes the resolver entry first, then
+  closes that capability's client and backend sockets. `bind` re-resolves under
+  the guard lock, closing the establishment/revocation race. The process-wide
+  token and other tasks are never bound.
+- **Tests:** `traffic/proxy_guard_revocation_test.go` (tunnel closed, exact
+  scoping, process token unaffected, race, mid-body HTTP),
+  `traffic/capture_revocation_tunnel_test.go` (real recording proxy).
+- **Compatibility:** `Close` keeps the Phase 2.2 semantics of only stopping the
+  listener; the pre-existing `server/TestPhase21CaptureStoreFailureIsContained`
+  still passes.
+
+## F-2.2-08 — High — CONFIRMED — FIXED (2.2.1) — File tools had no read boundary
+
+- **Component:** `agent/fs_containment.go`, `agent/fs_rooted.go` (new)
+- **Trust boundary:** LLM-invoked file tools → host filesystem
+- **Preconditions:** the LLM can call `Read`/`LS`/`Glob`/`Grep` (all session
+  surfaces include them).
+- **Root cause:** read tools used Norma's path resolution (absolute paths pass
+  through) with only a filename denylist. Reads were broader than writes by
+  design, which allowed cross-task reads, captured traffic, and any process-user
+  file not on the denylist; `Glob`/`Grep` could recurse from any directory.
+- **Remediation:** rooted implementations over `os.Root` with an explicit
+  server-configured root set (run dir, own task dir, skill root, operator
+  `read_roots`/`ARTEX_READ_ROOTS`); no root from tool arguments. Hard-linked
+  files and secret names (including in-root symlink targets) are refused;
+  escaping/dangling symlinks are refused by the rooted open. Writes remain
+  confined to `WorkingDir`.
+- **Tests:** `agent/fs_read_boundary_test.go` (allowed roots, traversal,
+  outside paths, glob escapes, cross-task reads, symlink/dangling escapes,
+  secret names, hard-link aliases, protected-byte assertions, fail-closed empty
+  `WorkingDir`, read-root-is-not-write-root).
+
+## F-2.2-09 — Medium — CONFIRMED (code path) — FIXED (2.2.1) — Ambiguous HTTP/1.x framing forwarded verbatim
+
+- **Component:** `traffic/proxy_guard.go` (`validateRequestHead`,
+  `copyChunkedBody`, `readRequestHead`)
+- **Root cause:** the guard replayed heads and bodies byte-for-byte while
+  deciding body framing with Go's parser. Where a downstream parser can
+  disagree with Go (e.g. `Content-Length` together with `Transfer-Encoding`,
+  which Go resolves in favour of chunked while the raw head still carries
+  `Content-Length`; duplicate `Content-Length`; obs-fold; bare LF), a request
+  could be split differently by the next hop.
+- **Remediation:** strict raw-byte validation before forwarding, rejecting the
+  list in the follow-up report §6 without normalizing bytes; chunk-size lines,
+  chunk terminators and trailers are validated before being written;
+  `Transfer-Encoding` on HTTP/1.0 and framing fields in trailers are rejected;
+  long header lines are read to the declared 64 KiB bound.
+- **Tests:** `traffic/proxy_guard_framing_test.go` (rejection table,
+  well-formed chunked forwarding, pipelined validation, long header line).
+
+## F-2.2-10 — Low — POTENTIAL (by design) — Same-inode concurrent modification of Edit target
+
+- `Edit`/`MultiEdit` now read and write through one `O_RDWR` handle, so a path
+  swap cannot redirect the write. Another process with the same OS identity can
+  still modify the same inode's content between the read and the write; the
+  edit is then a lost update. This is a data-integrity race inside an approved
+  root, not a containment escape. Recorded as R-12.
 
 ## Verified without defect (this phase, code + existing tests)
 

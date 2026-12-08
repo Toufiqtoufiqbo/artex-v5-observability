@@ -1,6 +1,55 @@
 # ARTEX Phase 2.2 — Final Gate
 
-## Decision: PASS WITH RESIDUAL RISKS
+## Phase 2.2.1 decision: PASS WITH EXPLICIT RESIDUAL RISKS
+
+The three follow-up invariants are enforced and regression-tested:
+
+1. **CONNECT/opaque-tunnel revocation (F-2.2-07):** revoking a task capture
+   capability terminates every established connection bound to that exact
+   secret, without affecting other tasks or the process-wide token.
+2. **Explicit filesystem read boundary (F-2.2-08):** LLM read tools are rooted
+   in server/operator configuration plus the run's own directories; no root is
+   ever taken from a tool argument.
+3. **Validation-to-open TOCTOU (F-2.2-04):** file operations run on a single
+   `os.Root` handle; Edit/MultiEdit use one `O_RDWR` handle for
+   read-modify-write.
+
+Residual risks R-1…R-15 are recorded in `PHASE_2_2_RESIDUAL_RISKS.md`
+(same-OS-user boundary, per-message tunnel re-authorization being impossible,
+same-inode lost update, secret-name/multiply-linked-file policy trade-offs,
+platform validation split with Windows `-race` not claimed).
+
+### Evidence
+
+- Baseline `main` @ `9b75864…` unchanged; PR #4 open, non-draft, not merged,
+  no auto-merge; head started at `cfd5e53`.
+- Commits `69a7bcf`, `3996f20`, `de28727` on
+  `work/phase-2-security-hardening` (fast-forward pushes only).
+- Local: `go vet ./...` and `go build ./...` exit 0; full
+  `go test ./... -p 1 -count=1` with PostgreSQL PASS (server 196.838 s);
+  focused `-count=20` runs PASS.
+- CI on the final head: Linux matrix, Windows matrix and Linux race matrix
+  (run IDs in PR #4 / the validation report).
+- No `main` change, no force-push, no history rewrite, no merge, no release,
+  no Phase 2.3.
+
+### Why not a cleaner PASS
+
+The remaining items are real and explicit: an opaque tunnel cannot be
+re-authorized per message (only terminated), a same-user process can still race
+same-inode content, and Windows `-race` is unavailable so race evidence is
+Linux-only. Claiming `PASS — FOLLOW-UP SECURITY INVARIANTS ENFORCED` without
+those qualifications would overstate the evidence.
+
+### Why not BLOCKED / INCOMPLETE
+
+No confirmed defect remains open: every confirmed finding in scope was fixed
+and covered by a regression test; the full suite, vet, build and CI matrices
+pass on the exact final head (modulo the documented platform exclusions).
+
+---
+
+## Phase 2.2 decision (historical): PASS WITH RESIDUAL RISKS
 
 ### Evidence for the decision
 
@@ -36,18 +85,18 @@
 
 ### Why not a cleaner PASS
 
-Residual risks R-1…R-11 remain open and visible: same-user TOCTOU in
+Residual risks R-1…R-11 remained open at that time: same-user TOCTOU in
 path-based tool APIs, CONNECT-tunnel authorization binding, read-side
 hard-link aliases, the unreproduced-but-unresolved PostgreSQL `40P01`,
 crash/power-loss windows, and platform limits that local Windows execution
 cannot cover (race detector; Unix permission-bit assertions). Claiming
-"SECURITY HARDENING VALIDATED" without qualification would overstate the
-evidence.
+"SECURITY HARDENING VALIDATED" without qualification would have overstated
+the evidence. R-1, R-2 and R-3 were subsequently addressed in Phase 2.2.1.
 
 ### Why not BLOCKED / INCOMPLETE
 
 All confirmed Critical/High findings within reach of local, loopback-only
-proof were fixed and regression-tested; no confirmed High remains open.
+proof were fixed and regression-tested; no confirmed High remained open.
 Validation executed locally covers build/vet/full-suite (minus documented
 environmental exclusions) plus targeted repetitions, and CI covers the
 PostgreSQL/race matrices that this host cannot.

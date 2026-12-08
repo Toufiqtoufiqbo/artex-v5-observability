@@ -3,23 +3,19 @@
 Unresolved items stay visible. Non-reproduction is not resolution.
 
 - **R-1 (Medium, potential — F-2.2-04): symlink-swap TOCTOU in file tools.**
-  `fsContainedTool` validates the symlink-resolved path, then norma re-opens
-  by path. A concurrent writer swapping a symlink in between can redirect an
-  in-flight write. Exploitation needs a same-OS-user concurrent writer,
-  which the threat model excludes guarantees against; eliminating it needs
-  directory-handle operations inside the tool implementations (`os.Root`
-  style), not achievable through norma's path-based API without replacing
-  the tools.
-- **R-2 (Low, potential): read-side hard-link alias to secret files.** Read
-  tools deny secret *names* (`jwt.key`, `config.json`, `.env*`, `pgdata`).
-  A hard link under an innocent name pointing at a secret inode is not
-  caught by name. Writes through multiply-linked files are refused, and the
-  write guard now fails closed if the target cannot be inspected
-  (F-2.2-02 follow-up); reads of multiply-linked files remain allowed
-  because legitimate workspaces contain them (git objects, pnpm store).
-- **R-3 (Informational — F-2.2-05): CONNECT tunnels** are authorized at
-  establishment; tunneled bytes cannot be re-authorized per message.
-  Revocation mid-tunnel applies at close/next connection.
+  **FIXED for containment in 2.2.1.** The file tools now open, inspect and
+  modify through `os.Root` handles, so a path swapped after validation cannot
+  redirect the operation outside an approved root. A same-OS-user concurrent
+  writer can still modify the same inode's content (lost update, R-12).
+- **R-2 (Low, potential): read-side hard-link alias to secret files.**
+  **FIXED in 2.2.1.** `Read`/`Grep` refuse multiply-linked files on the open
+  handle, so a hard link under an innocent name cannot expose an outside
+  inode. Trade-off: legitimate multiply-linked workspace files (git objects,
+  pnpm store) are also refused for reads through these tools (R-14).
+- **R-3 (Informational — F-2.2-05): CONNECT tunnels** cannot be re-authorized
+  per message; tunneled bytes are opaque. **2.2.1:** revoking the capability
+  now terminates the tunnel (F-2.2-07). Per-message re-authorization remains
+  impossible by protocol.
 - **R-4: same-OS-user boundary.** Application-level containment does not
   isolate ARTEX from another process with unrestricted access under the
   same OS identity (files, sockets, memory). Loopback binding and per-run
@@ -57,3 +53,23 @@ Unresolved items stay visible. Non-reproduction is not resolution.
   (symlink resolution, link counts) but were not exhaustively fuzzed;
   archive path handling rejects drive/UNC forms on Windows via `IsAbs` +
   `Rel` checks.
+- **R-12 (Low, potential): same-inode concurrent modification.** `Edit`/
+  `MultiEdit` read and write through one handle, so a path swap cannot redirect
+  the write; but another process with the same OS identity can change the same
+  inode between the read and the write, producing a lost update. No containment
+  escape; the same-OS-user boundary (R-4) already excludes stronger guarantees.
+- **R-13 (Low, trade-off): secret-name policy over-blocks legitimate files.**
+  `config.json`, `.env*`, `jwt.key` and `pgdata` are refused by name inside
+  approved roots too, so a source tree granted as an operator read root cannot
+  read its own `config.json`/`.env.example` through the file tools. This is
+  deliberately fail-closed; the rooted root boundary, not the denylist, is the
+  containment mechanism.
+- **R-14 (Low, trade-off): multiply-linked files are refused for read.**
+  Hard-link refusal protects against aliases to outside inodes, but also
+  blocks legitimate shared files (git object stores, pnpm). Fail-closed by
+  design.
+- **R-15 (Low, defense-in-depth): in-root symlink secret classification is a
+  pre-open check.** `fsRootedSecretTarget` inspects the path before the rooted
+  open; a swap can change which in-root file is opened, but the open remains
+  confined to the approved root, so only the name-based secret policy (not
+  containment) can be raced.

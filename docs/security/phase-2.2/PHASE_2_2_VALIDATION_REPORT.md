@@ -81,6 +81,53 @@ their exact head; see PR #4 checks.
   claimed. Linux race matrices are the race evidence.
 - No green check from an earlier commit is reused as evidence for a later head.
 
+## Phase 2.2.1 follow-up validation
+
+Head at start: `cfd5e53`. Follow-up commits: `69a7bcf`, `3996f20`,
+`de28727`, plus the docs commit (which cannot cite itself).
+
+Environment: Windows host, Go `go1.26.11 windows/amd64`, `CGO_ENABLED=0`, no C
+compiler, PostgreSQL 18.7 at `127.0.0.1:55432`
+(`postgres://artex@127.0.0.1:55432/artex_phase_2_1?sslmode=disable`).
+
+```
+go vet ./...                                      # exit 0
+go build ./...                                    # exit 0
+go test ./... -p 1 -count=1 (with ARTEX_PG_DSN)    # PASS, all packages; server 196.838s
+go test ./agent -run TestReadBoundary -count=20    # PASS 5.733s
+go test ./traffic -run '<revocation+framing>' -count=20  # PASS 11.194s
+go test ./agent -count=1                           # PASS 40.102s
+go test ./traffic -count=1                         # PASS 21.436s
+go test ./server -run TestPhase21CaptureStoreFailureIsContained -count=3  # PASS
+go test -race ...                                 # NOT RUN locally: "-race requires cgo" and no C compiler
+```
+
+One failure occurred during the follow-up and was fixed before the final
+runs: `server/TestPhase21CaptureStoreFailureIsContained` failed because a
+tentative shutdown sweep closed established connections on `traffic.Close()`.
+The baseline (`cfd5e53`) passes the test; restoring the listener-only
+shutdown semantics made it pass again (×3), and the final full suite is green.
+Windows CI also failed `agent/TestReadBoundaryValidationSwapCannotEscape`
+because the test validated the write target *after* swapping the victim path
+(so validation itself refused the now-escaping link on the CI temp path).
+`1658e16` validates read and write targets before the swap, which is the
+TOCTOU window the test is meant to pin. The known pre-existing flake
+`agent/TestSQLiBooleanNonDeterministicBodyDoesNotConfirm` did not occur in the
+final run.
+
+### CI on the Phase 2.2.1 head
+
+| Workflow | Run | Jobs |
+|---|---|---|
+| Cross-platform validation | [48051535032](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/48051535032) | 15/15 success |
+| Gate A race validation | [48051535280](https://github.com/Toufiqtoufiqbo/artex-v5-observability/actions/runs/48051535280) | 5/5 success |
+
+All 20 checks on `1658e16` concluded success (Linux matrix, Windows matrix,
+Linux race matrix). The docs commit is markdown-only; its run is recorded in
+PR #4.
+
+Windows `-race` is not performed (requires cgo) and is not claimed.
+
 ## Skips and known failures
 
 - Windows host: `TestFsContainmentWriteRejectsDanglingSymlinkEscape`,

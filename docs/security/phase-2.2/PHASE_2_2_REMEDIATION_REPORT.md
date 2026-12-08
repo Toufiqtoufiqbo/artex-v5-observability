@@ -89,6 +89,36 @@ Branch: `work/phase-2-security-hardening`.
 - **Compatibility:** dangling-link writes are refused; ordinary and
   resolvable inside links unchanged.
 
+## Phase 2.2.1 follow-up (see `PHASE_2_2_1_FOLLOW_UP_REPORT.md`)
+
+### 5. Capture-capability revocation terminates established tunnels (F-2.2-07, High)
+
+- **Commits:** `69a7bcf`, plus the framing follow-ups in `de28727`
+- **Before:** `RevokeTaskCaptureToken` removed the resolver entry but left established CONNECT/upgraded/HTTP-2 streams forwarding opaquely.
+- **After:** connections are registered per exact capability and closed on revocation (client and backend sockets); `bind` re-resolves under the guard lock so establishment and revocation cannot interleave into an unauthorized tunnel. Process token and other tasks are untouched. `Close` keeps its listener-only semantics.
+- **Tests:** `TestProxyGuardRevocationClosesEstablishedConnectTunnel`, `TestProxyGuardRevocationIsScopedToExactCapability`, `TestProxyGuardTaskRevocationLeavesProcessTokenTunnelAlive`, `TestProxyGuardRevocationRacingBindNeverForwards`, `TestProxyGuardMidBodyRevocationTerminatesConnection`, `TestRecordingProxyRevocationClosesConnectTunnels`.
+
+### 6. Explicit rooted read boundary (F-2.2-08, High)
+
+- **Commit:** `3996f20`
+- **Before:** Read/LS/Glob/Grep passed absolute paths through with only a filename denylist.
+- **After:** `agent/fs_rooted.go` implements them over `os.Root` with roots from server/operator configuration and the run's own directories only (never tool arguments). Hard-linked files and secret names are refused; escaping/dangling symlinks cannot be opened; Glob/Grep walk only inside the root. Writes remain confined to `WorkingDir`.
+- **Config:** `config.ReadRoots` (`config.json` `read_roots`, `ARTEX_READ_ROOTS`), `agent.SetSkillReadRoot`, `agent.SetOperatorReadRoots`.
+- **Tests:** `agent/fs_read_boundary_test.go` (see follow-up report §4).
+
+### 7. Validation-to-open TOCTOU (F-2.2-04)
+
+- **Commit:** `3996f20`
+- Validation is policy only; open/stat/link-count/read/truncate/write happen on one `os.Root` handle. `Edit`/`MultiEdit` use a single `O_RDWR` handle (`fsRootedReadModify`).
+- **Tests:** `TestReadBoundaryValidationSwapCannotEscape`, `TestReadBoundaryValidationSwapHardLinkCannotEscape`, `TestReadBoundaryEditReadModifyWriteUsesOneHandle`.
+- **Residual:** same-inode lost update (R-12); no containment escape.
+
+### 8. Strict HTTP framing (F-2.2-09)
+
+- **Commits:** `69a7bcf`, `de28727`
+- Raw-byte validation before forwarding rejects ambiguous framing without normalizing; chunk size lines, terminators and trailers are validated; HTTP/1.0 + Transfer-Encoding and framing trailers are rejected; long header lines are read to the 64 KiB bound.
+- **Tests:** `traffic/proxy_guard_framing_test.go`.
+
 ## Not changed (deliberately)
 
 - No API contract changes beyond the F-2.2-01 revocation semantics above.
