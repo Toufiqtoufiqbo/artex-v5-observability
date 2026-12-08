@@ -430,11 +430,11 @@ func TestReadBoundaryWriteAndEditStayInWorkingDir(t *testing.T) {
 }
 
 // TestReadBoundaryEditReadModifyWriteUsesOneHandle (Phase 2.2.4: atomic
-// replacement variant) deterministically swaps the path between Edit's read
-// and write. The complete result is rendered in memory; at commit time the
-// destination must still be the inspected inode. A swap can at worst lose the
-// edit; it can neither corrupt an unrelated file nor write to a renamed
-// original after another file has taken its name.
+// replacement variant; name retained for continuity) deterministically swaps
+// the path between Edit's read and write. The complete result is rendered in
+// memory; at commit time the destination must still be the inspected inode. A
+// swap can at worst lose the edit; it can neither corrupt an unrelated file
+// nor write to a renamed original after another file has taken its name.
 func TestReadBoundaryEditReadModifyWriteUsesOneHandle(t *testing.T) {
 	root := t.TempDir()
 	victim := filepath.Join(root, "victim.txt")

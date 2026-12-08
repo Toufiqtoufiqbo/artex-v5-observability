@@ -1385,21 +1385,15 @@ func fsEditTarget(tc *actool.ToolContext, requested string) (string, string, err
 	return fsWriteTarget(tc, requested)
 }
 
-// fsRootedReadModify performs Edit/MultiEdit's read-modify-write on a single
-// O_RDWR handle. Opening the file once, before reading, closes the
-// validation-to-write window: a path swapped after the open cannot redirect the
-// write to another inode, so the worst outcome of a concurrent same-root swap is
-// that the edit is lost, never that an unrelated file is overwritten. The
-// hard-link refusal happens on the same handle before any truncation, and both
-// the input file and the edited result are bounded: nothing is truncated or
-// written when either size check fails.
 // fsRootedReadModify performs Edit/MultiEdit's read-modify-write by rendering
 // the complete result in memory, checking both size limits, and publishing it
 // with fsReplaceFile - an exclusively created temporary file, synced, then
 // renamed over the destination. The original file is read from an already-open
 // handle; it is never truncated, and a failure at any stage leaves it intact.
 // An in-root symlink target is updated at its target. Both the input file and
-// the edited result are bounded.
+// the edited result are bounded. Containment (os.Root) and the hard-link
+// refusal on the inspected inode are preserved; a commit-time re-check rejects
+// a destination that changed since inspection.
 func fsRootedReadModify(root *os.Root, rel string, modify func([]byte) ([]byte, error)) error {
 	// Resolve an in-root symlink to its target, matching fsRootedWrite.
 	effective, err := fsRootedEffectivePath(root, rel)
