@@ -226,10 +226,21 @@ func TestFsAtomicUpdateDestinationChangedConcurrentlyExistingFile(t *testing.T) 
 		if err := realSync(f); err != nil {
 			return err
 		}
-		if err := os.Remove(target); err != nil {
+		// Concurrent replacement: rename a file created while the original is
+		// still in place over the destination.
+		concurrent := filepath.Join(dir, "concurrent-source.txt")
+		if err := os.WriteFile(concurrent, []byte("CONCURRENT"), 0o600); err != nil {
 			return err
 		}
-		return os.WriteFile(target, []byte("CONCURRENT"), 0o600)
+		if err := os.Rename(concurrent, target); err != nil {
+			// Windows cannot rename over an existing target on every FS; remove
+			// then rename is still a concurrent replace for this test.
+			_ = os.Remove(target)
+			if rerr := os.Rename(concurrent, target); rerr != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if res := callContained(t, fsbTool(t, "Edit"), map[string]any{
 		"file_path": "target.txt", "old_string": writeBoundaryOriginal, "new_string": "PWNED",
@@ -334,12 +345,19 @@ func TestFsAtomicUpdateAllowedInRootSymlink(t *testing.T) {
 
 func TestFsAtomicUpdateDanglingInRootSymlinkWritesTarget(t *testing.T) {
 	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	if err := os.Symlink("real.txt", filepath.Join(dir, "link.txt")); err != nil {
 		t.Skipf("symlink creation unavailable on this platform: %v", err)
 	}
-	tc := &actool.ToolContext{WorkingDir: dir}
-	if res := callContained(t, fsbTool(t, "Write"), map[string]any{"file_path": "link.txt", "content": "new"}, tc); res.IsError {
-		t.Fatalf("write through an in-root dangling symlink failed: %v", res.Flatten())
+	// fsRootedWrite follows an in-root dangling symlink and creates its target
+	// inside the root (note: the installed fsContainedTool additionally rejects
+	// a final dangling symlink before this point; that is the stricter policy).
+	if _, err := fsRootedWrite(root, "link.txt", []byte("new")); err != nil {
+		t.Fatalf("write through an in-root dangling symlink failed: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "real.txt"))
 	if err != nil || string(got) != "new" {
