@@ -68,8 +68,21 @@ Unresolved items stay visible. Non-reproduction is not resolution.
   Hard-link refusal protects against aliases to outside inodes, but also
   blocks legitimate shared files (git object stores, pnpm). Fail-closed by
   design.
-- **R-15 (Low, defense-in-depth): in-root symlink secret classification is a
-  pre-open check.** `fsRootedSecretTarget` inspects the path before the rooted
-  open; a swap can change which in-root file is opened, but the open remains
-  confined to the approved root, so only the name-based secret policy (not
-  containment) can be raced.
+- **R-15 (Low, residual): secret classification vs access race.**
+  Phase 2.2.2 resolves the effective path with the root's own primitives,
+  classifies every component and re-verifies after the open (re-classification
+  plus `os.SameFile`). A same-OS-user process can still race between the final
+  resolution and the open; containment is enforced absolutely by `os.Root`,
+  while the secret-name policy remains best-effort against that adversary
+  (R-4).
+- **R-16 (Low, by design): resource limits can hide content.**
+  Read/Grep/Glob/LS are bounded (8 MiB per file, 64 MiB scanned per Grep,
+  20k files, 2k results, 50k Glob entries, 10k LS entries, 256 KiB output).
+  Every cut is reported in the output; an agent must not treat a limited
+  result as complete. Defaults are sized for source repositories.
+- **R-17 (Informational, compatibility): Windows reparse points.**
+  `os.Root` refuses absolute reparse targets (junctions, absolute symlinks)
+  even when they point inside the root; relative symlinks work. Secret
+  classification fails closed on them. This is a platform limitation of the
+  rooted API, not a bypass: plain path APIs follow junctions, the rooted
+  tools do not.

@@ -1,5 +1,27 @@
 # ARTEX Phase 2.2 — Final Gate
 
+## Phase 2.2.2 decision: PASS WITH EXPLICIT RESIDUAL RISKS
+
+The suspected intermediate-symlink secret bypass was confirmed at the policy
+layer and fixed: secret classification now resolves the effective path with
+the root's own primitives, classifies every component, fails closed on
+unresolvable paths, and verifies after the open that the handle still refers to
+the classified object. Read/LS/Glob/Grep are bounded by documented resource
+limits with explicit truncation notices and cancellation.
+
+- Baseline `main` @ `9b75864…` unchanged; PR #4 open, non-draft, not merged,
+  no auto-merge. Starting head `d9a9e7c`; code head `ab7be8a`.
+- Local: vet/build exit 0; full `go test ./... -p 1 -count=1` with PostgreSQL
+  PASS (server 199.538 s); focused `-count=20` PASS. `-race` not executable
+  locally (cgo); Windows race not claimed.
+- CI on `ab7be8a`: cross-platform run 48164095185 (15/15) and race run
+  48164095184 (5/5) succeeded, including the new symlink alias tests on Linux
+  and Windows.
+- Residual: same-user race on the name policy (containment stays absolute),
+  Windows reparse-point compatibility, secret-name over-blocking,
+  multiply-linked read refusal, limits hiding content by design (R-13…R-17).
+- No `main` change, no force-push, no merge.
+
 ## Phase 2.2.1 decision: PASS WITH EXPLICIT RESIDUAL RISKS
 
 The three follow-up invariants are enforced and regression-tested:
