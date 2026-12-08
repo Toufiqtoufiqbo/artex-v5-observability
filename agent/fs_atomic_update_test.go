@@ -69,6 +69,7 @@ func TestFsAtomicUpdateFailureInjection(t *testing.T) {
 			fsUpdateOps.write = func(_ *os.File, b []byte) (int, error) { return len(b) - 1, nil }
 		}},
 		{"sync", func() { fsUpdateOps.sync = func(*os.File) error { return errFsInjected } }},
+		{"chmod", func() { fsUpdateOps.chmod = func(*os.File, os.FileMode) error { return errFsInjected } }},
 		{"close", func() {
 			fsUpdateOps.close = func(f *os.File) error { _ = realClose(f); return errFsInjected }
 		}},

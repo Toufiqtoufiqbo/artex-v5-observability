@@ -1201,14 +1201,14 @@ const fsTempPrefix = ".artex-tmp-"
 // fsCreateUpdateTemp creates an exclusively named temporary file in dir
 // (root-relative). The unpredictable name means another process cannot
 // usefully pre-create or follow it.
-func fsCreateUpdateTemp(root *os.Root, dir string) (*os.File, string, error) {
+func fsCreateUpdateTemp(root *os.Root, dir string, perm os.FileMode) (*os.File, string, error) {
 	for i := 0; i < 10; i++ {
 		var b [8]byte
 		if _, err := rand.Read(b[:]); err != nil {
 			return nil, "", err
 		}
 		rel := filepath.Join(dir, fsTempPrefix+hex.EncodeToString(b[:]))
-		f, err := fsUpdateOps.openFile(root, rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := fsUpdateOps.openFile(root, rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		if err == nil {
 			return f, rel, nil
 		}
@@ -1273,7 +1273,11 @@ func fsSyncDir(root *os.Root, dir string) {
 // it must still name the same file at commit time.
 func fsReplaceFile(root *os.Root, rel string, data []byte, destInfo os.FileInfo) (err error) {
 	dir := filepath.Dir(rel)
-	tmp, tmpRel, err := fsCreateUpdateTemp(root, dir)
+	createPerm := os.FileMode(0o644)
+	if destInfo != nil {
+		createPerm = 0o600 // chmod to the preserved mode after sync
+	}
+	tmp, tmpRel, err := fsCreateUpdateTemp(root, dir, createPerm)
 	if err != nil {
 		return err
 	}
@@ -1299,12 +1303,13 @@ func fsReplaceFile(root *os.Root, rel string, data []byte, destInfo os.FileInfo)
 	if serr := fsUpdateOps.sync(tmp); serr != nil {
 		return serr
 	}
-	mode := os.FileMode(0o644)
+	// An existing destination keeps its permission bits. A brand-new file keeps
+	// what exclusive creation produced under the process umask, matching a
+	// direct create with mode 0o644.
 	if destInfo != nil {
-		mode = destInfo.Mode().Perm()
-	}
-	if cerr := fsUpdateOps.chmod(tmp, mode); cerr != nil {
-		return cerr
+		if cerr := fsUpdateOps.chmod(tmp, destInfo.Mode().Perm()); cerr != nil {
+			return cerr
+		}
 	}
 	if cerr := fsUpdateOps.close(tmp); cerr != nil {
 		return cerr
