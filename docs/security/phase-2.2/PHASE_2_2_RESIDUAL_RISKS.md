@@ -76,10 +76,18 @@ Unresolved items stay visible. Non-reproduction is not resolution.
   while the secret-name policy remains best-effort against that adversary
   (R-4).
 - **R-16 (Low, by design): resource limits can hide content.**
-  Read/Grep/Glob/LS are bounded (8 MiB per file, 64 MiB scanned per Grep,
+  Read/Grep/Glob/LS and Edit/MultiEdit are bounded (8 MiB per file for
+  Read/Grep and for Edit/MultiEdit input and result, 64 MiB scanned per Grep,
   20k files, 2k results, 50k Glob entries, 10k LS entries, 256 KiB output).
-  Every cut is reported in the output; an agent must not treat a limited
+  Every cut is reported in the output; an Edit above the limit is refused
+  entirely, leaving the file unchanged. An agent must not treat a limited
   result as complete. Defaults are sized for source repositories.
+- **R-18 (Low, trade-off): Edit/MultiEdit refuse files above 8 MiB.**
+  Even an edit that would shrink the file is refused when the original or the
+  result exceeds `fsEditMaxFileBytes`; the operation is all-or-nothing with
+  respect to the size policy. A write error after truncation (I/O failure,
+  not a size-policy failure) could still leave a partial file; that window is
+  unchanged from earlier phases.
 - **R-17 (Informational, compatibility): Windows reparse points.**
   `os.Root` refuses absolute reparse targets (junctions, absolute symlinks)
   even when they point inside the root; relative symlinks work. Secret

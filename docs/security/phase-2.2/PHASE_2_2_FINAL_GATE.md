@@ -1,5 +1,33 @@
 # ARTEX Phase 2.2 — Final Gate
 
+## Phase 2.2.3 decision: PASS WITH EXPLICIT RESIDUAL RISKS
+
+Both targeted gaps were confirmed at the previous head, fixed, and covered by
+regression tests:
+
+- **Fail-closed writes:** `fsWriteTarget` has no legacy mode. Nil context,
+  empty/whitespace `WorkingDir` and unconfined targets are refused before any
+  open, create or truncate; `fsWriteCall` never reaches Norma's unrestricted
+  implementation; `fsEditTarget` derives only from the write boundary, so read
+  roots cannot authorize writes.
+- **Bounded edits:** `fsRootedReadModify` reads with a bounded `LimitReader`,
+  checks the original and the resulting size against `fsEditMaxFileBytes`
+  (8 MiB) before truncating, and leaves the file byte-for-byte unchanged on
+  refusal.
+
+Evidence: pre-fix baseline worktree at `e83a729` failed three write-boundary
+tests (including `Created ...\never-created.txt`) and accepted a 9 MiB edit
+result; the fixed head passes them (file stays 3 bytes). Local: vet/build exit
+0; full `go test ./... -p 1 -count=1` with PostgreSQL PASS (server 174.348 s);
+focused `-count=20` PASS. CI on code head `a23e23b`: cross-platform run
+48173483505 (15/15) and race run 48173483564 (5/5) succeeded. `-race` is not
+executable locally (cgo); Windows race is not claimed.
+
+Residual: Edit/MultiEdit refuse files above 8 MiB even when shrinking
+(R-18), limits hide content by design (R-16), same-user races (R-4/R-15),
+Windows reparse-point compatibility (R-17). No `main` change, no force-push,
+no merge.
+
 ## Phase 2.2.2 decision: PASS WITH EXPLICIT RESIDUAL RISKS
 
 The suspected intermediate-symlink secret bypass was confirmed at the policy
