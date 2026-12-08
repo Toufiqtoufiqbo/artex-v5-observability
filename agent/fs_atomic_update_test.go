@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -185,6 +186,34 @@ func TestFsAtomicUpdateMissingDestinationOnInjectedFailure(t *testing.T) {
 	}
 	if tmps := listTemps(t, dir); len(tmps) > 0 {
 		t.Fatalf("temporary artifacts left: %v", tmps)
+	}
+}
+
+func TestFsAtomicUpdateDestinationModifiedInPlaceConcurrently(t *testing.T) {
+	savedUpdateOps(t)
+	realSync := fsUpdateOps.sync
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	fsbWrite(t, target, writeBoundaryOriginal)
+
+	fsUpdateOps.sync = func(f *os.File) error {
+		if err := realSync(f); err != nil {
+			return err
+		}
+		// Concurrent in-place modification of the *same inode*.
+		if err := os.WriteFile(target, []byte("CONCURRENT-IN-PLACE"), 0o600); err != nil {
+			return err
+		}
+		return os.Chtimes(target, time.Now(), time.Now())
+	}
+	if res := callContained(t, fsbTool(t, "Edit"), map[string]any{
+		"file_path": "target.txt", "old_string": writeBoundaryOriginal, "new_string": "PWNED",
+	}, &actool.ToolContext{WorkingDir: dir}); !res.IsError {
+		t.Fatal("must refuse to overwrite a destination that was modified in place concurrently")
+	}
+	if got := readExact(t, target); got != "CONCURRENT-IN-PLACE" {
+		t.Fatalf("concurrent in-place change was lost: %q", got)
 	}
 }
 

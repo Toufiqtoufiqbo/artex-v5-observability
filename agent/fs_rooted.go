@@ -1247,6 +1247,11 @@ func fsVerifyDestForCommit(root *os.Root, rel string, want os.FileInfo) error {
 	if !os.SameFile(want, fresh) {
 		return fmt.Errorf("destination changed during the update; refusing to overwrite it")
 	}
+	if want.Size() != fresh.Size() || !want.ModTime().Equal(fresh.ModTime()) {
+		// Same inode, but its contents changed underneath us (in-place
+		// concurrent modification). Refuse rather than lose that work.
+		return fmt.Errorf("destination changed during the update; refusing to overwrite it")
+	}
 	return nil
 }
 
