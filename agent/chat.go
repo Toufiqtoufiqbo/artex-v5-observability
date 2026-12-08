@@ -127,8 +127,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 	// VIII.4.6 Gate E3 — local shell containment on the assembled surface.
-	// VIII.5 Gate B — filesystem path containment on the file tools.
-	tools = ContainFileTools(ContainLocalShell(tools))
+	// VIII.5 Gate B / Phase 2.2.1 — reads and writes stay in this session dir.
+	tools = ContainFileTools(ContainLocalShell(tools), sessionWorkDir)
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
 	opts := agentcore.Options{

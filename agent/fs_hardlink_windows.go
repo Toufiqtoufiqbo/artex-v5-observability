@@ -3,6 +3,8 @@
 package agent
 
 import (
+	"os"
+
 	"golang.org/x/sys/windows"
 )
 
@@ -15,6 +17,18 @@ func hardLinkCount(path string) (uint64, bool) {
 		return 0, false
 	}
 	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return 0, false
+	}
+	return uint64(info.NumberOfLinks), true
+}
+
+// hardLinkCountFile is hardLinkCount for an already-open handle. The rooted
+// read/write paths use this so the link count describes the exact inode they
+// opened, not whatever a path resolves to a moment later.
+func hardLinkCountFile(f *os.File) (uint64, bool) {
+	h := windows.Handle(f.Fd())
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 		return 0, false

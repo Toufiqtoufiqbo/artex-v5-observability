@@ -432,10 +432,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 	// VIII.4.2 — MCP: drop network-capable MCP entries from the worker surface.
-	// VIII.5 Gate B — FS path containment on the file tools.
 	// VIII.4.6 Gate E3 — Bash/interactive shell are removed unless the operator
 	// explicitly opted in; the filter runs on the assembled surface.
-	tools = ContainFileTools(ContainLocalShell(dropMCPTools(tools)))
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
 	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
@@ -444,7 +442,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 与 planner「态势块放 user turn」分叉是有意的：planner 本身是产意图的那个、没有单一 mandate，
 	// worker 有。仅【全局态势 overview】留在启动 user 消息里——它可降级、容忍 stale，压掉无碍。
 	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
+	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	// VIII.5 Gate B / Phase 2.2.1 — FS boundary on the file tools: reads are
+	// confined to the run dir, its own task dir, the skill root and operator
+	// roots; writes stay in the run dir.
+	tools = ContainFileTools(ContainLocalShell(dropMCPTools(tools)), taskDir)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})

@@ -138,10 +138,10 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	// VIII.4.6 Gate E3 — local shell containment on the assembled surface.
-	// VIII.5 Gate B — filesystem path containment on the file tools.
-	tools = ContainFileTools(ContainLocalShell(tools))
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
+	// VIII.5 Gate B / Phase 2.2.1 — reads and writes stay in the task dir.
+	tools = ContainFileTools(ContainLocalShell(tools), mainDir)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
 	opts := agentcore.Options{

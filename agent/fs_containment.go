@@ -234,19 +234,39 @@ func (t fsSecretGuardTool) Call(ctx context.Context, in json.RawMessage, tc *act
 	return t.CoreTool.Call(ctx, in, tc)
 }
 
-// ContainFileTools installs fsContainedTool wrappers on the file tools that
-// WRITE files (Write/Edit/MultiEdit) (VIII.5 Gate B), and a secret-file guard
-// on the read tools (Read/LS/Glob/Grep).
-func ContainFileTools(ts []actool.CoreTool) []actool.CoreTool {
+// ContainFileTools installs the filesystem boundary on the file tools:
+//
+//   - Read/LS/Glob/Grep get the secret-name guard plus a rooted implementation
+//     (fsRootedTool) whose approved roots are the run's WorkingDir, extraRoots
+//     supplied by the surface (the current task directory), and the
+//     server/operator roots. The rooted implementation replaces norma's
+//     path-based Call; the guard remains as an explicit, early refusal.
+//   - Write/Edit/MultiEdit keep the path containment check and then run the
+//     rooted implementation, so the final open/truncate happens through an
+//     os.Root handle instead of a path re-opened by norma.
+//
+// extraRoots are trusted surface configuration (for a worker: its task
+// directory). They are never taken from tool arguments.
+func ContainFileTools(ts []actool.CoreTool, extraRoots ...string) []actool.CoreTool {
+	roots := append([]string(nil), extraRoots...)
 	out := make([]actool.CoreTool, 0, len(ts))
 	for _, t := range ts {
-		if _, guarded := fsSecretToolFields[t.Name()]; guarded {
-			out = append(out, fsSecretGuardTool{CoreTool: t})
-			continue
-		}
-		if _, wrap := fsContainToolNames[t.Name()]; wrap {
-			out = append(out, fsContainedTool{CoreTool: t})
-		} else {
+		switch t.Name() {
+		case "Read":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsReadCall}})
+		case "LS":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsLSCall}})
+		case "Glob":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsGlobCall}})
+		case "Grep":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsGrepCall}})
+		case "Write":
+			out = append(out, fsContainedTool{CoreTool: fsRootedTool{CoreTool: t, call: fsWriteCall}})
+		case "Edit":
+			out = append(out, fsContainedTool{CoreTool: fsRootedTool{CoreTool: t, call: fsEditCall}})
+		case "MultiEdit":
+			out = append(out, fsContainedTool{CoreTool: fsRootedTool{CoreTool: t, call: fsMultiEditCall}})
+		default:
 			out = append(out, t)
 		}
 	}

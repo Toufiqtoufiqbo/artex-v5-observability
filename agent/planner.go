@@ -402,8 +402,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// VIII.4.6 Gate E3 — local shell containment on the assembled surface.
-	// VIII.5 Gate B — filesystem path containment on the file tools.
-	tools = ContainFileTools(ContainLocalShell(tools))
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
@@ -417,6 +415,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	// VIII.5 Gate B / Phase 2.2.1 — the planner reads its own task dir; writes
+	// stay there too (WorkingDir).
+	tools = ContainFileTools(ContainLocalShell(tools), taskDir)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
 	if p.wantConstraints() {
