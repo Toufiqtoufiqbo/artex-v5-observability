@@ -84,10 +84,33 @@ Unresolved items stay visible. Non-reproduction is not resolution.
   result as complete. Defaults are sized for source repositories.
 - **R-18 (Low, trade-off): Edit/MultiEdit refuse files above 8 MiB.**
   Even an edit that would shrink the file is refused when the original or the
-  result exceeds `fsEditMaxFileBytes`; the operation is all-or-nothing with
-  respect to the size policy. A write error after truncation (I/O failure,
-  not a size-policy failure) could still leave a partial file; that window is
-  unchanged from earlier phases.
+  result exceeds `fsEditMaxFileBytes`. Phase 2.2.4 removed the historical
+  residual "a write error after truncation could still leave a partial
+  file": updates are rendered fully, written to an exclusively created
+  temporary file, synchronized, and renamed atomically; any failure before
+  rename leaves the original byte-for-byte intact. Remaining atomicity
+  limits are tracked in R-19…R-24.
+
+### Phase 2.2.4 additions
+
+- **R-19:** name-policy classification verification narrows but cannot
+  eliminate a same-user race on *names*; containment stays absolute.
+- **R-20:** a process kill between temp creation and rename can leave an
+  unpredictably named `.artex-tmp-*` file; destination intact; no automatic
+  sweep. *Confirmed possible; not observed.*
+- **R-21:** check-then-rename cannot stop a same-user process racing between
+  check and `root.Rename`; observed concurrent changes are rejected, not
+  merged; containment cannot be escaped.
+- **R-22:** replacement changes inode identity; permission bits preserved;
+  ownership/ACLs/xattrs/timestamps are not; directory-sync failures are best
+  effort; power-loss injection not performed.
+- **R-23:** Windows rename-over-existing / POSIX-semantic rename availability
+  varies by Windows version and filesystem; unsupported cases fall back or
+  fail closed; sharing and readonly `access denied` failures leave the
+  original intact. FAT32/exFAT/SMB not exhaustively tested.
+- **R-24:** a crash after rename commits cannot restore the original; a
+  client cannot always tell whether a `success` response was lost after
+  commit.
 - **R-17 (Informational, compatibility): Windows reparse points.**
   `os.Root` refuses absolute reparse targets (junctions, absolute symlinks)
   even when they point inside the root; relative symlinks work. Secret

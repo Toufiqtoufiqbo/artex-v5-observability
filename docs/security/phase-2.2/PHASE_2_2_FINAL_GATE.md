@@ -1,6 +1,30 @@
 # ARTEX Phase 2.2 — Final Gate
 
-## Phase 2.2.3 decision: PASS WITH EXPLICIT RESIDUAL RISKS
+## Phase 2.2.4 decision: PASS WITH EXPLICIT RESIDUAL RISKS
+
+**Finding: Confirmed and fixed.** `A write error after truncation could still
+leave a partial file.` was verified in `fsRootedWrite` and
+`fsRootedReadModify`. Both now render complete output, create an exclusive
+randomly named temporary file inside the destination directory in `os.Root`,
+write all bytes, sync, match existing permission bits, close, verify the
+destination has not changed, and rename the temporary file over the
+destination; cleanup runs on failure; nothing truncates or partially
+overwrites the original. Rejected size checks (8 MiB in / out for
+Edit/MultiEdit, Phase 2.2.3) and every failure injection leave the original
+byte-for-byte intact. Fault injection (Write/Edit/MultiEdit × temp creation,
+write, short write, sync, chmod, close, rename, cleanup; concurrent
+create/replace/modify/symlink; hard link; allowed symlink; missing
+destination; permissions) passes; focused `-count=20`; full suite; vet;
+build; Linux + Windows + Linux-race CI.
+
+Remaining (R-19…R-24): check-then-rename concurrent-swap narrowing not
+atomicity; orphan `.artex-tmp-*` after process kill; inode identity swap;
+ownership/ACL/xattrs/timestamps not preserved; Windows rename variance;
+post-commit durability residuals. Earlier findings remain as recorded.
+
+No `main` change, no force-push, no merge.
+
+## Phase 2.2.3 decision: PASS WITH EXPLICIT RESIDUAL RISKS — see history below.
 
 Both targeted gaps were confirmed at the previous head, fixed, and covered by
 regression tests:
