@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -252,71 +253,163 @@ func fsWriteTarget(tc *actool.ToolContext, requested string) (root, rel string, 
 	return root, rel, false, nil
 }
 
-// fsRootedSecretTarget reports whether rel names a secret file either directly
-// or after following an in-root symlink. The rooted open remains the actual
-// containment boundary; this is the secret-name policy applied to the file the
-// handle will read, not just the requested spelling.
+// fsRootedEffectivePath resolves rel using the root's own view of the
+// filesystem: every component is inspected with root.Lstat and symlinks are
+// read with root.Readlink, so the result describes exactly what os.Root would
+// follow. It deliberately does not use path-based EvalSymlinks, which can
+// disagree with the rooted open (for example for Windows junctions).
+// Absolute targets and paths that would climb above the root fail closed,
+// matching os.Root's refusal.
+func fsRootedEffectivePath(root *os.Root, rel string) (string, error) {
+	rel = filepath.Clean(rel)
+	if rel == "." {
+		return ".", nil
+	}
+	parts := strings.Split(rel, string(os.PathSeparator))
+	var resolved []string
+	links := 0
+Loop:
+	for i := 0; i < len(parts); {
+		p := parts[i]
+		switch p {
+		case "", ".":
+			i++
+			continue
+		case "..":
+			if len(resolved) == 0 {
+				return "", fmt.Errorf("path escapes from parent")
+			}
+			resolved = resolved[:len(resolved)-1]
+			i++
+			continue
+		}
+		cur := filepath.Join(append(append([]string{}, resolved...), p)...)
+		li, err := root.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Nothing exists here: keep the remaining spelling so the
+				// caller can classify it; the open itself will fail.
+				resolved = append(resolved, parts[i:]...)
+				break Loop
+			}
+			return "", err
+		}
+		if li.Mode()&os.ModeSymlink != 0 {
+			links++
+			if links > 8 {
+				return "", fmt.Errorf("too many levels of symbolic links")
+			}
+			target, terr := root.Readlink(cur)
+			if terr != nil {
+				return "", terr
+			}
+			if filepath.IsAbs(target) || filepath.VolumeName(target) != "" {
+				return "", fmt.Errorf("absolute symlink target")
+			}
+			tparts := strings.Split(filepath.Clean(target), string(os.PathSeparator))
+			parts = append(tparts, parts[i+1:]...)
+			i = 0
+			continue
+		}
+		resolved = append(resolved, p)
+		i++
+	}
+	if len(resolved) == 0 {
+		return ".", nil
+	}
+	return filepath.Join(resolved...), nil
+}
+
+// fsRootedSecretTarget applies the secret-name policy to the effective path of
+// rel, not just to the spelling the model supplied: a protected directory
+// reached through an intermediate symlink is classified like the directory
+// itself. Unresolvable or escaping paths fail closed.
 func fsRootedSecretTarget(root *os.Root, rel string) bool {
 	if fsSecretTarget(rel) {
 		return true
 	}
-	li, err := root.Lstat(rel)
-	if err != nil || li.Mode()&os.ModeSymlink == 0 {
-		return false
-	}
-	full := filepath.Join(root.Name(), rel)
-	resolved, err := filepath.EvalSymlinks(full)
-	if err != nil {
-		return false
-	}
-	rootResolved, rerr := filepath.EvalSymlinks(root.Name())
-	if rerr != nil {
-		rootResolved = root.Name()
-	}
-	r, err := filepath.Rel(rootResolved, resolved)
+	effective, err := fsRootedEffectivePath(root, rel)
 	if err != nil {
 		return true
 	}
-	if r == ".." || strings.HasPrefix(r, ".."+string(os.PathSeparator)) || filepath.IsAbs(r) {
-		// A symlink that escapes is denied by the rooted open anyway; classify it
-		// as out of policy here too so the error never echoes file contents.
-		return true
-	}
-	return fsSecretTarget(r)
+	return fsSecretTarget(effective)
 }
 
-// fsRootedFile opens rel through root and returns its bytes. It refuses
-// directories, secret names (including an in-root symlink to one) and
-// multiply-linked files; the stat/read happen on the same open handle, so a
-// path swap between them cannot change which inode is read.
+// fsRootedVerify re-resolves rel after the open and confirms the opened object
+// is still the classified, non-secret object. A swap that persists is caught
+// by re-classification; a swap that is reverted before the check is caught by
+// the identity comparison, because the handle still refers to the swapped
+// inode. The handle is what gets read, so this ties classification and access
+// to the same object. It narrows, but cannot eliminate, a same-user race with
+// path-based APIs; containment itself is enforced by os.Root at open time.
+func fsRootedVerify(root *os.Root, rel string, info os.FileInfo) error {
+	effective, err := fsRootedEffectivePath(root, rel)
+	if err != nil {
+		return fmt.Errorf("cannot verify %q after open: %v", rel, err)
+	}
+	if fsSecretTarget(effective) {
+		return fmt.Errorf("secret file access denied: %q", rel)
+	}
+	pi, err := root.Stat(effective)
+	if err != nil {
+		return fmt.Errorf("cannot verify %q after open: %v", rel, err)
+	}
+	if !os.SameFile(pi, info) {
+		return fmt.Errorf("file changed while being accessed; refusing: %q", rel)
+	}
+	return nil
+}
+
+// fsRootedFile opens rel through root and returns at most fsReadMaxFileBytes
+// of its bytes. It refuses directories, secret paths (including ones reached
+// through symlink aliases) and multiply-linked files; the stat/read happen on
+// the same open handle, so a path swap between them cannot change which inode
+// is read.
 func fsRootedFile(root *os.Root, rel string) ([]byte, os.FileInfo, error) {
+	data, info, _, err := fsRootedFileLimit(root, rel, fsReadMaxFileBytes)
+	return data, info, err
+}
+
+// fsRootedFileLimit is fsRootedFile with an explicit byte budget; truncated
+// reports that the file was longer than limit and only limit bytes were read.
+func fsRootedFileLimit(root *os.Root, rel string, limit int64) ([]byte, os.FileInfo, bool, error) {
 	if fsRootedSecretTarget(root, rel) {
-		return nil, nil, fmt.Errorf("secret file access denied: %q", rel)
+		return nil, nil, false, fmt.Errorf("secret file access denied: %q", rel)
 	}
 	f, err := root.Open(rel)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if info.IsDir() {
-		return nil, info, fmt.Errorf("is a directory")
+		return nil, info, false, fmt.Errorf("is a directory")
+	}
+	if err := fsRootedVerify(root, rel, info); err != nil {
+		return nil, info, false, err
 	}
 	n, ok := hardLinkCountFile(f)
 	if !ok {
-		return nil, info, fmt.Errorf("cannot determine hard link count; refusing to read")
+		return nil, info, false, fmt.Errorf("cannot determine hard link count; refusing to read")
 	}
 	if n > 1 {
-		return nil, info, fmt.Errorf("path is a hard link (link count %d); refusing to read", n)
+		return nil, info, false, fmt.Errorf("path is a hard link (link count %d); refusing to read", n)
 	}
-	data, err := io.ReadAll(f)
+	if limit < 0 {
+		limit = 0
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, info, err
+		return nil, info, false, err
 	}
-	return data, info, nil
+	truncated := int64(len(data)) > limit
+	if truncated {
+		data = data[:limit]
+	}
+	return data, info, truncated, nil
 }
 
 func fsIsBinary(data []byte) bool {
@@ -351,28 +444,57 @@ func (t *fsRootedTool) readTarget(tc *actool.ToolContext, requested string) (str
 }
 
 // fsReadBytes resolves requested, refuses secret names, and reads the file
-// through its approved root.
-func (t *fsRootedTool) readBytes(tc *actool.ToolContext, requested string) ([]byte, os.FileInfo, error) {
+// through its approved root, reporting whether the byte limit truncated it.
+func (t *fsRootedTool) readBytes(tc *actool.ToolContext, requested string) ([]byte, os.FileInfo, bool, error) {
 	if fsSecretTarget(requested) {
-		return nil, nil, fmt.Errorf("secret file access denied: %q", requested)
+		return nil, nil, false, fmt.Errorf("secret file access denied: %q", requested)
 	}
 	rootDir, rel, err := t.readTarget(tc, requested)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if fsSecretTarget(rel) {
-		return nil, nil, fmt.Errorf("secret file access denied: %q", requested)
+		return nil, nil, false, fmt.Errorf("secret file access denied: %q", requested)
 	}
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	defer root.Close()
-	data, info, err := fsRootedFile(root, rel)
+	data, info, truncated, err := fsRootedFileLimit(root, rel, fsReadMaxFileBytes)
 	if err != nil {
-		return nil, info, err
+		return nil, info, false, err
 	}
-	return data, info, nil
+	return data, info, truncated, nil
+}
+
+// Phase 2.2.2 - resource limits for the rooted read surfaces. The defaults are
+// sized for ordinary source repositories (a large monorepo stays inside them);
+// they are vars only so tests can exercise the limit paths with small fixtures.
+// They are not operator configuration. Every limit that cuts a result is
+// reported in the tool output: a partial result is never presented as complete.
+var (
+	fsReadMaxFileBytes   int64 = 8 << 20  // one Read/Grep file
+	fsGrepMaxScanBytes   int64 = 64 << 20 // aggregate per Grep call
+	fsGrepMaxFiles             = 20000
+	fsGrepMaxResults           = 2000
+	fsGlobMaxEntries           = 50000
+	fsGlobMaxResults           = 2000
+	fsLSMaxEntries             = 10000
+	fsToolMaxOutputBytes       = 256 << 10
+)
+
+// fsCapOutput truncates s to max bytes on a line boundary and appends an
+// explicit notice. ok reports whether anything was cut.
+func fsCapOutput(s string, max int) (string, bool) {
+	if len(s) <= max {
+		return s, false
+	}
+	cut := s[:max]
+	if i := strings.LastIndexByte(cut, '\n'); i > 0 {
+		cut = cut[:i+1]
+	}
+	return cut + "... [output truncated at limit] ...\n", true
 }
 
 const fsReadMaxLineLen = 2000
@@ -386,7 +508,7 @@ func fsReadCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 	if err := json.Unmarshal(in, &arg); err != nil {
 		return actool.Result{}, err
 	}
-	data, info, err := t.readBytes(tc, arg.FilePath)
+	data, info, truncated, err := t.readBytes(tc, arg.FilePath)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "secret file access denied") || strings.HasPrefix(err.Error(), "path is outside") {
 			return actool.Errorf(err.Error()), nil
@@ -396,8 +518,12 @@ func fsReadCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		}
 		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", arg.FilePath, err)), nil
 	}
+	limitNote := ""
+	if truncated {
+		limitNote = fmt.Sprintf("\n[file truncated at %d bytes; the remainder was not read]", fsReadMaxFileBytes)
+	}
 	if fsIsBinary(data) {
-		return actool.Text(fmt.Sprintf("[binary file %s not shown - %d bytes]", arg.FilePath, len(data))), nil
+		return actool.Text(fmt.Sprintf("[binary file %s not shown - %d bytes]%s", arg.FilePath, len(data), limitNote)), nil
 	}
 	lines := strings.Split(string(data), "\n")
 	start := 0
@@ -425,11 +551,13 @@ func fsReadCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 	}
 	if b.Len() == 0 {
 		if len(data) == 0 {
-			return actool.Text("(file is empty)"), nil
+			return actool.Text("(file is empty)" + limitNote), nil
 		}
-		return actool.Text("(no lines in the requested range)"), nil
+		return actool.Text("(no lines in the requested range)" + limitNote), nil
 	}
-	return actool.Text(actool.Capture(tc, b.String())), nil
+	b.WriteString(limitNote)
+	out, _ := fsCapOutput(b.String(), fsToolMaxOutputBytes)
+	return actool.Text(actool.Capture(tc, out)), nil
 }
 
 func fsLSCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t *fsRootedTool) (actool.Result, error) {
@@ -455,14 +583,35 @@ func fsLSCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t *
 		return actool.Errorf(fmt.Sprintf("Error listing %s: %v", arg.Path, err)), nil
 	}
 	defer root.Close()
+	if fsRootedSecretTarget(root, rel) {
+		return actool.Errorf(fmt.Sprintf("secret file access denied: %q", requested)), nil
+	}
 	f, err := root.Open(rel)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error listing %s: %v", arg.Path, err)), nil
 	}
 	defer f.Close()
-	entries, err := f.ReadDir(-1)
-	if err != nil {
-		return actool.Errorf(fmt.Sprintf("Error listing %s: %v", arg.Path, err)), nil
+	if info, ierr := f.Stat(); ierr != nil {
+		return actool.Errorf(fmt.Sprintf("Error listing %s: %v", arg.Path, ierr)), nil
+	} else if verr := fsRootedVerify(root, rel, info); verr != nil {
+		return actool.Errorf(verr.Error()), nil
+	}
+	var entries []os.DirEntry
+	truncated := false
+	for {
+		batch, rerr := f.ReadDir(256)
+		entries = append(entries, batch...)
+		if len(entries) > fsLSMaxEntries {
+			entries = entries[:fsLSMaxEntries]
+			truncated = true
+			break
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return actool.Errorf(fmt.Sprintf("Error listing %s: %v", arg.Path, rerr)), nil
+		}
 	}
 	if len(entries) == 0 {
 		return actool.Text("(empty directory)"), nil
@@ -488,10 +637,14 @@ func fsLSCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t *
 		}
 		fmt.Fprintf(&b, "%s\t%d bytes\n", e.Name(), size)
 	}
+	if truncated {
+		fmt.Fprintf(&b, "... [listing truncated at %d entries] ...\n", fsLSMaxEntries)
+	}
 	if b.Len() == 0 {
 		return actool.Text("(empty directory)"), nil
 	}
-	return actool.Text(actool.Capture(tc, b.String())), nil
+	out, _ := fsCapOutput(b.String(), fsToolMaxOutputBytes)
+	return actool.Text(actool.Capture(tc, out)), nil
 }
 
 // fsMatchGlob and fsGlobSegments mirror the Glob tool's documented semantics
@@ -552,7 +705,7 @@ func fsValidGlobPattern(pattern string) error {
 
 var fsSkipDirs = map[string]bool{".git": true, "node_modules": true, "vendor": true}
 
-func fsGlobCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t *fsRootedTool) (actool.Result, error) {
+func fsGlobCall(ctx context.Context, in json.RawMessage, tc *actool.ToolContext, t *fsRootedTool) (actool.Result, error) {
 	var arg struct {
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
@@ -572,6 +725,9 @@ func fsGlobCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		return actool.Errorf(fmt.Sprintf("Error searching %s: %v", arg.Path, err)), nil
 	}
 	defer root.Close()
+	if fsRootedSecretTarget(root, rel) {
+		return actool.Errorf(fmt.Sprintf("secret file access denied: %q", arg.Path)), nil
+	}
 	start := filepath.ToSlash(rel)
 	if start == "" {
 		start = "."
@@ -581,9 +737,19 @@ func fsGlobCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		mod  int64
 	}
 	var matches []match
-	_ = fs.WalkDir(root.FS(), start, func(p string, d fs.DirEntry, werr error) error {
+	entries := 0
+	truncated := ""
+	walkErr := fs.WalkDir(root.FS(), start, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries++
+		if entries > fsGlobMaxEntries {
+			truncated = fmt.Sprintf("entry limit %d", fsGlobMaxEntries)
+			return fs.SkipAll
 		}
 		if fsSecretTarget(p) {
 			if d.IsDir() {
@@ -608,6 +774,15 @@ func fsGlobCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		if _, serr := root.Stat(filepath.FromSlash(p)); serr != nil {
 			return nil
 		}
+		// The effective path is what the policy sees: an alias to a protected
+		// directory is not listed.
+		if fsRootedSecretTarget(root, filepath.FromSlash(p)) {
+			return nil
+		}
+		if len(matches) >= fsGlobMaxResults {
+			truncated = fmt.Sprintf("result limit %d", fsGlobMaxResults)
+			return fs.SkipAll
+		}
 		var mod int64
 		if info, ierr := d.Info(); ierr == nil {
 			mod = info.ModTime().UnixNano()
@@ -615,8 +790,17 @@ func fsGlobCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		matches = append(matches, match{path: filepath.Join(rootDir, filepath.FromSlash(p)), mod: mod})
 		return nil
 	})
+	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
+		if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
+			return actool.Errorf("Error: glob canceled"), nil
+		}
+		return actool.Errorf(fmt.Sprintf("Error searching %s: %v", arg.Path, walkErr)), nil
+	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].mod > matches[j].mod })
 	if len(matches) == 0 {
+		if truncated != "" {
+			return actool.Text(fmt.Sprintf("No files found (search stopped at %s; results are partial)", truncated)), nil
+		}
 		return actool.Text("No files found"), nil
 	}
 	var b strings.Builder
@@ -624,7 +808,11 @@ func fsGlobCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		b.WriteString(m.path)
 		b.WriteByte('\n')
 	}
-	return actool.Text(actool.Capture(tc, b.String())), nil
+	if truncated != "" {
+		fmt.Fprintf(&b, "... [glob stopped at %s; results are partial] ...\n", truncated)
+	}
+	out, _ := fsCapOutput(b.String(), fsToolMaxOutputBytes)
+	return actool.Text(actool.Capture(tc, out)), nil
 }
 
 type fsGrepHit struct {
@@ -633,7 +821,7 @@ type fsGrepHit struct {
 	count int
 }
 
-func fsGrepCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t *fsRootedTool) (actool.Result, error) {
+func fsGrepCall(ctx context.Context, in json.RawMessage, tc *actool.ToolContext, t *fsRootedTool) (actool.Result, error) {
 	var arg struct {
 		Pattern    string `json:"pattern"`
 		Path       string `json:"path"`
@@ -689,6 +877,9 @@ func fsGrepCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		return actool.Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
 	defer root.Close()
+	if fsRootedSecretTarget(root, rel) {
+		return actool.Errorf(fmt.Sprintf("secret file access denied: %q", arg.Path)), nil
+	}
 	start := filepath.ToSlash(rel)
 	if start == "" {
 		start = "."
@@ -698,10 +889,14 @@ func fsGrepCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		return actool.Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
 	var files []string
+	truncated := ""
 	if info.IsDir() {
-		_ = fs.WalkDir(root.FS(), start, func(p string, d fs.DirEntry, werr error) error {
+		walkErr := fs.WalkDir(root.FS(), start, func(p string, d fs.DirEntry, werr error) error {
 			if werr != nil {
 				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			if fsSecretTarget(p) {
 				if d.IsDir() {
@@ -724,19 +919,49 @@ func fsGrepCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 			if len(typeGlobs) > 0 && !fsMatchAnyGlob(typeGlobs, base) {
 				return nil
 			}
+			if len(files) >= fsGrepMaxFiles {
+				truncated = fmt.Sprintf("file limit %d", fsGrepMaxFiles)
+				return fs.SkipAll
+			}
 			files = append(files, p)
 			return nil
 		})
+		if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
+			if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
+				return actool.Errorf("Error: grep canceled"), nil
+			}
+			return actool.Errorf(fmt.Sprintf("Error searching %s: %v", arg.Path, walkErr)), nil
+		}
 	} else {
 		files = []string{start}
 	}
 	var results []fsGrepHit
+	scanned := int64(0)
 	for _, p := range files {
+		if ctx.Err() != nil {
+			return actool.Errorf("Error: grep canceled"), nil
+		}
 		if fsSecretTarget(p) {
 			continue
 		}
-		data, _, rerr := fsRootedFile(root, filepath.FromSlash(p))
-		if rerr != nil || fsIsBinary(data) {
+		remaining := fsGrepMaxScanBytes - scanned
+		if remaining <= 0 {
+			truncated = fmt.Sprintf("scan limit %d bytes", fsGrepMaxScanBytes)
+			break
+		}
+		limit := fsReadMaxFileBytes
+		if limit > remaining {
+			limit = remaining
+		}
+		data, _, fileTruncated, rerr := fsRootedFileLimit(root, filepath.FromSlash(p), limit)
+		if rerr != nil {
+			continue
+		}
+		scanned += int64(len(data))
+		if fileTruncated && truncated == "" {
+			truncated = fmt.Sprintf("scan limit %d bytes", fsGrepMaxScanBytes)
+		}
+		if fsIsBinary(data) {
 			continue
 		}
 		display := p
@@ -749,9 +974,16 @@ func fsGrepCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 		}
 		if hit := fsScanGrep(display, data, re, mode, showLines, arg.Multiline, before, after); hit != nil {
 			results = append(results, *hit)
+			if len(results) >= fsGrepMaxResults {
+				truncated = fmt.Sprintf("result limit %d", fsGrepMaxResults)
+				break
+			}
 		}
 	}
 	if len(results) == 0 {
+		if truncated != "" {
+			return actool.Text(fmt.Sprintf("No matches found (search stopped at %s; results are partial)", truncated)), nil
+		}
 		return actool.Text("No matches found"), nil
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].path < results[j].path })
@@ -793,6 +1025,10 @@ func fsGrepCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, t
 	if more > 0 {
 		out += fmt.Sprintf("... [%d more result(s) - page with offset=%d, or head_limit=0 for all] ...\n", more, arg.Offset+len(lines))
 	}
+	if truncated != "" {
+		out += fmt.Sprintf("... [grep stopped at %s; results are partial] ...\n", truncated)
+	}
+	out, _ = fsCapOutput(out, fsToolMaxOutputBytes)
 	return actool.Text(actool.Capture(tc, out)), nil
 }
 
