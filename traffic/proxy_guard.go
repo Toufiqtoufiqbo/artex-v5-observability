@@ -547,6 +547,11 @@ func validateRequestHead(head []byte) error {
 	if contentLengths > 0 && transferEncodings > 0 {
 		return fmt.Errorf("proxy guard: Content-Length with Transfer-Encoding")
 	}
+	if string(version) == "HTTP/1.0" && transferEncodings > 0 {
+		// A 1.0 parser may ignore Transfer-Encoding (Go does), while another
+		// reads a chunked body: the two would disagree about where the body ends.
+		return fmt.Errorf("proxy guard: Transfer-Encoding on an HTTP/1.0 request")
+	}
 	if string(method) == http.MethodConnect && (contentLengths > 0 || transferEncodings > 0) {
 		return fmt.Errorf("proxy guard: CONNECT with a message body")
 	}
@@ -668,6 +673,13 @@ func copyChunkedBody(dst io.Writer, src *bufio.Reader) error {
 					if colon <= 0 || !isHTTPToken(body[:colon]) {
 						return fmt.Errorf("proxy guard: malformed trailer line")
 					}
+					switch strings.ToLower(string(body[:colon])) {
+					case "content-length", "transfer-encoding", "host":
+						// Framing fields in a trailer are forbidden; a downstream
+						// parser that merges trailers into headers would otherwise
+						// see a second, conflicting framing decision.
+						return fmt.Errorf("proxy guard: forbidden trailer field %q", body[:colon])
+					}
 					for _, b := range body[colon+1:] {
 						if !isHTTPFieldValueByte(b) {
 							return fmt.Errorf("proxy guard: control byte in trailer")
@@ -762,17 +774,21 @@ func readGuardCRLFLine(br *bufio.Reader) ([]byte, error) {
 
 // readRequestHead reads one request head, terminated by a blank line, without
 // consuming anything past it. It fails closed on an unterminated or oversized
-// head.
+// head. Long header lines are read to the declared bound instead of being cut
+// off at the bufio buffer size.
 func readRequestHead(br *bufio.Reader) ([]byte, error) {
 	var head []byte
 	for {
 		line, err := br.ReadSlice('\n')
-		if err != nil {
-			return nil, err
-		}
 		head = append(head, line...)
 		if len(head) > proxyGuardMaxHead {
 			return nil, fmt.Errorf("request head exceeds %d bytes", proxyGuardMaxHead)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		if strings.TrimRight(string(line), "\r\n") == "" {
 			return head, nil

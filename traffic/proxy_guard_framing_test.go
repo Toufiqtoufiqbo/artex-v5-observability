@@ -136,6 +136,7 @@ func TestProxyGuardRejectsAmbiguousRequestFraming(t *testing.T) {
 		{"obsolete-line-folding", getHead + "X-Test: a\r\n b\r\n\r\n"},
 		{"whitespace-before-colon", "GET http://127.0.0.1/ HTTP/1.1\r\nHost : 127.0.0.1\r\n" + framingAuth + "\r\n"},
 		{"nul-in-header-value", getHead + "X-Test: a\x00b\r\n\r\n"},
+		{"http-1.0-with-transfer-encoding", "POST http://127.0.0.1/ HTTP/1.0\r\nHost: 127.0.0.1\r\n" + framingAuth + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 		{"connect-with-content-length", "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n" + framingAuth + "Content-Length: 0\r\n\r\n"},
 		{"connect-with-transfer-encoding", "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n" + framingAuth + "Transfer-Encoding: chunked\r\n\r\n"},
 		{"malformed-chunk-size", chunkedHead + "ZZ\r\n"},
@@ -144,6 +145,9 @@ func TestProxyGuardRejectsAmbiguousRequestFraming(t *testing.T) {
 		{"oversized-chunk-line", chunkedHead + strings.Repeat("a", proxyGuardMaxChunkLine+1) + "\r\n"},
 		{"folded-trailer", chunkedHead + "0\r\nX-Trailer: a\r\n b\r\n\r\n"},
 		{"malformed-trailer", chunkedHead + "0\r\nnot-a-header\r\n\r\n"},
+		{"trailer-content-length", chunkedHead + "0\r\nContent-Length: 5\r\n\r\n"},
+		{"trailer-transfer-encoding", chunkedHead + "0\r\nTransfer-Encoding: chunked\r\n\r\n"},
+		{"trailer-host", chunkedHead + "0\r\nHost: 127.0.0.1\r\n\r\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,6 +173,35 @@ func TestProxyGuardForwardsWellFormedChunkedBody(t *testing.T) {
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	body := "5;foo=bar\r\nhello\r\n0\r\nX-Trailer: yes\r\n\r\n"
 	_, _ = io.WriteString(conn, "POST http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n"+framingAuth+"Transfer-Encoding: chunked\r\n\r\n"+body)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := backend.requests(); got != 1 {
+		t.Fatalf("backend completed %d requests, want 1", got)
+	}
+}
+
+// TestProxyGuardForwardsLongHeaderLine pins the declared head bound: a single
+// header line larger than the bufio buffer (4 KiB) but well under
+// proxyGuardMaxHead must be forwarded, not dropped.
+func TestProxyGuardForwardsLongHeaderLine(t *testing.T) {
+	backend := startFramingBackend(t)
+	guard := newFramingGuard(t, backend.ln.Addr().String())
+
+	conn, err := net.DialTimeout("tcp", guard.Addr(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial guard: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	long := strings.Repeat("a", 8<<10)
+	_, _ = io.WriteString(conn, "GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n"+framingAuth+"X-Long: "+long+"\r\n\r\n")
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
