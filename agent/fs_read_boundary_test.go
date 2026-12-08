@@ -279,6 +279,12 @@ func TestReadBoundaryValidationSwapCannotEscape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate read: %v", err)
 	}
+	// Validate the write target too, before the swap: this is the TOCTOU
+	// window being tested (validation approves, the path then changes).
+	writeRoot, writeRel, legacy, err := fsWriteTarget(tc, "victim.txt")
+	if err != nil || legacy {
+		t.Fatalf("validate write: %v legacy=%v", err, legacy)
+	}
 	if err := os.Remove(insideFile); err != nil {
 		t.Fatal(err)
 	}
@@ -294,18 +300,14 @@ func TestReadBoundaryValidationSwapCannotEscape(t *testing.T) {
 		t.Fatalf("rooted read followed a swapped symlink: %q err=%v", data, err)
 	}
 
-	// Same swap for the write path: validation approves victim.txt, the file is
+	// Same swap for the write path: validation approved victim.txt, the file is
 	// then replaced by a symlink to an outside target.
-	rootDir, rel, legacy, err := fsWriteTarget(tc, "victim.txt")
-	if err != nil || legacy {
-		t.Fatalf("validate write: %v legacy=%v", err, legacy)
-	}
-	w, err := os.OpenRoot(rootDir)
+	w, err := os.OpenRoot(writeRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if _, err := fsRootedWrite(w, rel, []byte("PWNED")); err == nil {
+	if _, err := fsRootedWrite(w, writeRel, []byte("PWNED")); err == nil {
 		t.Fatalf("rooted write followed a swapped symlink")
 	}
 	if got, err := os.ReadFile(outsideFile); err != nil || string(got) != marker {
