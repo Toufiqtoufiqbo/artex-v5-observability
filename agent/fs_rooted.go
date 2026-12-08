@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1170,58 +1172,200 @@ var normGrepFileTypes = map[string][]string{
 // Rooted writes (Write/Edit/MultiEdit)
 // ---------------------------------------------------------------------------
 
+// fsUpdateOps is the narrow set of filesystem primitives used by the atomic
+// update path (temporary file, write, sync, chmod, close, rename, remove).
+// Tests replace individual fields to inject failures at exact stages;
+// production always uses the real rooted operations.
+var fsUpdateOps = struct {
+	openFile func(*os.Root, string, int, os.FileMode) (*os.File, error)
+	write    func(*os.File, []byte) (int, error)
+	sync     func(*os.File) error
+	chmod    func(*os.File, os.FileMode) error
+	close    func(*os.File) error
+	rename   func(*os.Root, string, string) error
+	remove   func(*os.Root, string) error
+}{
+	openFile: (*os.Root).OpenFile,
+	write:    (*os.File).Write,
+	sync:     (*os.File).Sync,
+	chmod:    (*os.File).Chmod,
+	close:    (*os.File).Close,
+	rename:   (*os.Root).Rename,
+	remove:   (*os.Root).Remove,
+}
+
+// fsTempPrefix marks ARTEX's transient update files. Names are random and
+// created exclusively inside the destination directory.
+const fsTempPrefix = ".artex-tmp-"
+
+// fsCreateUpdateTemp creates an exclusively named temporary file in dir
+// (root-relative). The unpredictable name means another process cannot
+// usefully pre-create or follow it.
+func fsCreateUpdateTemp(root *os.Root, dir string) (*os.File, string, error) {
+	for i := 0; i < 10; i++ {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, "", err
+		}
+		rel := filepath.Join(dir, fsTempPrefix+hex.EncodeToString(b[:]))
+		f, err := fsUpdateOps.openFile(root, rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, rel, nil
+		}
+		if !os.IsExist(err) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("cannot create a unique temporary file in %q", dir)
+}
+
+// fsVerifyDestForCommit narrows the commit race: the destination must still be
+// absent (new file) or still be the inspected inode (existing file). It cannot
+// eliminate a same-user race between this check and the rename; os.Root keeps
+// the whole operation inside the approved root regardless.
+func fsVerifyDestForCommit(root *os.Root, rel string, want os.FileInfo) error {
+	got, err := root.Lstat(rel)
+	if want == nil {
+		if err == nil {
+			return fmt.Errorf("destination appeared during the update; refusing to overwrite it")
+		}
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("destination changed during the update: %v", err)
+	}
+	if got.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("destination changed during the update; refusing to overwrite it")
+	}
+	fresh, serr := root.Stat(rel)
+	if serr != nil {
+		return fmt.Errorf("destination changed during the update: %v", serr)
+	}
+	if !os.SameFile(want, fresh) {
+		return fmt.Errorf("destination changed during the update; refusing to overwrite it")
+	}
+	return nil
+}
+
+// fsSyncDir makes the rename durable where the platform allows it. A Windows
+// directory handle cannot be flushed, so there the rename relies on NTFS
+// journaling; both failures are best effort and never fail the update.
+func fsSyncDir(root *os.Root, dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	d, err := root.Open(dir)
+	if err != nil {
+		return
+	}
+	defer d.Close()
+	_ = d.Sync()
+}
+
+// fsReplaceFile publishes data at rel (already effective and root-relative) by
+// writing a fully synchronized temporary file in the same directory and
+// renaming it over the destination. The destination is never truncated: a
+// failure at any stage leaves the original content in place. destInfo, when
+// non-nil, is the inspected destination; its permission bits are preserved and
+// it must still name the same file at commit time.
+func fsReplaceFile(root *os.Root, rel string, data []byte, destInfo os.FileInfo) (err error) {
+	dir := filepath.Dir(rel)
+	tmp, tmpRel, err := fsCreateUpdateTemp(root, dir)
+	if err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if published {
+			return
+		}
+		_ = fsUpdateOps.close(tmp)
+		if rerr := fsUpdateOps.remove(root, tmpRel); rerr != nil {
+			// The destination is intact; only an unpredictably named temp
+			// file may remain. Surface it instead of hiding it.
+			err = fmt.Errorf("%v (temporary file %q could not be removed: %v)", err, tmpRel, rerr)
+		}
+	}()
+	n, werr := fsUpdateOps.write(tmp, data)
+	if werr != nil {
+		return werr
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
+	}
+	if serr := fsUpdateOps.sync(tmp); serr != nil {
+		return serr
+	}
+	mode := os.FileMode(0o644)
+	if destInfo != nil {
+		mode = destInfo.Mode().Perm()
+	}
+	if cerr := fsUpdateOps.chmod(tmp, mode); cerr != nil {
+		return cerr
+	}
+	if cerr := fsUpdateOps.close(tmp); cerr != nil {
+		return cerr
+	}
+	if verr := fsVerifyDestForCommit(root, rel, destInfo); verr != nil {
+		return verr
+	}
+	if rerr := fsUpdateOps.rename(root, tmpRel, rel); rerr != nil {
+		return rerr
+	}
+	published = true
+	fsSyncDir(root, dir)
+	return nil
+}
+
+// fsRootedWrite writes data to rel inside root. The path is resolved to its
+// effective location first (an in-root symlink is updated at its target, not
+// replaced), the destination is inspected for hard links, and the content is
+// published through fsReplaceFile, so a failed write never destroys the
+// previous file.
 func fsRootedWrite(root *os.Root, rel string, data []byte) (existed bool, err error) {
+	effective, err := fsRootedEffectivePath(root, rel)
+	if err != nil {
+		return false, err
+	}
+	rel = effective
 	if dir := filepath.Dir(rel); dir != "" && dir != "." {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
 			return false, err
 		}
 	}
-	// Open without truncation first so a multiply-linked inode is detected
-	// before any byte is destroyed. If the file does not exist, create it
-	// exclusively; an exclusivity race falls back to the open-existing path.
-	f, err := root.OpenFile(rel, os.O_WRONLY, 0)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return false, err
+	var destInfo os.FileInfo
+	if li, lerr := root.Lstat(rel); lerr == nil {
+		if li.IsDir() {
+			return false, fmt.Errorf("is an existing directory, not a file")
 		}
-		f, err = root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			if !os.IsExist(err) {
-				return false, err
-			}
-			f, err = root.OpenFile(rel, os.O_WRONLY, 0)
-			if err != nil {
-				return false, err
-			}
+		f, oerr := root.Open(rel)
+		if oerr != nil {
+			return false, oerr
 		}
-	} else {
+		info, serr := f.Stat()
+		n, ok := hardLinkCountFile(f)
+		_ = f.Close()
+		if serr != nil {
+			return false, serr
+		}
+		if !ok {
+			return false, fmt.Errorf("cannot determine hard link count; refusing to write")
+		}
+		if n > 1 {
+			return false, fmt.Errorf("path is a hard link (link count %d); refusing to write through it", n)
+		}
+		destInfo = info
 		existed = true
+	} else if !os.IsNotExist(lerr) {
+		return false, lerr
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
+	if err := fsReplaceFile(root, rel, data, destInfo); err != nil {
 		return existed, err
 	}
-	if info.IsDir() {
-		return existed, fmt.Errorf("is an existing directory, not a file")
-	}
-	n, ok := hardLinkCountFile(f)
-	if !ok {
-		return existed, fmt.Errorf("cannot determine hard link count; refusing to write")
-	}
-	if n > 1 {
-		return existed, fmt.Errorf("path is a hard link (link count %d); refusing to write through it", n)
-	}
-	if err := f.Truncate(0); err != nil {
-		return existed, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return existed, err
-	}
-	if _, err := f.Write(data); err != nil {
-		return existed, err
-	}
-	return existed, f.Sync()
+	return existed, nil
 }
 
 // fsEditTarget resolves Edit/MultiEdit's target exclusively from the write
@@ -1239,31 +1383,55 @@ func fsEditTarget(tc *actool.ToolContext, requested string) (string, string, err
 // hard-link refusal happens on the same handle before any truncation, and both
 // the input file and the edited result are bounded: nothing is truncated or
 // written when either size check fails.
+// fsRootedReadModify performs Edit/MultiEdit's read-modify-write by rendering
+// the complete result in memory, checking both size limits, and publishing it
+// with fsReplaceFile - an exclusively created temporary file, synced, then
+// renamed over the destination. The original file is read from an already-open
+// handle; it is never truncated, and a failure at any stage leaves it intact.
+// An in-root symlink target is updated at its target. Both the input file and
+// the edited result are bounded.
 func fsRootedReadModify(root *os.Root, rel string, modify func([]byte) ([]byte, error)) error {
-	f, err := root.OpenFile(rel, os.O_RDWR, 0)
+	// Resolve an in-root symlink to its target, matching fsRootedWrite.
+	effective, err := fsRootedEffectivePath(root, rel)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	rel = effective
+	f, err := root.Open(rel)
+	if err != nil {
+		return err
+	}
 	info, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return err
 	}
 	if info.IsDir() {
+		_ = f.Close()
 		return fmt.Errorf("is a directory")
 	}
 	n, ok := hardLinkCountFile(f)
 	if !ok {
+		_ = f.Close()
 		return fmt.Errorf("cannot determine hard link count; refusing to edit")
 	}
 	if n > 1 {
+		_ = f.Close()
 		return fmt.Errorf("path is a hard link (link count %d); refusing to edit through it", n)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, fsEditMaxFileBytes+1))
 	if err != nil {
+		_ = f.Close()
 		return err
 	}
 	if int64(len(data)) > fsEditMaxFileBytes {
+		_ = f.Close()
+		return fmt.Errorf("original file exceeds the %d-byte edit limit; refusing to edit", fsEditMaxFileBytes)
+	}
+	if cerr := f.Close(); cerr != nil {
+		return cerr
+	}
+	if int64(len(data)) > fsEditMaxFileBytes { // defensive; checked above
 		return fmt.Errorf("original file exceeds the %d-byte edit limit; refusing to edit", fsEditMaxFileBytes)
 	}
 	updated, err := modify(data)
@@ -1273,16 +1441,16 @@ func fsRootedReadModify(root *os.Root, rel string, modify func([]byte) ([]byte, 
 	if int64(len(updated)) > fsEditMaxFileBytes {
 		return fmt.Errorf("resulting content would exceed the %d-byte edit limit; refusing to edit", fsEditMaxFileBytes)
 	}
-	if err := f.Truncate(0); err != nil {
-		return err
+	// Destination type re-check: it must still be an ordinary in-root file.
+	if li, lerr := root.Lstat(rel); lerr != nil {
+		return lerr
+	} else if li.IsDir() {
+		return fmt.Errorf("is a directory")
+	} else if li.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("destination changed during the update; refusing to overwrite it")
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if _, err := f.Write(updated); err != nil {
-		return err
-	}
-	return f.Sync()
+	// The content checks have passed; publish atomically without truncation.
+	return fsReplaceFile(root, rel, updated, info)
 }
 
 func fsWriteCall(_ context.Context, in json.RawMessage, tc *actool.ToolContext, _ *fsRootedTool) (actool.Result, error) {

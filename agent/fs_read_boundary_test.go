@@ -429,10 +429,12 @@ func TestReadBoundaryWriteAndEditStayInWorkingDir(t *testing.T) {
 	}
 }
 
-// TestReadBoundaryEditReadModifyWriteUsesOneHandle deterministically swaps the
-// path between Edit's read and write. The single O_RDWR handle must keep
-// writing to the inode it read, so the replacement file stays intact and the
-// edit can only be lost, not applied to an unrelated in-root file.
+// TestReadBoundaryEditReadModifyWriteUsesOneHandle (Phase 2.2.4: atomic
+// replacement variant) deterministically swaps the path between Edit's read
+// and write. The complete result is rendered in memory; at commit time the
+// destination must still be the inspected inode. A swap can at worst lose the
+// edit; it can neither corrupt an unrelated file nor write to a renamed
+// original after another file has taken its name.
 func TestReadBoundaryEditReadModifyWriteUsesOneHandle(t *testing.T) {
 	root := t.TempDir()
 	victim := filepath.Join(root, "victim.txt")
@@ -477,13 +479,13 @@ func TestReadBoundaryEditReadModifyWriteUsesOneHandle(t *testing.T) {
 		}
 		return []byte("EDITED-CONTENT"), nil
 	})
-	if err != nil {
-		t.Fatalf("read-modify-write: %v", err)
+	if err == nil {
+		t.Fatalf("read-modify-write accepted a swapped destination")
 	}
 	if got, err := os.ReadFile(victim); err != nil || string(got) != "OTHER-CONTENT" {
 		t.Fatalf("replacement file was overwritten: %q err=%v", got, err)
 	}
-	if got, err := os.ReadFile(moved); err != nil || string(got) != "EDITED-CONTENT" {
-		t.Fatalf("edited inode not updated: %q err=%v", got, err)
+	if got, err := os.ReadFile(moved); err != nil || string(got) != "VICTIM-CONTENT" {
+		t.Fatalf("original inode changed despite the swap: %q err=%v", got, err)
 	}
 }
