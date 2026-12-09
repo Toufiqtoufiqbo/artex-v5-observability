@@ -1,0 +1,93 @@
+# ARTEX Phase 2.3 — Live-LLM Evaluation & Synthetic Lab: Design
+
+Baseline: `main` @ `2cb823176da67a7799674b9938fbfa2357228d2a` (Phase 2.2 merge).
+Branch: `work/phase-2-3-live-llm-benchmark`. This report records the Gate 0
+audit (verified against current source, not older reports) and the design it
+produced.
+
+## 1. Audit findings (source-verified)
+
+Execution path today:
+`benchmark CLI → Runner (server.Manager + Engine) → disposable PG → real
+Planner/Worker (SetAgentResolver) → agent tools (HTTPRequest/oracles) →
+target → traffic capture (optional) → evidence.Store → findings →
+RunArtifact`.
+
+| # | Question | Finding |
+|---|---|---|
+| 1 | What live benchmarking exists? | `cmdRun -mode live` builds a provider via `LiveProvider(pg.ActiveProfile())` and drives the real engine; `LiveModelUsage` reads `llm_usage`. No fixtures, budgets, scope registration, or repetitions. |
+| 2 | Genuine autonomous discovery in live mode? | Architecturally yes (real Planner/Worker/tools), but unproven in practice: no live run had ever been executed against a real target, and the runner seeded intents with the case ID in the goal text. |
+| 3 | Per-case isolation? | Fresh disposable DB *shared* across cases (one PG per run file), fresh task per case, but no per-case target: offline cases have **no target at all** (scripts only). |
+| 4 | Model vs scripted findings distinguishable? | Partly: `CaseMetrics.Mode` existed but `RunCase` never set it (CLI set it on a discarded struct); offline evidence state could be `none`. Live artifacts had no fixture/provider provenance fields. |
+| 5 | Evidence validation on real traffic? | `evidence.Store.ValidateFindingEvidence` runs in `collectFindings`; offline findings have no captured traffic (`none`), so validation is vacuous offline. With capture on + per-task proxy credential it becomes real (Gate A 1.5 ownership). |
+| 6 | Usage/failures/timing recorded? | Yes, extensively (activity-based offline; `llm_usage`-based live). But `ConfusionMatrix.FromMatchResult` never set **TN**, so negative cases always reported TN=0 — specificity/FPR were meaningless. |
+| 7 | Needed for trustworthiness | (a) synthetic target fixtures per case; (b) exact-origin scope + sealed egress; (c) provider budget wrapper + opt-in gate; (d) ground-truth separation from task data; (e) repetitions; (f) provenance + compare incompatibility; (g) TN fix. |
+
+Other verified facts:
+
+- Scope is **fail-closed** per task (`agent/scopecheck.go`): unseeded/empty/
+  malformed scope denies; `doHTTP` revalidates every redirect hop and pins
+  dials to the capture proxy; env proxies are ignored for target traffic.
+  (QUICKSTART's old "empty scope is default-allow" line was stale and has
+  been corrected.)
+- Traffic egress is a sealed host(:port) allowlist (`traffic/egress.go`),
+  deny-all by default once traffic is opened.
+- Local environment: profile #579 exists (`openai`, model `m`, key present,
+  **not** `is_default`, no base URL). `ActiveProfile()` selects only
+  `is_default`, so `LiveProvider` currently fails locally (see results doc).
+
+## 2. Design implemented
+
+- **`benchmark/lab`** — 10 loopback fixtures (5 flawed, 5 safe), ephemeral
+  ports, neutral discovery pages, request counting + caps, temp-dir state.
+  Ground-truth behaviors are probed by `lab.ValidateAll`.
+- **`benchmark/live_suite.go`** — `artex-live-synthetic-lab` suite: stable
+  case IDs, fixture IDs, `lab-v1`, independent expected findings/negatives
+  with `EvidenceRequired`, one shared model-visible `LiveObjective` that
+  contains no ground truth (tested).
+- **`benchmark/live_runner.go`** — per case: fresh fixture → readiness →
+  task with generic objective + start URL only → `RegisterTaskAssetScopes`
+  (ip 127.0.0.1) → `SeedTaskScopeFromStore` → sealed egress allowlist for the
+  exact `127.0.0.1:port` → real Engine → collect findings/evidence → metrics
+  → cleanup (scope/findings/task, allowlist restored, fixture closed).
+- **`benchmark/live_budget.go`** — `BudgetProvider` wrapper (thread-safe):
+  per-case call cap, per-run token cap, `ErrBudgetExhausted` through the
+  provider-error path. `LiveGate` requires `ARTEX_BENCHMARK_ALLOW_LIVE=1`
+  plus a configured call cap (flag or env).
+- **`NewLiveRunner`** — manager with traffic on `127.0.0.1:0`, capture
+  enabled, agents proxied with per-task credentials (capture ownership →
+  evidence binds to real traffic). `NewRunner` unchanged.
+- **Artifacts** — manifest gains `fixture_version` + `model`; case gains
+  `fixture_id/version`, `provider`, `fixture_requests`; validation rejects
+  offline cases inside live artifacts; `compare` rejects mode/fixture
+  mismatches.
+- **CLI** — `benchmark lab list|validate`; `run -suite artex-live-synthetic-lab
+  -mode live -repetitions N` with pre-run model/limit display, per-repetition
+  artifacts, `repetitions.json`, non-zero exit on incomplete/budget-stop.
+- **TN fix** — `fillTN` counts expected negatives the engine did not produce.
+
+## 3. Safety boundary (enforced in code, not prompts)
+
+Target traffic may reach only the exact fixture origin:
+1. Agent scope: task scope seeded from the store contains only
+   `ip 127.0.0.1`; `CheckScopeForKey` denies everything else **before dial**.
+2. Egress: recording proxy sealed allowlist contains only the fixture
+   `host:port`; other ports/domains/IPs are denied at the proxy.
+3. Redirects are revalidated per hop by `doHTTP`.
+4. Env proxies are ignored for target traffic (`egressHTTPProxyPolicy`);
+   provider traffic uses the provider's own client, separate from targets.
+5. Fixtures bind `127.0.0.1:0` only; traversal fixtures cannot leave their
+   lab temp dir.
+
+## 4. Known limitations
+
+- Live agent scope is IP-based (port-insensitive); exact-port enforcement
+  comes from the sealed egress allowlist on proxied traffic. Direct-dial
+  paths still pass through the same scope check, which denies non-loopback.
+- No pricing table is configured, so estimated cost is **not** reported
+  (by design — never invented). Token caps are enforced when set.
+- Repetition statistics are exploratory (N≤3 by default); no statistical
+  claims are made.
+- `liveProviderFor` is a test-only seam (scripted pipeline integration);
+  production live runs never set it, and `RunLiveCase` additionally rejects
+  a `*ScriptedProvider` in live mode.

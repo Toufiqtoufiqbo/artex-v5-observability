@@ -40,6 +40,22 @@ go run ./cmd/artex benchmark run -suite artex-v5-planning-v922 -mode offline -ou
 ```
 Expected (IX.2.4 proof): offline 7/7 TP=4 FP=0; planning 8/8, inflation=0.
 
+### Synthetic lab (Phase 2.3)
+The live suite runs the real Planner/Worker against isolated loopback-only
+synthetic fixtures (benchmark/lab). No target traffic may leave 127.0.0.1:
+```powershell
+go run ./cmd/artex benchmark lab list
+go run ./cmd/artex benchmark lab validate
+# Live mode is opt-in and budget-capped; it refuses to start without both:
+$env:ARTEX_BENCHMARK_ALLOW_LIVE = '1'
+$env:ARTEX_PG_DSN = 'postgres://artex@localhost:55432/artex_phase_2_1?sslmode=disable'
+go run ./cmd/artex benchmark run -suite artex-live-synthetic-lab -mode live -repetitions 3 -max-provider-calls 25 -max-total-tokens 200000 -out benchmark-artifacts/live-1
+```
+Live runs require a default `llm_profiles` provider, print the model identity
+and limits before starting, stop on budget exhaustion, and write one artifact
+per repetition plus `repetitions.json`. See
+`reports/PHASE_2_3_LIVE_BENCHMARK_RESULTS.md` for current status.
+
 ## 6. Diagnostics
 ```powershell
 go run ./cmd/artex diagnostics summary
@@ -51,7 +67,7 @@ HTTP (with the existing auth) additionally exposes:
 
 ## 7. Safety
 - Use only against systems you own or have written authorization to test.
-- Scope is enforced by `agent/scopecheck.go` + dial accounting; empty scope is default-allow (known gap — set explicit scope).
+- Scope is enforced by `agent/scopecheck.go` + dial accounting; it is fail-closed (unseeded or empty scope denies every request — set an explicit scope).
 - No API keys, prompts, cookies or DSNs are written to telemetry events; see `docs/CONFIG_AND_PRIVACY.md`.
 
 ## 8. Where the proof lives

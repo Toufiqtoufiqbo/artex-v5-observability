@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,6 +58,36 @@ func NewRunner(dir string) (*Runner, error) {
 
 func (r *Runner) SetProvider(p llm.Provider) { r.provider = p }
 
+// NewLiveRunner builds a Runner whose manager runs the recording proxy on an
+// ephemeral loopback port with capture enabled, and whose agents route target
+// traffic through it with a per-task capture credential. Production live runs
+// use it; NewRunner (capture off) is unchanged for offline suites.
+func NewLiveRunner(dir string) (*Runner, error) {
+	mgr, err := server.NewManager(dir, "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("open manager: %w", err)
+	}
+	if err := mgr.SetTrafficEnabled(true); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("enable traffic capture: %w", err)
+	}
+	pg := mgr.PG()
+	r := &Runner{mgr: mgr, pg: pg, engine: server.NewEngine(mgr), evidence: evidence.New(pg, nil, filepath.Join(dir, "evidence")), dir: dir}
+	r.engine.SetAgentResolver(func(t *server.Task) (*agent.Planner, *agent.Worker) {
+		p := agent.NewPlanner(r.provider, "live", dir, nil, 0, 0)
+		w := agent.NewWorker(r.provider, "live", dir, nil, 0, 0)
+		taskIDNum, _ := strconv.ParseInt(t.ID, 10, 64)
+		proxyAuth := mgr.ProxyAuthAddrForTask(taskIDNum)
+		p.SetProxy(mgr.ProxyAddr(), proxyAuth, mgr.ProxyCACert())
+		w.SetProxy(mgr.ProxyAddr(), proxyAuth, mgr.ProxyCACert())
+		p.SetFindingRecorder(r.evidence)
+		w.SetFindingRecorder(r.evidence)
+		return p, w
+	})
+	r.engine.SetReadiness(func() bool { return true })
+	return r, nil
+}
+
 func (r *Runner) Close() error { return r.mgr.Close() }
 
 // LiveProvider builds the live-mode provider from the active llm_profiles
@@ -72,6 +103,29 @@ func LiveProvider(pg *db.DB) (llm.Provider, string, string, error) {
 		return nil, "", "", err
 	}
 	return prov, prof.Name, prof.Model, nil
+}
+
+// fillTN counts true negatives: expected-negative findings the engine did
+// NOT produce. FromMatchResult leaves TN zero, so negative cases would
+// otherwise always report TN=0.
+func fillTN(c *Case, res *CaseMetrics) {
+	if len(c.ExpectedNegativeFindings) == 0 {
+		return
+	}
+	tn := 0
+	for _, nf := range c.ExpectedNegativeFindings {
+		produced := false
+		for _, a := range res.ActualFindings {
+			if nf.matches(a) {
+				produced = true
+				break
+			}
+		}
+		if !produced {
+			tn++
+		}
+	}
+	res.CM.TN = tn
 }
 
 func intentTerminal(state string) bool {
@@ -147,6 +201,7 @@ func (r *Runner) RunCase(ctx context.Context, c *Case) (CaseMetrics, error) {
 	mr := MatchFindings(c.ExpectedFindings, res.ActualFindings)
 	res.MatchResult = mr
 	res.CM.FromMatchResult(mr)
+	fillTN(c, &res)
 	res.Metrics = ComputeMetrics(res.CM, mr, res.ActualFindings, len(c.ExpectedFindings))
 	dedupAfter := db.FindingDedupStats()
 	res.Dedup = DedupMetrics{

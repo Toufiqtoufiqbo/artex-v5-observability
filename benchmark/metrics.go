@@ -147,63 +147,70 @@ func computeTimingStats(durations []time.Duration) TimingStats {
 // Timings is the §E1 timing breakdown. Sources are existing ARTEX telemetry
 // (activity timestamps + llm_usage latencies); observations are never injected.
 type Timings struct {
-	TotalTaskDuration     TimingStats `json:"total_task_duration"`
-	PlannerModelTime      TimingStats `json:"planner_model_time"`
-	WorkerModelTime       TimingStats `json:"worker_model_time"`
-	ToolExecutionTime     TimingStats `json:"tool_execution_time"`
+	TotalTaskDuration      TimingStats `json:"total_task_duration"`
+	PlannerModelTime       TimingStats `json:"planner_model_time"`
+	WorkerModelTime        TimingStats `json:"worker_model_time"`
+	ToolExecutionTime      TimingStats `json:"tool_execution_time"`
 	EvidenceValidationTime TimingStats `json:"evidence_validation_time"`
 	FindingValidationTime  TimingStats `json:"finding_validation_time"`
 }
 
 // ModelUsage is the §E2/§E3 consumption/cost view.
 type ModelUsage struct {
-	Calls             int            `json:"calls"`
-	CallsPerLane      map[string]int `json:"calls_per_lane,omitempty"`
-	InputTokens       int            `json:"input_tokens"`
-	OutputTokens      int            `json:"output_tokens"`
-	TotalTokens       int            `json:"total_tokens"`
-	CacheReadTokens   int            `json:"cache_read_tokens"`
-	CacheWriteTokens  int            `json:"cache_write_tokens"`
-	ProviderErrors    int            `json:"provider_errors"`
-	Model             string         `json:"model,omitempty"`
-	Profile           string         `json:"profile_name,omitempty"`
-	UsageMetadataAvailable bool      `json:"usage_metadata_available"`
+	Calls                  int            `json:"calls"`
+	CallsPerLane           map[string]int `json:"calls_per_lane,omitempty"`
+	InputTokens            int            `json:"input_tokens"`
+	OutputTokens           int            `json:"output_tokens"`
+	TotalTokens            int            `json:"total_tokens"`
+	CacheReadTokens        int            `json:"cache_read_tokens"`
+	CacheWriteTokens       int            `json:"cache_write_tokens"`
+	ProviderErrors         int            `json:"provider_errors"`
+	Model                  string         `json:"model,omitempty"`
+	Profile                string         `json:"profile_name,omitempty"`
+	UsageMetadataAvailable bool           `json:"usage_metadata_available"`
 }
 
 // Reliability is the §E4 reliability view.
 type Reliability struct {
-	TasksCompleted               int      `json:"tasks_completed"`
-	TasksFailed                  int      `json:"tasks_failed"`
-	TasksTimedOut                int      `json:"tasks_timed_out"`
-	TasksCancelled               int      `json:"tasks_cancelled"`
-	IncompleteResults            int      `json:"incomplete_results"`
-	IncompleteCases              []string `json:"incomplete_cases,omitempty"`
-	ToolInvocations              int      `json:"tool_invocations"`
-	ToolFailures                 int      `json:"tool_failures"`
-	EvidenceValidationFailures   int      `json:"evidence_validation_failures"`
-	Errors                       []string `json:"errors,omitempty"`
+	TasksCompleted             int      `json:"tasks_completed"`
+	TasksFailed                int      `json:"tasks_failed"`
+	TasksTimedOut              int      `json:"tasks_timed_out"`
+	TasksCancelled             int      `json:"tasks_cancelled"`
+	IncompleteResults          int      `json:"incomplete_results"`
+	IncompleteCases            []string `json:"incomplete_cases,omitempty"`
+	ToolInvocations            int      `json:"tool_invocations"`
+	ToolFailures               int      `json:"tool_failures"`
+	EvidenceValidationFailures int      `json:"evidence_validation_failures"`
+	Errors                     []string `json:"errors,omitempty"`
 }
 
 // CaseMetrics is per-case metrics + status + timing + usage (§C4, §D3).
 type CaseMetrics struct {
-	CaseID                    string         `json:"case_id"`
-	TaskID                    string         `json:"task_id,omitempty"`
-	Mode                      string         `json:"mode,omitempty"`
-	Status                    string         `json:"status"` // completed | timed_out | cancelled | execution_error | incomplete
-	CM                        ConfusionMatrix `json:"cm"`
-	Metrics                   Metrics        `json:"metrics"`
-	MatchResult               MatchResult    `json:"match_result"`
-	ActualFindings            []ActualFinding `json:"actual_findings"`
-	ToolInvocations           int            `json:"tool_invocations"`
-	ToolFailures              int            `json:"tool_failures"`
-	EvidenceValidationFailures int           `json:"evidence_validation_failures"`
-	Errors                    []string       `json:"errors,omitempty"`
-	Timings                   Timings        `json:"timings"`
-	ModelUsage                ModelUsage     `json:"model_usage"`
+	CaseID                     string          `json:"case_id"`
+	TaskID                     string          `json:"task_id,omitempty"`
+	Mode                       string          `json:"mode,omitempty"`
+	Status                     string          `json:"status"` // completed | timed_out | cancelled | execution_error | incomplete
+	CM                         ConfusionMatrix `json:"cm"`
+	Metrics                    Metrics         `json:"metrics"`
+	MatchResult                MatchResult     `json:"match_result"`
+	ActualFindings             []ActualFinding `json:"actual_findings"`
+	ToolInvocations            int             `json:"tool_invocations"`
+	ToolFailures               int             `json:"tool_failures"`
+	EvidenceValidationFailures int             `json:"evidence_validation_failures"`
+	Errors                     []string        `json:"errors,omitempty"`
+	Timings                    Timings         `json:"timings"`
+	ModelUsage                 ModelUsage      `json:"model_usage"`
 	// Dedup makes duplicate-handling outcomes visible separately from detection
 	// metrics (IX.2.1 §F2). A lower raw finding count is never reported as an
 	// accuracy improvement on its own.
-	Dedup                     DedupMetrics   `json:"dedup"`
+	Dedup DedupMetrics `json:"dedup"`
+
+	// Live-lab provenance (Phase 2.3): which fixture served this case, the
+	// provider identity that drove it, and how many fixture requests it made.
+	FixtureID       string `json:"fixture_id,omitempty"`
+	FixtureVersion  string `json:"fixture_version,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	FixtureRequests int64  `json:"fixture_requests,omitempty"`
 }
 
 // DedupMetrics is the per-case delta of the finding dedup lifecycle counters.
@@ -218,16 +225,16 @@ type DedupMetrics struct {
 
 // SuiteMetrics is the §D3 suite-level metrics view.
 type SuiteMetrics struct {
-	SuiteID           string        `json:"suite_id"`
-	Mode              string        `json:"mode"`
-	Version           string        `json:"version"`
-	Cases             []CaseMetrics `json:"cases"`
-	Micro             Metrics       `json:"micro"`
-	Macro             MacroMetrics  `json:"macro"`
-	Reliability       Reliability   `json:"reliability"`
-	ModelUsage        ModelUsage    `json:"model_usage"`
-	Timings           Timings       `json:"timings"`
-	CaseCompletionCount int         `json:"case_completion_count"`
+	SuiteID             string        `json:"suite_id"`
+	Mode                string        `json:"mode"`
+	Version             string        `json:"version"`
+	Cases               []CaseMetrics `json:"cases"`
+	Micro               Metrics       `json:"micro"`
+	Macro               MacroMetrics  `json:"macro"`
+	Reliability         Reliability   `json:"reliability"`
+	ModelUsage          ModelUsage    `json:"model_usage"`
+	Timings             Timings       `json:"timings"`
+	CaseCompletionCount int           `json:"case_completion_count"`
 }
 
 type MacroMetrics struct {
@@ -252,12 +259,18 @@ func ComputeSuiteMetrics(suite *Suite, results []CaseMetrics, mode string) Suite
 	var totalDur, planDur, workDur, toolDur, evDur, findDur []time.Duration
 	var inputTokens, outputTokens, cacheRead, cacheWrite, calls, providerErrors int
 	for _, c := range results {
-		tot.TP += c.CM.TP; tot.FP += c.CM.FP; tot.TN += c.CM.TN; tot.FN += c.CM.FN
+		tot.TP += c.CM.TP
+		tot.FP += c.CM.FP
+		tot.TN += c.CM.TN
+		tot.FN += c.CM.FN
 		if c.Status == "completed" {
 			completed++
 		}
 		m := c.Metrics
-		prec += m.Precision; rec += m.Recall; f1 += m.F1; spec += m.Specificity
+		prec += m.Precision
+		rec += m.Recall
+		f1 += m.F1
+		spec += m.Specificity
 		matches = append(matches, c.MatchResult.Matched...)
 		actuals = append(actuals, c.ActualFindings...)
 		totalDur = append(totalDur, c.Timings.TotalTaskDuration.Samples...)
@@ -303,10 +316,10 @@ func ComputeSuiteMetrics(suite *Suite, results []CaseMetrics, mode string) Suite
 		CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite, ProviderErrors: providerErrors,
 		UsageMetadataAvailable: calls > 0}
 	out.Timings = Timings{
-		TotalTaskDuration:     computeTimingStats(totalDur),
-		PlannerModelTime:      computeTimingStats(planDur),
-		WorkerModelTime:       computeTimingStats(workDur),
-		ToolExecutionTime:     computeTimingStats(toolDur),
+		TotalTaskDuration:      computeTimingStats(totalDur),
+		PlannerModelTime:       computeTimingStats(planDur),
+		WorkerModelTime:        computeTimingStats(workDur),
+		ToolExecutionTime:      computeTimingStats(toolDur),
 		EvidenceValidationTime: computeTimingStats(evDur),
 		FindingValidationTime:  computeTimingStats(findDur),
 	}

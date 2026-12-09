@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/benchmark/lab"
 	"github.com/Autumn-27/artex/server"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -26,10 +27,18 @@ import (
 const usageText = `Usage:
   artex benchmark list [-suite ID]
   artex benchmark validate [-all] [-suite ID] [-case ID]
+  artex benchmark lab list
+  artex benchmark lab validate
   artex benchmark run -suite ID [-mode offline|live] [-dsn DSN] [-out DIR] [-seed N]
+      [-repetitions N] [-max-provider-calls N] [-max-total-tokens N]
   artex benchmark compare -runs A,B [-out FILE] [-verbose]
   artex benchmark report -run FILE [-out FILE] [-summary]
   artex benchmark oracles -suite FILE [-out DIR] [-timeout 30s] [-dry-run] [-json]
+
+Live runs (suite artex-live-synthetic-lab, -mode live) require
+ARTEX_BENCHMARK_ALLOW_LIVE=1 and a configured provider-call cap
+(-max-provider-calls or ARTEX_BENCHMARK_MAX_PROVIDER_CALLS; optional total
+token cap via -max-total-tokens / ARTEX_BENCHMARK_MAX_TOTAL_TOKENS).
 
 All commands are read-only except run/report/oracles writing to artifact directories.`
 
@@ -44,6 +53,8 @@ func Run(args []string) int {
 		return cmdList(args[1:])
 	case "validate":
 		return cmdValidate(args[1:])
+	case "lab":
+		return cmdLab(args[1:])
 	case "run":
 		return cmdRun(args[1:])
 	case "compare":
@@ -99,6 +110,12 @@ func cmdList(args []string) int {
 			fmt.Printf("  case=%s category=%s\n", c.ID, c.Category)
 		}
 	}
+	if ls := LiveSyntheticSuite(); fv(vals, "suite") == "" || fv(vals, "suite") == ls.SuiteID {
+		fmt.Printf("suite=%s version=%s cases=%d runner=live-lab fixtures=%s\n", ls.SuiteID, ls.SuiteVersion, len(ls.Cases), lab.Version)
+		for _, c := range ls.Cases {
+			fmt.Printf("  case=%s category=%s fixture=%s\n", c.ID, c.Category, c.FixtureID)
+		}
+	}
 	return 0
 }
 
@@ -134,6 +151,9 @@ func cmdValidate(args []string) int {
 		}
 		errs = append(errs, s.Validate()...)
 	}
+	if ls := LiveSyntheticSuite(); fv(vals, "suite") == "" || fv(vals, "suite") == ls.SuiteID {
+		errs = append(errs, ls.Validate()...)
+	}
 	if verbose && len(errs) == 0 {
 		fmt.Printf("OK (validated %d cases in suite %s)\n", len(DefaultSuites[0].Cases), DefaultSuites[0].SuiteID)
 	}
@@ -147,15 +167,59 @@ func cmdValidate(args []string) int {
 	return 0
 }
 
+func cmdLab(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: artex benchmark lab list|validate")
+		return 2
+	}
+	switch args[0] {
+	case "list":
+		fmt.Printf("lab version=%s fixtures=%d\n", lab.Version, len(lab.IDs()))
+		for _, id := range lab.IDs() {
+			fmt.Printf("  fixture=%s description=%q\n", id, lab.Description(id))
+		}
+		return 0
+	case "validate":
+		out, err := lab.ValidateAll(context.Background())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "lab validate: %v\n", err)
+			return 2
+		}
+		failed := 0
+		for _, id := range lab.IDs() {
+			status := "ok"
+			if !out[id] {
+				status = "FAIL"
+				failed++
+			}
+			fmt.Printf("  fixture=%-22s %s\n", id, status)
+		}
+		if failed > 0 {
+			fmt.Fprintf(os.Stderr, "lab validate: %d fixture(s) failed their ground-truth probe\n", failed)
+			return 1
+		}
+		fmt.Printf("OK (%d fixtures validated)\n", len(out))
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown lab command: %s\n", args[0])
+		return 2
+	}
+}
+
 func cmdRun(args []string) int {
 	_, vals, err := parseFlags("run", args, map[string]string{
 		"suite": "artex-v5-offline-baseline", "mode": "offline", "dsn": "", "out": "", "seed": "",
+		"repetitions": "1", "max-provider-calls": "0", "max-total-tokens": "0",
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "usage error: %v\n%s\n", err, usageText)
 		return 2
 	}
 	mode := fv(vals, "mode")
+	if ls := LiveSuiteByID(fv(vals, "suite")); ls != nil {
+		return cmdRunLive(ls, mode, fv(vals, "dsn"), fv(vals, "out"), fv(vals, "seed"),
+			atoiOr(fv(vals, "repetitions"), 1), atoiOr(fv(vals, "max-provider-calls"), 0), atoiOr(fv(vals, "max-total-tokens"), 0))
+	}
 	if ps := PlanningSuiteByID(fv(vals, "suite")); ps != nil {
 		return cmdRunPlanning(ps, mode, fv(vals, "dsn"), fv(vals, "out"), fv(vals, "seed"))
 	}
@@ -224,6 +288,7 @@ func cmdRun(args []string) int {
 		}
 		runner.SetProvider(prov)
 		res, rerr := runner.RunCase(ctx, c)
+		res.Mode = mode
 		if mode == "live" {
 			res.ModelUsage = LiveModelUsage(runner.pg, res.TaskID)
 			res.ModelUsage.Profile = prof
@@ -503,4 +568,213 @@ func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 	}
 	fmt.Println("status: OK — all measured planning cases satisfied ground truth")
 	return 0
+}
+
+// cmdRunLive executes the synthetic-lab suite against a real configured
+// provider. It refuses to start without an explicit opt-in and a configured
+// budget, prints the active model identity (never secrets) and limits first,
+// stops on budget exhaustion, and writes one artifact per repetition plus a
+// per-case consistency summary.
+func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, flagMaxCalls, flagMaxTokens int) int {
+	if mode != "live" {
+		fmt.Fprintf(os.Stderr, "live suite %s requires -mode live (got %q); offline scripted runs are never labeled live\n", suite.SuiteID, mode)
+		return 2
+	}
+	if repetitions <= 0 {
+		repetitions = 1
+	}
+	maxCalls, maxTokens, gerr := LiveGate(envGet, flagMaxCalls, flagMaxTokens)
+	if gerr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", gerr)
+		return 2
+	}
+	if errs := suite.Validate(); len(errs) > 0 {
+		for _, e := range errs {
+			fmt.Fprintf(os.Stderr, "validation: %s\n", e)
+		}
+		return 2
+	}
+	if dsn == "" {
+		dsn = os.Getenv("ARTEX_PG_DSN")
+	}
+	if dsn == "" {
+		fmt.Fprintln(os.Stderr, "no DSN: pass -dsn or set ARTEX_PG_DSN (must be a disposable benchmark DB)")
+		return 2
+	}
+	outDir0 := outDir
+	if outDir0 == "" {
+		outDir0 = filepath.Join("benchmark-artifacts", NewRunID("live"))
+	}
+	if err := os.MkdirAll(outDir0, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "artifact dir: %v\n", err)
+		return 2
+	}
+	seed := time.Now().UnixNano()
+	if seedRaw != "" {
+		if v, err := strconv.ParseInt(seedRaw, 10, 64); err == nil {
+			seed = v
+		}
+	}
+	_ = os.Setenv("ARTEX_PG_DSN", dsn)
+	_, configFP, redactions := EnvironmentSnapshot()
+	gitHead := gitOutput("rev-parse", "HEAD")
+	worktreeFingerprint := gitOutput("status", "--short")
+
+	runner, err := NewLiveRunner(outDir0)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "live runner: %v\n", err)
+		return 2
+	}
+	defer runner.Close()
+
+	prov, profName, model, lerr := LiveProvider(runner.pg)
+	if lerr != nil || prov == nil {
+		fmt.Fprintf(os.Stderr, "live provider unavailable: %v\nNo default llm_profile is configured; live execution remains pending (offline suites are unaffected).\n", lerr)
+		return 2
+	}
+	runner.SetProvider(prov)
+
+	tokenNote := "not enforced"
+	if maxTokens > 0 {
+		tokenNote = strconv.Itoa(maxTokens)
+	}
+	fmt.Printf("LIVE benchmark starting\n")
+	fmt.Printf("  suite=%s mode=live fixtures=%s repetitions=%d cases=%d\n", suite.SuiteID, lab.Version, repetitions, len(suite.Cases))
+	fmt.Printf("  provider profile=%s model=%s (secret never printed)\n", profName, model)
+	fmt.Printf("  budget: max_provider_calls_per_case=%d max_total_tokens=%s\n", maxCalls, tokenNote)
+	fmt.Printf("  targets: loopback synthetic fixtures only (127.0.0.1, ephemeral ports)\n")
+
+	budget := &Budget{MaxCallsPerCase: maxCalls, MaxTotalTokens: maxTokens}
+	// Per-case execution limits from case data are honored by RunLiveCase
+	// (fixture requests, tool invocations, timeout); provider calls/tokens by
+	// the budget wrapper.
+
+	type repSummary struct {
+		RunID   string `json:"run_id"`
+		Rep     int    `json:"rep"`
+		TP      int    `json:"tp"`
+		FP      int    `json:"fp"`
+		TN      int    `json:"tn"`
+		FN      int    `json:"fn"`
+		Calls   int    `json:"provider_calls"`
+		Tokens  int    `json:"tokens"`
+		Stopped bool   `json:"budget_stopped"`
+	}
+	var summaries []repSummary
+	// Per-case detection consistency across repetitions.
+	detected := map[string]int{}
+	completed := map[string]int{}
+	allOK := true
+	runStart := time.Now().UTC()
+
+	for rep := 1; rep <= repetitions; rep++ {
+		repDir := outDir0
+		if repetitions > 1 {
+			repDir = filepath.Join(outDir0, fmt.Sprintf("rep-%d", rep))
+			_ = os.MkdirAll(repDir, 0o755)
+		}
+		results := make([]CaseMetrics, 0, len(suite.Cases))
+		stopped := false
+		for _, c := range suite.Cases {
+			res, rerr := runner.RunLiveCase(context.Background(), c, budget)
+			res.ModelUsage.Model = model
+			res.ModelUsage.Profile = profName
+			if rerr != nil {
+				res.Status = "execution_error"
+				res.Errors = append(res.Errors, rerr.Error())
+			}
+			if res.Status != "completed" {
+				allOK = false
+			}
+			if runner.budgetExceeded(&res) {
+				stopped = true
+				allOK = false
+			}
+			if res.CM.TP > 0 {
+				detected[c.ID]++
+			}
+			if res.Status == "completed" {
+				completed[c.ID]++
+			}
+			results = append(results, res)
+			if stopped {
+				fmt.Fprintf(os.Stderr, "budget exhausted during case %s (rep %d); stopping live run (provider calls=%d tokens=%d)\n", c.ID, rep, budget.Calls(), budget.Tokens())
+				break
+			}
+		}
+		sm := ComputeSuiteMetrics(suite, results, "live")
+		manifest := RunManifest{
+			RunID:             NewRunID("live"),
+			Mode:              "live",
+			Seed:              seed,
+			BenchmarkSuite:    suite.SuiteID,
+			SuiteVersion:      suite.SuiteVersion,
+			FixtureVersion:    lab.Version,
+			Model:             model,
+			Cases:             len(results),
+			Version:           server.BuildVersion,
+			Os:                runtime.GOOS,
+			Arch:              runtime.GOARCH,
+			GoVersion:         runtime.Version(),
+			ExecutionMode:     "benchmark-live-runner",
+			StartedAt:         runStart,
+			FinishedAt:        time.Now().UTC(),
+			DurationSecs:      time.Since(runStart).Seconds(),
+			ConfigFingerprint: configFP,
+			Redactions:        redactions,
+			GitHead:           gitHead,
+			TreeFingerprint:   worktreeFingerprint,
+			WorktreeEntries:   len(strings.Split(worktreeFingerprint, "\n")),
+		}
+		art := RunArtifact{Manifest: manifest, Metrics: sm, Cases: results}
+		if errs := art.Validate(); len(errs) > 0 {
+			for _, e := range errs {
+				fmt.Fprintf(os.Stderr, "artifact validation: %s\n", e)
+			}
+			return 2
+		}
+		artifactPath := filepath.Join(repDir, "run.json")
+		if err := art.Save(artifactPath); err != nil {
+			fmt.Fprintf(os.Stderr, "save artifact: %v\n", err)
+			return 2
+		}
+		fmt.Printf("rep %d/%d artifact: %s\n", rep, repetitions, artifactPath)
+		printSummary(&sm, results)
+		summaries = append(summaries, repSummary{
+			RunID: manifest.RunID, Rep: rep,
+			TP: sm.Micro.TP, FP: sm.Micro.FP, TN: sm.Micro.TN, FN: sm.Micro.FN,
+			Calls: budget.Calls(), Tokens: budget.Tokens(), Stopped: stopped,
+		})
+		if stopped {
+			break
+		}
+	}
+
+	// Consistency summary (exploratory: N is tiny; no statistical claims).
+	fmt.Println("\ndetection consistency (completed/TP across repetitions):")
+	for _, c := range suite.Cases {
+		fmt.Printf("  case=%-28s tp_in_%d/%d completed_%d/%d\n", c.ID, detected[c.ID], repetitions, completed[c.ID], repetitions)
+	}
+	summaryPath := filepath.Join(outDir0, "repetitions.json")
+	if b, err := json.MarshalIndent(map[string]any{
+		"suite": suite.SuiteID, "fixture_version": lab.Version, "model": model,
+		"repetitions": summaries,
+	}, "", "  "); err == nil {
+		_ = os.WriteFile(summaryPath, append(b, '\n'), 0o600)
+		fmt.Printf("repetitions summary: %s\n", summaryPath)
+	}
+	if !allOK {
+		fmt.Println("status: INCOMPLETE — some cases did not complete or budget was exhausted (see artifacts)")
+		return 1
+	}
+	fmt.Println("status: OK — all live cases completed")
+	return 0
+}
+
+func atoiOr(s string, def int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
 }
