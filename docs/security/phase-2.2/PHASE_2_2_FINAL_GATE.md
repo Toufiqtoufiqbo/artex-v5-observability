@@ -6,14 +6,15 @@
 leave a partial file.` was verified in `fsRootedWrite` and
 `fsRootedReadModify`. Both now render complete output, create an exclusive
 randomly named temporary file inside the destination directory in `os.Root`,
-write all bytes, sync, match existing permission bits, close, verify the
+write all bytes, sync, match existing permission bits, **sync again** (second
+sync after `Chmod`, flushed so metadata is covered), close, verify the
 destination has not changed, and rename the temporary file over the
 destination; cleanup runs on failure; nothing truncates or partially
 overwrites the original. Rejected size checks (8 MiB in / out for
 Edit/MultiEdit, Phase 2.2.3) and every failure injection leave the original
 byte-for-byte intact. Fault injection (Write/Edit/MultiEdit × temp creation,
-write, short write, sync, chmod, close, rename, cleanup; concurrent
-create/replace/modify/symlink; hard link; allowed symlink; missing
+write, short write, sync, **second sync**, chmod, close, rename, cleanup;
+concurrent create/replace/modify/symlink; hard link; allowed symlink; missing
 destination; permissions) passes; focused `-count=20`; full suite; vet;
 build; Linux + Windows + Linux-race CI.
 

@@ -98,12 +98,13 @@ Single helper `fsReplaceFile(root *os.Root, rel, data, destInfo)`:
 render complete result in memory (size checks already done)
  → fsCreateUpdateTemp(root, dir, perm)         O_EXCL random temp in same dir
  → write complete buffer (short writes rejected)
- → temp.Sync
+ → temp.Sync                                  (#1)
  → temp.Chmod(existing permission bits)       (existing files only)
+ → temp.Sync                                  (#2 — metadata durability)
  → temp.Close                                 (close error reported)
  → fsVerifyDestForCommit(root, rel, destInfo) (recheck destination)
  → root.Rename(tempRel, rel)                  (os.Root-contained rename)
- → fsSyncDir                                  (best effort)
+ → fsSyncDir                                  (best effort — directory sync only)
 defer: close + remove(temp) + report cleanup failure   (unless published)
 ```
 
@@ -181,6 +182,7 @@ was performed.
 | short write | `io.ErrShortWrite`-equivalent error; original unchanged |
 | temp sync | original unchanged; temps removed |
 | temp chmod | original unchanged; temps removed (existing file) |
+| **second temp sync (after chmod, before close)** | **error; original byte-for-byte unchanged; temp removed; destination never replaced; recorded sequence is write,sync,chmod,sync,close,rename (Write/Edit/MultiEdit; new file: write,sync,sync,close,rename)** |
 | temp close | actual close called, error returned; original unchanged; temp removed |
 | rename | error; original unchanged; temp removed; destination not created if new |
 | cleanup (remove) | error accurately reported; destination intact; leftover temp identified |
@@ -215,26 +217,43 @@ injected `remove` failure leaves an artifact, which is returned in the error.
 Successful commits leave no `.artex-tmp-*`. Orphan temps after process kill
 are **not** automatically recovered (R-20).
 
-## 9. What was not changed
+## 10. Metadata-durability correction
+
+The first `Sync()` flushed only the written contents: `Chmod` ran after it, so
+the permission change was not covered by that synchronization. A second
+`fsUpdateOps.sync(tmp)` now follows the optional `Chmod` and precedes `Close`
+for both existing and new destinations, so content (sync #1) and permissions
+(sync #2) are both flushed before close. This is **file-level** durability of
+the temporary file. Directory `Sync` remains best-effort and distinct: it
+makes the rename durable where the platform supports it, is skipped on
+Windows, and never fails an update. A second-sync failure aborts before
+verify/rename; the original is byte-for-byte unchanged, the temp is cleaned,
+and a cleanup failure is reported accurately.
+
+Regression: `TestFsAtomicUpdateSecondSyncFailure` (Write/Edit/MultiEdit),
+`TestFsAtomicUpdateSecondSyncOrder` (records `write,sync,chmod,sync,close,rename`),
+`TestFsAtomicUpdateSecondSyncFailureNewFile`,
+`TestFsAtomicUpdateSecondSyncFailureCleanupReported` — all pass.
+
+## 11. What was not changed
 
 Read/LS/Glob/Grep, secret-alias protections, proxy authorization, CONNECT
 revocation, HTTP framing, archive extraction, database, schemas, tool identity
 and input schema, `main`, Phase 2.3.
 
-## 10. Validation
-
-See companion validation notes in PR #4; local results recorded here:
+## 12. Validation
 
 ```
 gofmt -l (changed Go files; CRLF checkout checked LF-normalized copies)   # clean
 go vet ./...                                                              # exit 0
 go build ./...                                                            # exit 0
-go test ./agent -count=1                                                  # PASS (see timings in PR)
-go test ./agent -run '<fs atomic + read + containment>' -count=20          # PASS
-go test ./... -p 1 -count=1   (ARTEX_PG_DSN set)                          # PASS all packages (see PR); one pre-existing flake occurred in one run and passed in re-run + -count=10
+go test ./agent -count=1                                                  # PASS 40.522s (follow-up runs recorded in PR #4)
+go test ./agent -run 'TestFsAtomicUpdate' -count=20                        # PASS 9.802s
+go test ./... -p 1 -count=1   (ARTEX_PG_DSN set)
+  # PASS all packages (server 216.414s)
 ```
 
-## 11. Remaining limitations & new residual-risk identifiers
+## 13. Remaining limitations & residual-risk identifiers
 
 - **R-19 (Residual - containment vs secret policy remain as in 2.2.2):**
   classification verification narrows but cannot eliminate a same-user race on
@@ -251,10 +270,13 @@ go test ./... -p 1 -count=1   (ARTEX_PG_DSN set)                          # PASS
   escaped. Concurrent edits already made before checks are rejected, not
   merged.
 - **R-22 (New - replacement changes inode identity and metadata):** atomic
-  replacement swaps inodes. Permission bits are preserved; ownership, ACLs,
+  replacement swaps inodes. Permission bits are preserved (and now flushed by
+  the second `Sync` after `Chmod`); ownership, ACLs,
   xattrs, timestamps are not; inode-watching tools see replace events.
-  Crash durability relies on `Sync` + directory sync on Unix and NTFS
-  journaling on Windows; power-loss injection was not performed.
+  Crash durability relies on `Sync` (twice, covering content and metadata)
+  plus best-effort directory sync on Unix and NTFS
+  journaling on Windows; power-loss injection was not performed. This does
+  **not** prove complete power-loss durability on every filesystem.
 - **R-23 (New - Windows replace semantic variance):** rename-over-existing
   and POSIX semantic rename availability depend on Windows version and
   filesystem; where unsupported the OS falls back to classic rename-with-
@@ -267,7 +289,7 @@ go test ./... -p 1 -count=1   (ARTEX_PG_DSN set)                          # PASS
   success yields new content + error, which cannot be distinguished - the
   original is not restorable by us.
 
-## 12. Final security-gate decision
+## 14. Final security-gate decision
 
 **PASS WITH EXPLICIT RESIDUAL RISKS.**
 

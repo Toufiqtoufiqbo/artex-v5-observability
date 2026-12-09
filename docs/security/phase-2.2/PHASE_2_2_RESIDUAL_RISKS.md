@@ -101,9 +101,11 @@ Unresolved items stay visible. Non-reproduction is not resolution.
 - **R-21:** check-then-rename cannot stop a same-user process racing between
   check and `root.Rename`; observed concurrent changes are rejected, not
   merged; containment cannot be escaped.
-- **R-22:** replacement changes inode identity; permission bits preserved;
-  ownership/ACLs/xattrs/timestamps are not; directory-sync failures are best
-  effort; power-loss injection not performed.
+- **R-22:** replacement changes inode identity; permission bits preserved
+  (and now flushed by the second `Sync` after `Chmod`); ownership/ACLs/xattrs/
+  timestamps are not; directory-sync failures are best effort; power-loss
+  injection not performed; this is not a proof of complete power-loss
+  durability on every filesystem.
 - **R-23:** Windows rename-over-existing / POSIX-semantic rename availability
   varies by Windows version and filesystem; unsupported cases fall back or
   fail closed; sharing and readonly `access denied` failures leave the
