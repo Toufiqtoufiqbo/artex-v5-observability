@@ -52,6 +52,146 @@ func runWriteOp(t *testing.T, op writeOp, targetPath string, tc *actool.ToolCont
 // TestFsAtomicUpdateFailureInjection drives Write/Edit/MultiEdit through every
 // injection stage; for each, the destination must keep its original bytes and
 // no temporary artifact may remain.
+func TestFsAtomicUpdateSecondSyncFailure(t *testing.T) {
+	for _, op := range writeOps {
+		t.Run(op.name, func(t *testing.T) {
+			savedUpdateOps(t)
+			realSync := fsUpdateOps.sync
+			syncsSeen := 0
+			fsUpdateOps.sync = func(f *os.File) error {
+				syncsSeen++
+				if syncsSeen == 2 {
+					return errFsInjected
+				}
+				return realSync(f)
+			}
+
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target.txt")
+			fsbWrite(t, target, writeBoundaryOriginal)
+			tc := &actool.ToolContext{WorkingDir: dir}
+
+			if res := callContained(t, fsbTool(t, op.name), op.in("target.txt"), tc); !res.IsError {
+				t.Fatalf("%s must fail when the second Sync fails", op.name)
+			}
+			if got, err := os.ReadFile(target); err != nil || string(got) != writeBoundaryOriginal {
+				t.Fatalf("%s changed the destination after second-sync failure: %q err=%v", op.name, got, err)
+			}
+			if tmps := listTemps(t, dir); len(tmps) > 0 {
+				t.Fatalf("%s left temporary artifacts: %v", op.name, tmps)
+			}
+			if syncsSeen != 2 {
+				t.Fatalf("%s ran %d syncs, want exactly 2 (first before Chmod, second after)", op.name, syncsSeen)
+			}
+		})
+	}
+}
+
+func TestFsAtomicUpdateSecondSyncOrder(t *testing.T) {
+	savedUpdateOps(t)
+	realWrite := fsUpdateOps.write
+	realSync := fsUpdateOps.sync
+	realChmod := fsUpdateOps.chmod
+	realClose := fsUpdateOps.close
+	realRename := fsUpdateOps.rename
+
+	var seq []string
+	fsUpdateOps.close = func(f *os.File) error {
+		seq = append(seq, "close")
+		return realClose(f)
+	}
+	fsUpdateOps.write = func(f *os.File, b []byte) (int, error) {
+		seq = append(seq, "write")
+		return realWrite(f, b)
+	}
+	fsUpdateOps.sync = func(f *os.File) error {
+		seq = append(seq, "sync")
+		return realSync(f)
+	}
+	fsUpdateOps.chmod = func(f *os.File, m os.FileMode) error {
+		seq = append(seq, "chmod")
+		return realChmod(f, m)
+	}
+	fsUpdateOps.rename = func(r *os.Root, a, b string) error {
+		seq = append(seq, "rename")
+		return realRename(r, a, b)
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	fsbWrite(t, target, writeBoundaryOriginal)
+	res := callContained(t, fsbTool(t, "Write"), map[string]any{"file_path": "target.txt", "content": "new-content"}, &actool.ToolContext{WorkingDir: dir})
+	if res.IsError {
+		t.Fatalf("write failed: %v", res.Flatten())
+	}
+	got := strings.Join(seq, ",")
+	want := "write,sync,chmod,sync,close,rename"
+	if got != want {
+		t.Fatalf("operation sequence = %s, want %s", got, want)
+	}
+	if got := readExact(t, target); got != "new-content" {
+		t.Fatalf("content = %q", got)
+	}
+}
+
+func TestFsAtomicUpdateSecondSyncFailureNewFile(t *testing.T) {
+	savedUpdateOps(t)
+	realSync := fsUpdateOps.sync
+	syncsSeen := 0
+	fsUpdateOps.sync = func(f *os.File) error {
+		syncsSeen++
+		if syncsSeen == 2 {
+			return errFsInjected
+		}
+		return realSync(f)
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "never-created.txt")
+	res := callContained(t, fsbTool(t, "Write"), map[string]any{"file_path": "never-created.txt", "content": "hello"}, &actool.ToolContext{WorkingDir: dir})
+	if !res.IsError {
+		t.Fatal("must fail when the second Sync fails")
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("destination was created despite second-sync failure: %v", err)
+	}
+	if tmps := listTemps(t, dir); len(tmps) > 0 {
+		t.Fatalf("temporary artifacts left: %v", tmps)
+	}
+}
+
+func TestFsAtomicUpdateSecondSyncFailureCleanupReported(t *testing.T) {
+	savedUpdateOps(t)
+	realSync := fsUpdateOps.sync
+	syncsSeen := 0
+	fsUpdateOps.sync = func(f *os.File) error {
+		syncsSeen++
+		if syncsSeen == 2 {
+			return errFsInjected
+		}
+		return realSync(f)
+	}
+	fsUpdateOps.remove = func(*os.Root, string) error { return errFsInjected }
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	fsbWrite(t, target, writeBoundaryOriginal)
+
+	res := callContained(t, fsbTool(t, "Write"), map[string]any{"file_path": "target.txt", "content": "PWNED"}, &actool.ToolContext{WorkingDir: dir})
+	if !res.IsError || !strings.Contains(res.Flatten(), "could not be removed") {
+		t.Fatalf("cleanup failure must be reported accurately: %q", res.Flatten())
+	}
+	if got := readExact(t, target); got != writeBoundaryOriginal {
+		t.Fatalf("destination changed: %q", got)
+	}
+	// Exactly one leftover temp; remove it so the fixture cleans up.
+	tmps := listTemps(t, dir)
+	if len(tmps) != 1 {
+		t.Fatalf("expected exactly one leftover temp, got %v", tmps)
+	}
+	_ = os.Remove(filepath.Join(dir, tmps[0]))
+}
+
 func TestFsAtomicUpdateFailureInjection(t *testing.T) {
 	realOpenFile := fsUpdateOps.openFile
 	realWrite := fsUpdateOps.write

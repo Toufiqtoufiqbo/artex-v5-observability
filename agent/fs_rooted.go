@@ -1316,6 +1316,12 @@ func fsReplaceFile(root *os.Root, rel string, data []byte, destInfo os.FileInfo)
 			return cerr
 		}
 	}
+	// Flush the Chmod's metadata change so the earlier Sync covers both the
+	// contents and the permissions (they apply only to existing destinations,
+	// but the flush is harmless for new ones and keeps the sequence uniform).
+	if serr := fsUpdateOps.sync(tmp); serr != nil {
+		return serr
+	}
 	if cerr := fsUpdateOps.close(tmp); cerr != nil {
 		return cerr
 	}
