@@ -150,6 +150,12 @@ func run() int {
 		skillDir = abs
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
+	// Phase 2.2.1 — trusted read roots for the LLM file tools. The skill root is
+	// always readable; read_roots / ARTEX_READ_ROOTS add operator-approved source
+	// trees. Neither is derived from an agent or tool argument.
+	agent.SetSkillReadRoot(skillDir)
+	agent.SetOperatorReadRoots(config.ReadRoots())
+	log.Printf("[config] file-tool read roots: skill=%s extra=%v", skillDir, config.ReadRoots())
 	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
 	httpSrv := &http.Server{
 		Addr:              *addr,

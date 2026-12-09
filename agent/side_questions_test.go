@@ -63,6 +63,11 @@ func TestSideActualChatCheckpointToolResultAndTranscriptIsolation(t *testing.T) 
 			if err := os.WriteFile(file, []byte("controlled-homepage-result"), 0600); err != nil {
 				t.Fatal(err)
 			}
+			// Phase 2.2.1: the chat session's read root is its own sessions dir.
+			// This fixture lives at the host's workDir root, so grant that root as
+			// the operator would for a source tree; restore the global afterwards.
+			SetOperatorReadRoots([]string{dir})
+			t.Cleanup(func() { SetOperatorReadRoots(nil) })
 			p := &sideAgentProvider{path: file}
 			bound := sidequestion.Bind(p, sidequestion.Model{Model: "fixture", Streaming: streaming})
 			store := transcript.NewStore(filepath.Join(dir, "transcripts"))

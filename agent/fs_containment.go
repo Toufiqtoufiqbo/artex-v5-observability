@@ -97,7 +97,46 @@ func fsContainmentPath(tc *actool.ToolContext, p string) (string, error) {
 	if !fsWithinLex(resRoot, resCand) {
 		return "", fmt.Errorf("path escapes working directory: %q", p)
 	}
+	// A dangling symlink makes EvalSymlinks fail, so fsResolveDeepest falls back
+	// to the lexical path and the containment check above sees an inside name.
+	// A later write would follow the link and create its target outside the
+	// root. Resolvable links were already checked above; reject only the ones
+	// that cannot be resolved.
+	if info, lerr := os.Lstat(cand); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		if _, rerr := filepath.EvalSymlinks(cand); rerr != nil {
+			return "", fmt.Errorf("path is a dangling symlink: %q", p)
+		}
+	}
 	return cand, nil
+}
+
+// rejectHardLinkTarget refuses an in-place write through a multiply-linked
+// file. A hard link inside the workspace shares the inode of a file outside
+// it; lexical and symlink containment both see an innocent inside path, and
+// truncation would modify the outside file. Phase 2.2.
+//
+// The check fails closed: if an existing target cannot be inspected or its
+// link count cannot be read (for example a Windows file held open without read
+// sharing), the write is refused rather than allowed uninspected.
+func rejectHardLinkTarget(p string) error {
+	info, err := os.Stat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // new file: nothing to write through
+		}
+		return fmt.Errorf("cannot inspect write target %q: %w", p, err)
+	}
+	if info.IsDir() {
+		return nil
+	}
+	n, ok := hardLinkCount(p)
+	if !ok {
+		return fmt.Errorf("cannot determine hard link count for %q; refusing to write", p)
+	}
+	if n > 1 {
+		return fmt.Errorf("path is a hard link (link count %d); refusing to write through it: %q", n, p)
+	}
+	return nil
 }
 
 // fsContainedTool rejects any input path that escapes the session working
@@ -113,6 +152,7 @@ func (t fsContainedTool) Call(ctx context.Context, in json.RawMessage, tc *actoo
 			return actool.Result{}, err
 		}
 	}
+	contained := tc != nil && strings.TrimSpace(tc.WorkingDir) != ""
 	for _, k := range fsContainFields {
 		raw, ok := m[k]
 		if !ok || len(raw) == 0 {
@@ -122,8 +162,14 @@ func (t fsContainedTool) Call(ctx context.Context, in json.RawMessage, tc *actoo
 		if err := json.Unmarshal(raw, &s); err != nil {
 			continue // non-string fields ignored
 		}
-		if _, err := fsContainmentPath(tc, s); err != nil {
+		cand, err := fsContainmentPath(tc, s)
+		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		if contained && cand != "" {
+			if err := rejectHardLinkTarget(cand); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 		}
 	}
 	return t.CoreTool.Call(ctx, in, tc)
@@ -188,19 +234,39 @@ func (t fsSecretGuardTool) Call(ctx context.Context, in json.RawMessage, tc *act
 	return t.CoreTool.Call(ctx, in, tc)
 }
 
-// ContainFileTools installs fsContainedTool wrappers on the file tools that
-// WRITE files (Write/Edit/MultiEdit) (VIII.5 Gate B), and a secret-file guard
-// on the read tools (Read/LS/Glob/Grep).
-func ContainFileTools(ts []actool.CoreTool) []actool.CoreTool {
+// ContainFileTools installs the filesystem boundary on the file tools:
+//
+//   - Read/LS/Glob/Grep get the secret-name guard plus a rooted implementation
+//     (fsRootedTool) whose approved roots are the run's WorkingDir, extraRoots
+//     supplied by the surface (the current task directory), and the
+//     server/operator roots. The rooted implementation replaces norma's
+//     path-based Call; the guard remains as an explicit, early refusal.
+//   - Write/Edit/MultiEdit keep the path containment check and then run the
+//     rooted implementation, so the final open/truncate happens through an
+//     os.Root handle instead of a path re-opened by norma.
+//
+// extraRoots are trusted surface configuration (for a worker: its task
+// directory). They are never taken from tool arguments.
+func ContainFileTools(ts []actool.CoreTool, extraRoots ...string) []actool.CoreTool {
+	roots := append([]string(nil), extraRoots...)
 	out := make([]actool.CoreTool, 0, len(ts))
 	for _, t := range ts {
-		if _, guarded := fsSecretToolFields[t.Name()]; guarded {
-			out = append(out, fsSecretGuardTool{CoreTool: t})
-			continue
-		}
-		if _, wrap := fsContainToolNames[t.Name()]; wrap {
-			out = append(out, fsContainedTool{CoreTool: t})
-		} else {
+		switch t.Name() {
+		case "Read":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsReadCall}})
+		case "LS":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsLSCall}})
+		case "Glob":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsGlobCall}})
+		case "Grep":
+			out = append(out, fsSecretGuardTool{CoreTool: fsRootedTool{CoreTool: t, extraRoots: roots, call: fsGrepCall}})
+		case "Write":
+			out = append(out, fsContainedTool{CoreTool: fsRootedTool{CoreTool: t, call: fsWriteCall}})
+		case "Edit":
+			out = append(out, fsContainedTool{CoreTool: fsRootedTool{CoreTool: t, call: fsEditCall}})
+		case "MultiEdit":
+			out = append(out, fsContainedTool{CoreTool: fsRootedTool{CoreTool: t, call: fsMultiEditCall}})
+		default:
 			out = append(out, t)
 		}
 	}

@@ -28,6 +28,10 @@ type Database struct {
 type Config struct {
 	Database Database `json:"database"`
 	SkillDir string   `json:"skill_dir"`
+	// ReadRoots are extra directories the LLM file tools may read, in addition
+	// to each run's working directory and the skill directory. They are
+	// operator configuration: tool arguments cannot widen this list.
+	ReadRoots []string `json:"read_roots"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -124,6 +128,27 @@ func SkillDir() string {
 	}
 	_ = os.MkdirAll(d, 0o755)
 	return d
+}
+
+// ReadRoots returns the operator-approved extra read roots for the LLM file
+// tools: config.json read_roots plus ARTEX_READ_ROOTS (path-list separated),
+// environment first. These are trusted process configuration; tool arguments
+// never add to them.
+func ReadRoots() []string {
+	var out []string
+	if v := strings.TrimSpace(os.Getenv("ARTEX_READ_ROOTS")); v != "" {
+		for _, p := range filepath.SplitList(v) {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	for _, p := range Load().ReadRoots {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // PostgresDSN resolves the connection string with precedence:

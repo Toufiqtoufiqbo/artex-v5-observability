@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -422,8 +424,11 @@ func TestCaptureCapabilityLifecycle(t *testing.T) {
 }
 
 // A capability revoked while a keep-alive proxy connection is open must stop
-// owning new exchanges on that same connection. This is a capture-path test,
-// not a helper check: the third request reuses the first request's connection.
+// being usable on that same connection (Phase 2.2): authorization is resolved
+// per request at the proxy gate, not once at connection establishment. This
+// supersedes the Gate A attribution-only semantics for live connections -
+// historical ownership rows stay untouched either way. This is a capture-path
+// test, not a helper check: the third request reuses the first connection.
 func TestRevokedCapabilityDoesNotOwnExistingConnection(t *testing.T) {
 	tf := openCapturingTraffic(t)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -488,20 +493,29 @@ func TestRevokedCapabilityDoesNotOwnExistingConnection(t *testing.T) {
 	}
 
 	tf.RevokeTaskCaptureToken(1)
-	// Revocation invalidates future attribution only; ownership already
-	// persisted is historical evidence and must not be rewritten.
+	// Ownership already persisted is historical evidence and must not be
+	// rewritten by revocation.
 	if got := owner(first); got != 1 {
 		t.Fatalf("revocation rewrote historical owner: %d", got)
 	}
 	if got := owner(second); got != 1 {
 		t.Fatalf("revocation rewrote second historical owner: %d", got)
 	}
-	revoked := fetch("/revoked-3")
-	if got := dials.Load(); got != 1 {
-		t.Fatalf("expected the same proxy connection after revoke, dials=%d", got)
+	// The revoked capability must not be reusable on the existing connection
+	// (or a redial): the proxy gate re-authorizes every request and fails
+	// closed, so no new exchange is captured at all.
+	resp, err := client.Get(target.URL + "/revoked-3")
+	if err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusProxyAuthRequired {
+			t.Fatalf("revoked capability request status = %d, want 407 (or a transport error)", resp.StatusCode)
+		}
 	}
-	if got := owner(revoked); got != 0 {
-		t.Fatalf("revoked capability still owned a new exchange: owner=%d", got)
+	var revokedID string
+	qerr := tf.DB().QueryRow(`SELECT id FROM exchanges WHERE host=? AND url=? ORDER BY ts DESC, id DESC LIMIT 1`, u.Hostname(), target.URL+"/revoked-3").Scan(&revokedID)
+	if !errors.Is(qerr, sql.ErrNoRows) {
+		t.Fatalf("revoked capability produced a captured exchange (id=%q err=%v), want none", revokedID, qerr)
 	}
 }
 

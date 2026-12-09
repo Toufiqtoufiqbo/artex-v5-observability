@@ -82,6 +82,7 @@ type phase212RawEntry struct {
 	body     string
 	typeflag byte
 	linkname string
+	mode     int64
 }
 
 // writePhase212RawPackage builds a zstd-compressed tar with arbitrary headers.
@@ -102,6 +103,9 @@ func writePhase212RawPackage(t *testing.T, path string, entries []phase212RawEnt
 			typ = tar.TypeReg
 		}
 		hdr := &tar.Header{Name: e.name, Mode: 0o600, Size: int64(len(e.body)), Typeflag: typ, Linkname: e.linkname}
+		if e.mode != 0 {
+			hdr.Mode = e.mode
+		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			t.Fatalf("write header %q: %v", e.name, err)
 		}

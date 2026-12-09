@@ -59,21 +59,31 @@ func (t *Traffic) ensureTaskCaptureToken(taskID int64) (string, error) {
 	return tok, nil
 }
 
-// RevokeTaskCaptureToken invalidates the task's capture capability. Traffic
+// RevokeTaskCaptureToken invalidates the task's capture capability and
+// terminates every established proxy connection bound to it, including CONNECT
+// tunnels and upgraded streams whose continuation depends on it. Traffic
 // captured afterwards with a stale credential is recorded without an owner and
-// stays unreadable to agents. Existing proxy connections re-resolve the stored
-// capability at response time, so they also stop owning new exchanges.
+// stays unreadable to agents. Other tasks' capabilities and the process-wide
+// token are unaffected.
 func (t *Traffic) RevokeTaskCaptureToken(taskID int64) {
 	if taskID <= 0 {
 		return
 	}
 	t.captureMu.Lock()
-	defer t.captureMu.Unlock()
+	var revoked string
 	if v, ok := t.captureByTask.Load(taskID); ok {
+		revoked, _ = v.(string)
 		// Drop the resolved-token entry first: once this method returns, a
 		// reader must not be able to resolve the old secret.
-		t.captureTokens.Delete(v.(string))
+		t.captureTokens.Delete(revoked)
 		t.captureByTask.Delete(taskID)
+	}
+	t.captureMu.Unlock()
+	if revoked != "" && t.guard != nil {
+		// The resolver no longer knows the secret, and bind re-resolves under
+		// the guard lock, so a connection that raced this revocation either is
+		// already registered here (and gets closed) or fails to register.
+		t.guard.revokeCaptureToken(revoked)
 	}
 }
 
