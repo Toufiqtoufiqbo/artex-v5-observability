@@ -2,8 +2,10 @@ package benchmark
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/artex/benchmark/lab"
@@ -72,76 +74,248 @@ func TestLiveGate(t *testing.T) {
 	env := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
 	}
-	if _, _, err := LiveGate(env(map[string]string{}), 0, 0); err == nil {
+	if _, _, _, err := LiveGate(env(map[string]string{}), 0, 0, 0); err == nil {
 		t.Fatal("missing opt-in must refuse")
 	}
-	if _, _, err := LiveGate(env(map[string]string{"ARTEX_BENCHMARK_ALLOW_LIVE": "1"}), 0, 0); err == nil {
-		t.Fatal("missing call cap must refuse")
+	if _, _, _, err := LiveGate(env(map[string]string{"ARTEX_BENCHMARK_ALLOW_LIVE": "1"}), 0, 0, 0); err == nil {
+		t.Fatal("missing caps must refuse")
 	}
-	mc, mt, err := LiveGate(env(map[string]string{
-		"ARTEX_BENCHMARK_ALLOW_LIVE":         "1",
-		"ARTEX_BENCHMARK_MAX_PROVIDER_CALLS": "7",
-		"ARTEX_BENCHMARK_MAX_TOTAL_TOKENS":   "9000",
-	}), 0, 0)
-	if err != nil || mc != 7 || mt != 9000 {
-		t.Fatalf("gate = %d/%d err=%v", mc, mt, err)
+	mc, mt, mTok, err := LiveGate(env(map[string]string{
+		"ARTEX_BENCHMARK_ALLOW_LIVE":               "1",
+		"ARTEX_BENCHMARK_MAX_PROVIDER_CALLS":       "7",
+		"ARTEX_BENCHMARK_MAX_TOTAL_PROVIDER_CALLS": "70",
+		"ARTEX_BENCHMARK_MAX_TOTAL_TOKENS":         "9000",
+	}), 0, 0, 0)
+	if err != nil || mc != 7 || mt != 70 || mTok != 9000 {
+		t.Fatalf("gate = %d/%d/%d err=%v", mc, mt, mTok, err)
 	}
-	mc, _, err = LiveGate(env(map[string]string{"ARTEX_BENCHMARK_ALLOW_LIVE": "1"}), 3, 0)
-	if err != nil || mc != 3 {
-		t.Fatalf("flag cap: %d err=%v", mc, err)
+	if _, _, _, err := LiveGate(env(map[string]string{
+		"ARTEX_BENCHMARK_ALLOW_LIVE": "1", "ARTEX_BENCHMARK_MAX_PROVIDER_CALLS": "10",
+		"ARTEX_BENCHMARK_MAX_TOTAL_PROVIDER_CALLS": "5", "ARTEX_BENCHMARK_MAX_TOTAL_TOKENS": "100",
+	}), 0, 0, 0); err == nil {
+		t.Fatal("total cap below per-case cap must refuse")
+	}
+	mc, mt, mTok, err = LiveGate(env(map[string]string{"ARTEX_BENCHMARK_ALLOW_LIVE": "1"}), 3, 30, 300)
+	if err != nil || mc != 3 || mt != 30 || mTok != 300 {
+		t.Fatalf("flag caps: %d/%d/%d err=%v", mc, mt, mTok, err)
 	}
 }
 
-type liveFakeProvider struct{ calls int }
+type liveFakeProvider struct {
+	calls  int
+	input  int
+	output int
+}
 
 func (p *liveFakeProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
 		p.calls++
-		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "ok"}, nil)
-		yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 10}}, nil)
+		// Cumulative usage events, as real providers emit them: the second
+		// event repeats the input count instead of adding it again.
+		yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: p.input}}, nil)
+		stop := llm.Usage{InputTokens: p.input, OutputTokens: p.output}
+		if req.MaxTokens > 0 && p.output > req.MaxTokens {
+			stop.OutputTokens = req.MaxTokens
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: stop}, nil)
 		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
 	}
 }
 
 func (p *liveFakeProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.calls++
-	return llm.Message{}, "end_turn", llm.Usage{InputTokens: 5, OutputTokens: 5}, nil
+	out := p.output
+	if req.MaxTokens > 0 && out > req.MaxTokens {
+		out = req.MaxTokens
+	}
+	return llm.Message{}, "end_turn", llm.Usage{InputTokens: p.input, OutputTokens: out, CacheReadTokens: p.input / 2}, nil
+}
+
+func consumeStream(t *testing.T, p llm.Provider) error {
+	t.Helper()
+	for _, err := range seqErrors(p.Stream(context.Background(), llm.CompletionRequest{})) {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func seqErrors(seq iter.Seq2[llm.StreamEvent, error]) []error {
+	var errs []error
+	for _, err := range seq {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 func TestBudgetProviderEnforcesCaps(t *testing.T) {
-	inner := &liveFakeProvider{}
-	b := &Budget{MaxCallsPerCase: 2, MaxTotalTokens: 1000}
+	inner := &liveFakeProvider{input: 10}
+	b := &Budget{MaxCallsPerCase: 2, MaxCallsTotal: 100, MaxTotalTokens: 1000}
 	bp := NewBudgetProvider(inner, b)
 	if _, scripted := any(bp).(*ScriptedProvider); scripted {
 		t.Fatal("budget provider must not be the scripted provider")
 	}
 	for i := 0; i < 2; i++ {
-		for ev, err := range bp.Stream(context.Background(), llm.CompletionRequest{}) {
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = ev
-		}
-	}
-	if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err == nil {
-		t.Fatal("third call must exceed the per-case cap")
-	} else if !strings.Contains(err.Error(), "budget") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if b.Calls() != 2 {
-		t.Fatalf("calls=%d", b.Calls())
-	}
-	// Token cap: fresh budget, tiny token ceiling.
-	b2 := &Budget{MaxCallsPerCase: 100, MaxTotalTokens: 5}
-	bp2 := NewBudgetProvider(inner, b2)
-	for ev, err := range bp2.Stream(context.Background(), llm.CompletionRequest{}) {
-		if err != nil {
+		if err := consumeStream(t, bp); err != nil {
 			t.Fatal(err)
 		}
-		_ = ev
 	}
-	if _, _, _, err := bp2.Complete(context.Background(), llm.CompletionRequest{}); err == nil {
-		t.Fatal("token cap must refuse further calls")
+	if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("third call must exceed the per-case cap: %v", err)
+	}
+	if inner.calls != 2 {
+		t.Fatalf("rejected call reached the provider: calls=%d", inner.calls)
+	}
+	if b.RejectedCalls() != 1 {
+		t.Fatalf("rejected=%d", b.RejectedCalls())
+	}
+	b.BeginCase()
+	if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+		t.Fatalf("new case must get a fresh per-case budget: %v", err)
+	}
+}
+
+func TestBudgetTotalCallCapAcrossCasesAndRepetitions(t *testing.T) {
+	inner := &liveFakeProvider{input: 1}
+	b := &Budget{MaxCallsPerCase: 5, MaxCallsTotal: 3, MaxTotalTokens: 100000}
+	bp := NewBudgetProvider(inner, b)
+	for rep := 0; rep < 3; rep++ {
+		b.BeginCase()
+		for i := 0; i < 5; i++ {
+			if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+				break
+			}
+		}
+	}
+	if inner.calls != 3 {
+		t.Fatalf("total cap not enforced across cases/repetitions: provider calls=%d want 3", inner.calls)
+	}
+	if b.Calls() != 3 {
+		t.Fatalf("budget calls=%d", b.Calls())
+	}
+}
+
+func TestBudgetTokenBoundary(t *testing.T) {
+	// Output-driven usage: the reservation caps each request, so the configured
+	// limit is reachable exactly, never exceeded.
+	inner := &liveFakeProvider{input: 0, output: 5}
+	b := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 25}
+	bp := NewBudgetProvider(inner, b)
+	for i := 0; i < 10; i++ {
+		if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+			break
+		}
+	}
+	if b.Tokens() != 25 {
+		t.Fatalf("tokens=%d, want exactly the 25-token cap", b.Tokens())
+	}
+	if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("call after token cap must be refused: %v", err)
+	}
+
+	// Input-driven overshoot is detected (not silently accepted): the input
+	// size is unknown before the request, so one call may cross the cap; all
+	// further calls stop and Exceeded() records it.
+	big := &liveFakeProvider{input: 10}
+	b2 := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 5}
+	bp2 := NewBudgetProvider(big, b2)
+	_, _, _, _ = bp2.Complete(context.Background(), llm.CompletionRequest{})
+	if b2.Tokens() != 10 || !b2.Exceeded() {
+		t.Fatalf("overshoot not detected: tokens=%d exceeded=%v", b2.Tokens(), b2.Exceeded())
+	}
+	if _, _, _, err := bp2.Complete(context.Background(), llm.CompletionRequest{}); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("call after overshoot must be refused: %v", err)
+	}
+	if big.calls != 1 {
+		t.Fatalf("refused call reached the provider: %d", big.calls)
+	}
+}
+
+func TestBudgetConcurrentReservationsNeverOversubscribe(t *testing.T) {
+	old := liveOutputReserve
+	liveOutputReserve = 10
+	t.Cleanup(func() { liveOutputReserve = old })
+
+	b := &Budget{MaxCallsPerCase: 1000, MaxCallsTotal: 1000, MaxTotalTokens: 100}
+	var mu sync.Mutex
+	sum, ok := 0, 0
+	var wg sync.WaitGroup
+	for i := 0; i < 25; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, _, err := b.reserve(0)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			sum += res
+			ok++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if sum > 100 {
+		t.Fatalf("concurrent reservations oversubscribed the budget: %d > 100", sum)
+	}
+	if ok != 10 {
+		t.Fatalf("reservations admitted=%d, want exactly 10 (100/10)", ok)
+	}
+}
+
+func TestBudgetUsageAccounting(t *testing.T) {
+	// Cache tokens are a subset of input tokens: counted once, never added.
+	inner := &liveFakeProvider{input: 10, output: 5}
+	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 1000}
+	bp := NewBudgetProvider(inner, b)
+	if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Tokens() != 15 {
+		t.Fatalf("tokens=%d, want 15 (10 input incl. 5 cached + 5 output)", b.Tokens())
+	}
+
+	// Repeated cumulative stream usage events are not summed.
+	b2 := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 1000}
+	bp2 := NewBudgetProvider(&liveFakeProvider{input: 10, output: 5}, b2)
+	if err := consumeStream(t, bp2); err != nil {
+		t.Fatal(err)
+	}
+	if b2.Tokens() != 15 {
+		t.Fatalf("stream tokens=%d, want 15 (peak of cumulative events)", b2.Tokens())
+	}
+}
+
+func TestBudgetRepetitionDeltas(t *testing.T) {
+	inner := &liveFakeProvider{input: 10}
+	b := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 100000}
+	bp := NewBudgetProvider(inner, b)
+
+	// Repetition 1: 3 calls.
+	for i := 0; i < 3; i++ {
+		if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := b.Snapshot()
+	// Repetition 2: 2 calls.
+	for i := 0; i < 2; i++ {
+		if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := snap.DeltaSince(b)
+	if d.Calls != 2 {
+		t.Fatalf("rep 2 delta calls=%d, want 2 (not the cumulative 5)", d.Calls)
+	}
+	if d.Tokens != 20 {
+		t.Fatalf("rep 2 delta tokens=%d, want 20", d.Tokens)
+	}
+	if b.Calls() != 5 || b.Tokens() != 50 {
+		t.Fatalf("cumulative calls=%d tokens=%d", b.Calls(), b.Tokens())
 	}
 }
 

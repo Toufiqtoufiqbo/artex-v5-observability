@@ -17,12 +17,12 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// cli.go — `artex benchmark <cmd>` integration (§H). Commands:
-//   list     — list suites/cases (§H1)
-//   validate — validate suite/case ground truth (§H1)
-//   run      — run a suite, write artifacts, print summary (§H2-H4)
-//   compare  — compare two artifacts (§G2, §H)
-//   report   — human-readable summary of an artifact
+// cli.go â€” `artex benchmark <cmd>` integration (Â§H). Commands:
+//   list     â€” list suites/cases (Â§H1)
+//   validate â€” validate suite/case ground truth (Â§H1)
+//   run      â€” run a suite, write artifacts, print summary (Â§H2-H4)
+//   compare  â€” compare two artifacts (Â§G2, Â§H)
+//   report   â€” human-readable summary of an artifact
 
 const usageText = `Usage:
   artex benchmark list [-suite ID]
@@ -30,15 +30,15 @@ const usageText = `Usage:
   artex benchmark lab list
   artex benchmark lab validate
   artex benchmark run -suite ID [-mode offline|live] [-dsn DSN] [-out DIR] [-seed N]
-      [-repetitions N] [-max-provider-calls N] [-max-total-tokens N]
+      [-repetitions N] [-max-provider-calls N] [-max-total-provider-calls N] [-max-total-tokens N]
   artex benchmark compare -runs A,B [-out FILE] [-verbose]
   artex benchmark report -run FILE [-out FILE] [-summary]
   artex benchmark oracles -suite FILE [-out DIR] [-timeout 30s] [-dry-run] [-json]
 
 Live runs (suite artex-live-synthetic-lab, -mode live) require
 ARTEX_BENCHMARK_ALLOW_LIVE=1 and a configured provider-call cap
-(-max-provider-calls or ARTEX_BENCHMARK_MAX_PROVIDER_CALLS; optional total
-token cap via -max-total-tokens / ARTEX_BENCHMARK_MAX_TOTAL_TOKENS).
+(-max-provider-calls or ARTEX_BENCHMARK_MAX_PROVIDER_CALLS; required
+total call cap via -max-total-provider-calls or ARTEX_BENCHMARK_MAX_TOTAL_PROVIDER_CALLS; required total token cap via -max-total-tokens or ARTEX_BENCHMARK_MAX_TOTAL_TOKENS).
 
 All commands are read-only except run/report/oracles writing to artifact directories.`
 
@@ -209,7 +209,7 @@ func cmdLab(args []string) int {
 func cmdRun(args []string) int {
 	_, vals, err := parseFlags("run", args, map[string]string{
 		"suite": "artex-v5-offline-baseline", "mode": "offline", "dsn": "", "out": "", "seed": "",
-		"repetitions": "1", "max-provider-calls": "0", "max-total-tokens": "0",
+		"repetitions": "1", "max-provider-calls": "0", "max-total-provider-calls": "0", "max-total-tokens": "0",
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "usage error: %v\n%s\n", err, usageText)
@@ -218,7 +218,7 @@ func cmdRun(args []string) int {
 	mode := fv(vals, "mode")
 	if ls := LiveSuiteByID(fv(vals, "suite")); ls != nil {
 		return cmdRunLive(ls, mode, fv(vals, "dsn"), fv(vals, "out"), fv(vals, "seed"),
-			atoiOr(fv(vals, "repetitions"), 1), atoiOr(fv(vals, "max-provider-calls"), 0), atoiOr(fv(vals, "max-total-tokens"), 0))
+			atoiOr(fv(vals, "repetitions"), 1), atoiOr(fv(vals, "max-provider-calls"), 0), atoiOr(fv(vals, "max-total-provider-calls"), 0), atoiOr(fv(vals, "max-total-tokens"), 0))
 	}
 	if ps := PlanningSuiteByID(fv(vals, "suite")); ps != nil {
 		return cmdRunPlanning(ps, mode, fv(vals, "dsn"), fv(vals, "out"), fv(vals, "seed"))
@@ -347,10 +347,10 @@ func cmdRun(args []string) int {
 	printSummary(&sm, results)
 	fmt.Printf("\nartifact: %s\n", artifactPath)
 	if !allOK {
-		fmt.Println("status: INCOMPLETE — some cases did not complete (see artifact)")
+		fmt.Println("status: INCOMPLETE â€” some cases did not complete (see artifact)")
 		return 1
 	}
-	fmt.Println("status: OK — all cases completed")
+	fmt.Println("status: OK â€” all cases completed")
 	return 0
 }
 
@@ -399,7 +399,7 @@ func cmdCompare(args []string) int {
 		totGainedTP += cc.GainedTP
 		totLostFP += cc.LostFPsA
 		totGainedFP += cc.GainedFPsB
-		fmt.Printf("  case=%s status=%s→%s TP=%d→%d FP=%d→%d FN(A)=%d FN(B)=%d\n",
+		fmt.Printf("  case=%s status=%sâ†’%s TP=%dâ†’%d FP=%dâ†’%d FN(A)=%d FN(B)=%d\n",
 			cc.CaseID, cc.StatusA, cc.StatusB, cc.A.CM.TP, cc.B.CM.TP, cc.A.CM.FP, cc.B.CM.FP, cc.A.CM.FN, cc.B.CM.FN)
 		if verbose {
 			for _, e := range cc.LostExpected {
@@ -416,7 +416,7 @@ func cmdCompare(args []string) int {
 			}
 		}
 	}
-	fmt.Printf("totals: TP %d→%d (Δ+%d/−%d) FP %d→%d (Δ+%d/−%d)\n",
+	fmt.Printf("totals: TP %dâ†’%d (Î”+%d/âˆ’%d) FP %dâ†’%d (Î”+%d/âˆ’%d)\n",
 		cmp.MetricsA.TP, cmp.MetricsB.TP, totGainedTP, totLostTP, cmp.MetricsA.FP, cmp.MetricsB.FP, totGainedFP, totLostFP)
 	if cmp.Incompatible != "ok" {
 		return 2
@@ -457,13 +457,16 @@ func cmdReport(args []string) int {
 	}
 	if out := fv(vals, "out"); out != "" {
 		var b strings.Builder
-		fmt.Fprintf(&b, "# ARTEX v5 benchmark report — %s\n\n", ra.Manifest.RunID)
+		fmt.Fprintf(&b, "# ARTEX v5 benchmark report â€” %s\n\n", ra.Manifest.RunID)
 		fmt.Fprintf(&b, "- mode: %s, suite: %s@%s, version: %s\n", ra.Manifest.Mode, ra.Manifest.BenchmarkSuite, ra.Manifest.SuiteVersion, ra.Manifest.Version)
 		fmt.Fprintf(&b, "- git head: %s\n\n", ra.Manifest.GitHead)
 		fmt.Fprintf(&b, "| case | status | TP | FP | TN | FN | precision | recall | evidence |\n|---|---|---|---|---|---|---|---|---|\n")
 		for _, c := range ra.Cases {
-			fmt.Fprintf(&b, "| %s | %s | %d | %d | %d | %d | %.3f | %.3f | %.3f |\n",
-				c.CaseID, c.Status, c.Metrics.TP, c.Metrics.FP, c.Metrics.TN, c.Metrics.FN, c.Metrics.Precision, c.Metrics.Recall, c.Metrics.EvidenceValidityRate)
+			fmt.Fprintf(&b, "| %s | %s | %d | %d | %d | %d | %s | %s | %s |\n",
+				c.CaseID, c.Status, c.Metrics.TP, c.Metrics.FP, c.Metrics.TN, c.Metrics.FN,
+				metricText(c.Metrics, "precision", c.Metrics.Precision),
+				metricText(c.Metrics, "recall", c.Metrics.Recall),
+				metricText(c.Metrics, "evidence_validity_rate", c.Metrics.EvidenceValidityRate))
 		}
 		_ = os.WriteFile(out, []byte(b.String()), 0o600)
 		fmt.Printf("report written: %s\n", out)
@@ -473,10 +476,24 @@ func cmdReport(args []string) int {
 
 func printSummary(sm *SuiteMetrics, cases []CaseMetrics) {
 	fmt.Printf("suite=%s mode=%s cases=%d\n", sm.SuiteID, sm.Mode, len(cases))
-	fmt.Printf("micro: TP=%d FP=%d TN=%d FN=%d precision=%.3f recall=%.3f f1=%.3f specificity=%.3f\n",
-		sm.Micro.TP, sm.Micro.FP, sm.Micro.TN, sm.Micro.FN, sm.Micro.Precision, sm.Micro.Recall, sm.Micro.F1, sm.Micro.Specificity)
-	fmt.Printf("case completion: %d/%d (%.1f%%) evidence validity: %.3f finding evidence coverage: %.3f\n",
-		sm.CaseCompletionCount, len(cases), sm.Micro.CaseCompletionRate*100, sm.Micro.EvidenceValidityRate, sm.Micro.FindingEvidenceCoverage)
+	mi := sm.Micro
+	fmt.Printf("micro: TP=%d FP=%d TN=%d FN=%d precision=%s recall=%s f1=%s specificity=%s\n",
+		mi.TP, mi.FP, mi.TN, mi.FN,
+		metricText(mi, "precision", mi.Precision), metricText(mi, "recall", mi.Recall),
+		metricText(mi, "f1", mi.F1), metricText(mi, "specificity", mi.Specificity))
+	if len(mi.UndefinedMetrics) > 0 {
+		fmt.Printf("  undefined micro metrics (zero denominator, NOT zero): %s\n", strings.Join(mi.UndefinedMetrics, ", "))
+	}
+	ma := sm.Macro
+	fmt.Printf("macro: precision=%s (n=%d) recall=%s (n=%d) f1=%s (n=%d) specificity=%s (n=%d)\n",
+		fmtOpt(ma.Precision, ma.PrecisionCases), ma.PrecisionCases,
+		fmtOpt(ma.Recall, ma.RecallCases), ma.RecallCases,
+		fmtOpt(ma.F1, ma.F1Cases), ma.F1Cases,
+		fmtOpt(ma.Specificity, ma.SpecificityCases), ma.SpecificityCases)
+	fmt.Printf("case completion: %d/%d (%.1f%%) evidence validity: %s finding evidence coverage: %s\n",
+		sm.CaseCompletionCount, len(cases), mi.CaseCompletionRate*100,
+		metricText(mi, "evidence_validity_rate", mi.EvidenceValidityRate),
+		metricText(mi, "finding_evidence_coverage", mi.FindingEvidenceCoverage))
 	fmt.Printf("reliability: tasks=%d completed, failed=%d timed_out=%d incomplete=%d, tools invoked=%d failed=%d, evidence-check failures=%d\n",
 		sm.Reliability.TasksCompleted, sm.Reliability.TasksFailed, sm.Reliability.TasksTimedOut,
 		sm.Reliability.IncompleteResults, sm.Reliability.ToolInvocations, sm.Reliability.ToolFailures, sm.Reliability.EvidenceValidationFailures)
@@ -509,8 +526,8 @@ func printSummary(sm *SuiteMetrics, cases []CaseMetrics) {
 func fmtDur(ms float64) string { return fmt.Sprintf("%.0fms", ms) }
 
 // cmdRunPlanning runs a planning suite through the planning runner. Modes:
-//   offline — real Planner.Plan path (scripted provider, real add_intent tool)
-//   legacy  — pre-IX.2.2 write path (AddNode), for a reproducible before/after
+//   offline â€” real Planner.Plan path (scripted provider, real add_intent tool)
+//   legacy  â€” pre-IX.2.2 write path (AddNode), for a reproducible before/after
 func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 	if mode == "" {
 		mode = "offline"
@@ -563,10 +580,10 @@ func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 	fmt.Print(art.Summary())
 	fmt.Printf("\nartifact: %s\n", path)
 	if art.Metrics.Passed != art.Metrics.MeasuredCases {
-		fmt.Println("status: FAIL — planning ground truth not satisfied (see artifact)")
+		fmt.Println("status: FAIL â€” planning ground truth not satisfied (see artifact)")
 		return 1
 	}
-	fmt.Println("status: OK — all measured planning cases satisfied ground truth")
+	fmt.Println("status: OK â€” all measured planning cases satisfied ground truth")
 	return 0
 }
 
@@ -575,7 +592,7 @@ func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 // budget, prints the active model identity (never secrets) and limits first,
 // stops on budget exhaustion, and writes one artifact per repetition plus a
 // per-case consistency summary.
-func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, flagMaxCalls, flagMaxTokens int) int {
+func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, flagMaxCalls, flagTotalCalls, flagMaxTokens int) int {
 	if mode != "live" {
 		fmt.Fprintf(os.Stderr, "live suite %s requires -mode live (got %q); offline scripted runs are never labeled live\n", suite.SuiteID, mode)
 		return 2
@@ -583,7 +600,7 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 	if repetitions <= 0 {
 		repetitions = 1
 	}
-	maxCalls, maxTokens, gerr := LiveGate(envGet, flagMaxCalls, flagMaxTokens)
+	maxCalls, maxTotalCalls, maxTokens, gerr := LiveGate(envGet, flagMaxCalls, flagTotalCalls, flagMaxTokens)
 	if gerr != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", gerr)
 		return 2
@@ -634,31 +651,31 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 	}
 	runner.SetProvider(prov)
 
-	tokenNote := "not enforced"
-	if maxTokens > 0 {
-		tokenNote = strconv.Itoa(maxTokens)
-	}
 	fmt.Printf("LIVE benchmark starting\n")
 	fmt.Printf("  suite=%s mode=live fixtures=%s repetitions=%d cases=%d\n", suite.SuiteID, lab.Version, repetitions, len(suite.Cases))
 	fmt.Printf("  provider profile=%s model=%s (secret never printed)\n", profName, model)
-	fmt.Printf("  budget: max_provider_calls_per_case=%d max_total_tokens=%s\n", maxCalls, tokenNote)
+	fmt.Printf("  budget: max_provider_calls_per_case=%d max_provider_calls_total=%d max_total_tokens=%d\n", maxCalls, maxTotalCalls, maxTokens)
 	fmt.Printf("  targets: loopback synthetic fixtures only (127.0.0.1, ephemeral ports)\n")
 
-	budget := &Budget{MaxCallsPerCase: maxCalls, MaxTotalTokens: maxTokens}
+	budget := &Budget{MaxCallsPerCase: maxCalls, MaxCallsTotal: maxTotalCalls, MaxTotalTokens: maxTokens}
 	// Per-case execution limits from case data are honored by RunLiveCase
 	// (fixture requests, tool invocations, timeout); provider calls/tokens by
 	// the budget wrapper.
 
 	type repSummary struct {
-		RunID   string `json:"run_id"`
-		Rep     int    `json:"rep"`
-		TP      int    `json:"tp"`
-		FP      int    `json:"fp"`
-		TN      int    `json:"tn"`
-		FN      int    `json:"fn"`
-		Calls   int    `json:"provider_calls"`
-		Tokens  int    `json:"tokens"`
-		Stopped bool   `json:"budget_stopped"`
+		RunID        string `json:"run_id"`
+		Rep          int    `json:"rep"`
+		TP           int    `json:"tp"`
+		FP           int    `json:"fp"`
+		TN           int    `json:"tn"`
+		FN           int    `json:"fn"`
+		Completed    int    `json:"completed_cases"`
+		Calls        int    `json:"provider_calls"`        // delta for this repetition only
+		Tokens       int    `json:"tokens"`                // delta for this repetition only
+		Rejected     int    `json:"rejected_calls"`        // delta for this repetition only
+		TotalCalls   int    `json:"total_provider_calls"`  // cumulative at repetition end
+		TotalTokens  int    `json:"total_tokens"`          // cumulative at repetition end
+		Stopped      bool   `json:"budget_stopped"`
 	}
 	var summaries []repSummary
 	// Per-case detection consistency across repetitions.
@@ -668,6 +685,7 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 	runStart := time.Now().UTC()
 
 	for rep := 1; rep <= repetitions; rep++ {
+		repStart := budget.Snapshot()
 		repDir := outDir0
 		if repetitions > 1 {
 			repDir = filepath.Join(outDir0, fmt.Sprintf("rep-%d", rep))
@@ -740,10 +758,19 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 		}
 		fmt.Printf("rep %d/%d artifact: %s\n", rep, repetitions, artifactPath)
 		printSummary(&sm, results)
+		repDelta := repStart.DeltaSince(budget)
+		completedCases := 0
+		for _, c := range results {
+			if c.Status == "completed" {
+				completedCases++
+			}
+		}
 		summaries = append(summaries, repSummary{
 			RunID: manifest.RunID, Rep: rep,
 			TP: sm.Micro.TP, FP: sm.Micro.FP, TN: sm.Micro.TN, FN: sm.Micro.FN,
-			Calls: budget.Calls(), Tokens: budget.Tokens(), Stopped: stopped,
+			Completed: completedCases,
+			Calls: repDelta.Calls, Tokens: repDelta.Tokens, Rejected: repDelta.Rejected,
+			TotalCalls: budget.Calls(), TotalTokens: budget.Tokens(), Stopped: stopped,
 		})
 		if stopped {
 			break
@@ -764,10 +791,10 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 		fmt.Printf("repetitions summary: %s\n", summaryPath)
 	}
 	if !allOK {
-		fmt.Println("status: INCOMPLETE — some cases did not complete or budget was exhausted (see artifacts)")
+		fmt.Println("status: INCOMPLETE â€” some cases did not complete or budget was exhausted (see artifacts)")
 		return 1
 	}
-	fmt.Println("status: OK — all live cases completed")
+	fmt.Println("status: OK â€” all live cases completed")
 	return 0
 }
 
@@ -777,4 +804,21 @@ func atoiOr(s string, def int) int {
 		return def
 	}
 	return n
+}
+
+// metricText renders a ratio, distinguishing an undefined metric from a
+// measured zero.
+func metricText(m Metrics, name string, v float64) string {
+	if !isDefined(m, name) {
+		return "undefined"
+	}
+	return fmt.Sprintf("%.3f", v)
+}
+
+// fmtOpt renders a macro average, "-" when no case contributed.
+func fmtOpt(v float64, n int) string {
+	if n == 0 {
+		return "undefined"
+	}
+	return fmt.Sprintf("%.3f", v)
 }

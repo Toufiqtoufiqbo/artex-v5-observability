@@ -47,18 +47,43 @@ type Metrics struct {
 
 func (m Metrics) Completed() bool { return m.CaseCompletionRate > 0 }
 
+// ratio returns (value, defined): a zero denominator is undefined, never a
+// measured zero.
+func ratio(num, den int) (float64, bool) {
+	if den <= 0 {
+		return 0, false
+	}
+	return float64(num) / float64(den), true
+}
+
 // ComputeMetrics computes all §D2 detection metrics from the confusion matrix and
-// the match result.
+// the match result. Undefined ratios (zero denominator) are listed in
+// UndefinedMetrics and left at 0; the JSON keeps the float for compatibility and
+// every consumer must check the list before treating 0 as a measurement.
 func ComputeMetrics(cm ConfusionMatrix, mr MatchResult, actualFindings []ActualFinding, expectedCount int) Metrics {
 	m := Metrics{TP: cm.TP, FP: cm.FP, TN: cm.TN, FN: cm.FN}
-	m.Precision = divOr0(cm.TP, cm.TP+cm.FP)
-	m.Recall = divOr0(cm.TP, cm.TP+cm.FN)
-	m.Specificity = divOr0(cm.TN, cm.TN+cm.FP)
-	m.FalsePositiveRate = divOr0(cm.FP, cm.TN+cm.FP)
-	m.FalseNegativeRate = divOr0(cm.FN, cm.TP+cm.FN)
-	m.Accuracy = divOr0(cm.TP+cm.TN, cm.Total())
-	m.F1 = divOr0f(2*m.Precision*m.Recall, m.Precision+m.Recall)
-	if cm.TP > 0 && m.Precision+m.Recall == 0 {
+	var ok bool
+	if m.Precision, ok = ratio(cm.TP, cm.TP+cm.FP); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "precision")
+	}
+	if m.Recall, ok = ratio(cm.TP, cm.TP+cm.FN); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "recall")
+	}
+	if m.Specificity, ok = ratio(cm.TN, cm.TN+cm.FP); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "specificity")
+	}
+	if m.FalsePositiveRate, ok = ratio(cm.FP, cm.TN+cm.FP); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "false_positive_rate")
+	}
+	if m.FalseNegativeRate, ok = ratio(cm.FN, cm.TP+cm.FN); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "false_negative_rate")
+	}
+	if m.Accuracy, ok = ratio(cm.TP+cm.TN, cm.Total()); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "accuracy")
+	}
+	if m.Precision+m.Recall > 0 && isDefined(m, "precision") && isDefined(m, "recall") {
+		m.F1 = 2 * m.Precision * m.Recall / (m.Precision + m.Recall)
+	} else {
 		m.UndefinedMetrics = append(m.UndefinedMetrics, "f1")
 	}
 	m.ExpectedFindings = expectedCount
@@ -78,10 +103,8 @@ func ComputeMetrics(cm ConfusionMatrix, mr MatchResult, actualFindings []ActualF
 		}
 	}
 	m.FindingsTotal = len(actualFindings)
-	if den := m.FindingsTotal - m.FindingsWithoutEvidence; den > 0 {
-		m.EvidenceValidityRate = divOr0(m.EvidenceValidFindings, den)
-	} else if m.FindingsTotal > 0 {
-		m.EvidenceValidityRate = 0 // all findings have no evidence: nothing to verify
+	if m.EvidenceValidityRate, ok = ratio(m.EvidenceValidFindings, m.FindingsTotal-m.FindingsWithoutEvidence); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "evidence_validity_rate")
 	}
 	matchedValid := 0
 	for _, mm := range mr.Matched {
@@ -89,8 +112,20 @@ func ComputeMetrics(cm ConfusionMatrix, mr MatchResult, actualFindings []ActualF
 			matchedValid++
 		}
 	}
-	m.FindingEvidenceCoverage = divOr0(matchedValid, expectedCount)
+	if m.FindingEvidenceCoverage, ok = ratio(matchedValid, expectedCount); !ok {
+		m.UndefinedMetrics = append(m.UndefinedMetrics, "finding_evidence_coverage")
+	}
 	return m
+}
+
+// isDefined reports whether metric was actually measured for m.
+func isDefined(m Metrics, metric string) bool {
+	for _, u := range m.UndefinedMetrics {
+		if u == metric {
+			return false
+		}
+	}
+	return true
 }
 
 func divOr0(num, den int) float64 {
@@ -209,8 +244,17 @@ type CaseMetrics struct {
 	// provider identity that drove it, and how many fixture requests it made.
 	FixtureID       string `json:"fixture_id,omitempty"`
 	FixtureVersion  string `json:"fixture_version,omitempty"`
+	FixtureOrigin   string `json:"fixture_origin,omitempty"`
 	Provider        string `json:"provider,omitempty"`
 	FixtureRequests int64  `json:"fixture_requests,omitempty"`
+	// Phase 2.3.1 budget accounting for this case (provider calls/tokens are
+	// the per-case delta; rejected calls were refused before reaching the
+	// provider). ToolBudgetRejected counts dispatches refused by the per-task
+	// tool cap.
+	ProviderCalls         int `json:"provider_calls,omitempty"`
+	ProviderTokens        int `json:"provider_tokens,omitempty"`
+	ProviderCallsRejected int `json:"provider_calls_rejected,omitempty"`
+	ToolBudgetRejected    int `json:"tool_budget_rejected,omitempty"`
 }
 
 // DedupMetrics is the per-case delta of the finding dedup lifecycle counters.
@@ -238,12 +282,18 @@ type SuiteMetrics struct {
 }
 
 type MacroMetrics struct {
-	Cases          int     `json:"cases"`
-	Precision      float64 `json:"precision"`
-	Recall         float64 `json:"recall"`
-	F1             float64 `json:"f1"`
-	Specificity    float64 `json:"specificity"`
-	CompletedCases int     `json:"completed_cases"`
+	Cases       int     `json:"cases"`
+	Precision   float64 `json:"precision"`
+	Recall      float64 `json:"recall"`
+	F1          float64 `json:"f1"`
+	Specificity float64 `json:"specificity"`
+	// Contributors counts the cases whose value was defined and therefore
+	// entered each average (an undefined metric is never averaged as 0).
+	PrecisionCases   int `json:"precision_cases"`
+	RecallCases      int `json:"recall_cases"`
+	F1Cases          int `json:"f1_cases"`
+	SpecificityCases int `json:"specificity_cases"`
+	CompletedCases   int `json:"completed_cases"`
 }
 
 func ComputeSuiteMetrics(suite *Suite, results []CaseMetrics, mode string) SuiteMetrics {
@@ -253,6 +303,7 @@ func ComputeSuiteMetrics(suite *Suite, results []CaseMetrics, mode string) Suite
 	}
 	var tot ConfusionMatrix
 	var prec, rec, f1, spec float64
+	var precN, recN, f1N, specN int
 	completed := 0
 	var matches []FindingMatch
 	var actuals []ActualFinding
@@ -267,10 +318,22 @@ func ComputeSuiteMetrics(suite *Suite, results []CaseMetrics, mode string) Suite
 			completed++
 		}
 		m := c.Metrics
-		prec += m.Precision
-		rec += m.Recall
-		f1 += m.F1
-		spec += m.Specificity
+		if isDefined(m, "precision") {
+			prec += m.Precision
+			precN++
+		}
+		if isDefined(m, "recall") {
+			rec += m.Recall
+			recN++
+		}
+		if isDefined(m, "f1") {
+			f1 += m.F1
+			f1N++
+		}
+		if isDefined(m, "specificity") {
+			spec += m.Specificity
+			specN++
+		}
 		matches = append(matches, c.MatchResult.Matched...)
 		actuals = append(actuals, c.ActualFindings...)
 		totalDur = append(totalDur, c.Timings.TotalTaskDuration.Samples...)
@@ -306,10 +369,19 @@ func ComputeSuiteMetrics(suite *Suite, results []CaseMetrics, mode string) Suite
 	if len(results) > 0 {
 		out.Micro.CaseCompletionRate = divOr0(completed, len(results))
 	}
-	n := float64(len(results))
-	if n > 0 {
-		out.Macro = MacroMetrics{Cases: len(results), CompletedCases: completed,
-			Precision: prec / n, Recall: rec / n, F1: f1 / n, Specificity: spec / n}
+	out.Macro = MacroMetrics{Cases: len(results), CompletedCases: completed,
+		PrecisionCases: precN, RecallCases: recN, F1Cases: f1N, SpecificityCases: specN}
+	if precN > 0 {
+		out.Macro.Precision = prec / float64(precN)
+	}
+	if recN > 0 {
+		out.Macro.Recall = rec / float64(recN)
+	}
+	if f1N > 0 {
+		out.Macro.F1 = f1 / float64(f1N)
+	}
+	if specN > 0 {
+		out.Macro.Specificity = spec / float64(specN)
 	}
 	out.CaseCompletionCount = completed
 	out.ModelUsage = ModelUsage{Calls: calls, InputTokens: inputTokens, OutputTokens: outputTokens,

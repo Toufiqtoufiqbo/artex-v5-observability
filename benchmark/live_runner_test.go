@@ -4,8 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"iter"
+	"net"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/norma/llm"
@@ -91,4 +96,122 @@ func TestLiveScopeDeniesExternalBeforeDial(t *testing.T) {
 	if err := agent.CheckScopeForTask(424242, "http://8.8.8.8/"); !errors.Is(err, agent.ErrScopeEmpty) {
 		t.Fatalf("empty scope external IP: %v, want ErrScopeEmpty", err)
 	}
+}
+
+// blockingProvider never returns until its context ends: used to exercise a
+// real timeout.
+type blockingProvider struct{}
+
+func (blockingProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		<-ctx.Done()
+		yield(llm.StreamEvent{}, ctx.Err())
+	}
+}
+
+func (blockingProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	<-ctx.Done()
+	return llm.Message{}, "", llm.Usage{}, ctx.Err()
+}
+
+func assertLiveResidueGone(t *testing.T, r *Runner, res CaseMetrics) {
+	t.Helper()
+	if res.TaskID != "" {
+		id, _ := strconv.ParseInt(res.TaskID, 10, 64)
+		if task, err := r.pg.GetTask(id); err != nil || task != nil {
+			t.Fatalf("task %s remains: %v %v", res.TaskID, task, err)
+		}
+		var findings int
+		if err := r.pg.QueryRow(`SELECT COUNT(*) FROM findings WHERE task_id=$1`, id).Scan(&findings); err != nil {
+			t.Fatal(err)
+		}
+		if findings != 0 {
+			t.Fatalf("%d findings remain for task %s", findings, res.TaskID)
+		}
+		scopes, err := r.mgr.Assets().ListTaskScope(id)
+		if err != nil || len(scopes) != 0 {
+			t.Fatalf("scope rows remain: %v %v", scopes, err)
+		}
+		if err := agent.CheckScopeForTask(id, "http://127.0.0.1:1/"); !errors.Is(err, agent.ErrScopeMissing) {
+			t.Fatalf("in-memory scope remains: %v", err)
+		}
+	}
+	if res.FixtureOrigin != "" {
+		addr := strings.TrimPrefix(res.FixtureOrigin, "http://")
+		if conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond); err == nil {
+			_ = conn.Close()
+			t.Fatalf("fixture listener %s remains", addr)
+		}
+	}
+}
+
+func TestLiveCleanupOnEveryExitPath(t *testing.T) {
+	if os.Getenv("ARTEX_PG_DSN") == "" {
+		t.Skip("benchmark requires a disposable ARTEX_PG_DSN")
+	}
+	var c *Case
+	for _, cc := range LiveSyntheticSuite().Cases {
+		if cc.ID == "live_xss_reflected" {
+			c = cc
+		}
+	}
+	if c == nil {
+		t.Fatal("live_xss_reflected missing")
+	}
+	runner, err := NewLiveRunner(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Close()
+	scripted := func(origin string) (llm.Provider, error) {
+		return NewScriptedProvider(liveTestScriptForOrigin(origin)), nil
+	}
+	liveProviderFor = scripted
+	t.Cleanup(func() { liveProviderFor = nil; liveFaultInject = nil })
+
+	for _, stage := range []string{"fixture", "task", "scope", "intent", "provider", "collect"} {
+		t.Run("fault-"+stage, func(t *testing.T) {
+			liveFaultInject = func(s string) error {
+				if s == stage {
+					return errors.New("injected failure")
+				}
+				return nil
+			}
+			defer func() { liveFaultInject = nil }()
+			res, _ := runner.RunLiveCase(context.Background(), c, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
+			assertLiveResidueGone(t, runner, res)
+		})
+	}
+
+	t.Run("budget-exhaustion", func(t *testing.T) {
+		res, _ := runner.RunLiveCase(context.Background(), c, &Budget{MaxCallsPerCase: 1, MaxCallsTotal: 1, MaxTotalTokens: 1000})
+		assertLiveResidueGone(t, runner, res)
+	})
+
+	t.Run("cancelled-context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		res, _ := runner.RunLiveCase(ctx, c, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
+		assertLiveResidueGone(t, runner, res)
+		if res.Status != "cancelled" && res.Status != "incomplete" {
+			t.Fatalf("status=%q, want cancelled/incomplete", res.Status)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		c2 := *c
+		c2.ExecutionLimits.TimeoutSeconds = 1
+		liveProviderFor = func(string) (llm.Provider, error) { return blockingProvider{}, nil }
+		defer func() { liveProviderFor = scripted }()
+		res, _ := runner.RunLiveCase(context.Background(), &c2, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
+		assertLiveResidueGone(t, runner, res)
+		if res.Status != "timed_out" {
+			t.Fatalf("status=%q, want timed_out", res.Status)
+		}
+	})
+
+	t.Run("normal-completion", func(t *testing.T) {
+		res, _ := runner.RunLiveCase(context.Background(), c, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
+		assertLiveResidueGone(t, runner, res)
+	})
 }

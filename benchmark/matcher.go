@@ -46,6 +46,11 @@ func (e ExpectedFinding) matches(a ActualFinding) bool {
 	if e.Severity != "" && normalizeText(e.Severity) != normalizeText(a.Severity) {
 		return false
 	}
+	// A finding whose evidence was actively contradicted is not a supported
+	// true positive when the ground truth requires verified evidence.
+	if e.EvidenceRequired && a.EvidenceState == "invalid" {
+		return false
+	}
 	return true
 }
 
