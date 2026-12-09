@@ -57,3 +57,31 @@ project's `UndefinedMetrics` semantics (never silently zero).
 repetition, writes `rep-<n>/run.json` per repetition plus `repetitions.json`,
 and prints per-case detection consistency. With N≤3 these are exploratory
 observations, not statistical performance claims.
+
+## Phase 2.3.1 remediation evidence (commit 43377f7)
+
+- **Budget tests:** per-case cap; total-run cap across cases and repetitions;
+  token boundary reached exactly with output-driven usage; input overshoot is
+  detected and stops further calls; concurrent reservations never
+  oversubscribe (25 goroutines, 100-token budget, exactly 10×10 admitted);
+  cache tokens counted once; cumulative stream usage reconciled by peak;
+  rejected calls never reach the provider; repetition deltas exclude earlier
+  repetitions.
+- **Tool cap tests:** the first disallowed invocation does not execute;
+  exhaustion fires the cancel callback; no-task surfaces are unchanged.
+- **Cleanup tests (DB-gated):** 10 exit paths (fixture, task, scope, intent,
+  provider, collect faults; budget exhaustion; cancelled context; timeout;
+  normal completion) - after each, no task row, finding, scope row, cached
+  scope or fixture listener remains.
+- **Metric tests:** undefined-vs-zero table (no findings, all-negative,
+  FP-only, TP, mixed evidence), true-zero is not undefined, macro excludes
+  undefined values and records contributor counts, TN for expected negatives,
+  invalid evidence is not a TP.
+- **Validation (personally executed):** `go vet ./...` and `go build ./...`
+  exit 0; full `go test ./... -p 1 -count=1` with a disposable PostgreSQL
+  database PASS (server 168.793 s); `go test ./benchmark/... -count=1` PASS;
+  focused `-count=20` PASS for budget/metric/gate tests (2.727 s), tool budget
+  (2.772 s) and lab (2.867 s); cleanup suite `-count=3` PASS (29.779 s).
+  `gofmt` clean on changed files (pre-existing formatting nits in untouched
+  code are unchanged). Local Windows `-race` is not executable (requires cgo).
+- Live benchmark was **not** run in this remediation.

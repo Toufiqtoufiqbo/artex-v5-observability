@@ -91,3 +91,43 @@ Target traffic may reach only the exact fixture origin:
 - `liveProviderFor` is a test-only seam (scripted pipeline integration);
   production live runs never set it, and `RunLiveCase` additionally rejects
   a `*ScriptedProvider` in live mode.
+
+## Phase 2.3.1 remediation (commit 43377f7)
+
+The Phase 2.3 guarantees were tightened after review:
+
+- **Provider calls:** the per-case cap is retained and a **total-run cap**
+  (`Budget.MaxCallsTotal`, across every case and repetition) is enforced in the
+  same locked admission step. A refused call never reaches the underlying
+  provider. Both caps (and the token cap) are mandatory for a live run.
+- **Tokens:** the token cap is mandatory. Each admitted call atomically
+  reserves a slice of the remaining budget; the request's `MaxTokens` is set
+  to that reservation so concurrent calls cannot share it. After the call the
+  reservation is reconciled with actual usage. `Usage.InputTokens` already
+  contains cache tokens in Norma (cache is a subset), so the accounted total is
+  `InputTokens+OutputTokens` exactly once. Streamed usage events are treated as
+  cumulative and reconciled by field-wise peak, never summed.
+  **Honest limit:** input size is unknown before the request, so one in-flight
+  call can overshoot the token cap by its input size; the overshoot is detected,
+  recorded, and stops all further calls. This is not claimed as a
+  mathematically hard bound on input tokens.
+- **Tool invocations:** `agent.GuardToolBudget` wraps the Planner and Worker
+  tool lists. The per-task counter is checked *before* the tool executes; the
+  first disallowed invocation is refused and can cancel the task context.
+  `MaxToolInvocations` is no longer a post-run check.
+- **Cleanup:** `RunLiveCase` registers fixture, provider, allowlist, scope,
+  findings and task cleanup with defers immediately after each resource is
+  acquired; it returns named results so cleanup errors land in the artifact.
+  Failure-injection tests cover fixture, task, scope, intent, provider,
+  collect, budget exhaustion, cancellation, timeout and normal completion, and
+  assert no task, finding, scope row, cached scope or fixture listener remains.
+- **Metrics:** zero denominators are now explicit undefined metrics (precision,
+  recall, specificity, FPR, FNR, accuracy, F1, evidence validity/coverage) and
+  are excluded from macro averages, which record their contributor counts. A
+  true zero remains a measured zero. TN is counted for expected negatives.
+  A finding with *invalid* evidence cannot be a TP when the ground truth
+  requires verified evidence (offline "none" stays structurally matchable;
+  the evidence metrics never treat it as valid).
+- **Repetitions:** each repetition records its own call/token/rejected deltas
+  plus the cumulative totals; `repetitions.json` no longer reports cumulative
+  values as per-repetition measurements.
