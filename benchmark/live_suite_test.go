@@ -6,6 +6,7 @@ import (
 	"iter"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/artex/benchmark/lab"
@@ -558,4 +559,99 @@ func (p *blockingUsageProvider) Stream(ctx context.Context, req llm.CompletionRe
 func (p *blockingUsageProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	<-ctx.Done()
 	return llm.Message{}, "", p.usage, ctx.Err()
+}
+
+// concurrentUsageProvider coordinates two admitted calls: the first blocks
+// until released, the second reports a usage that breaches the budget.
+type concurrentUsageProvider struct {
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	calls   int
+}
+
+func (p *concurrentUsageProvider) next() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	return p.calls
+}
+
+func (p *concurrentUsageProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		switch p.next() {
+		case 1:
+			p.entered <- struct{}{}
+			<-p.release
+			yield(llm.StreamEvent{Usage: llm.Usage{InputTokens: 10}}, nil)
+		default:
+			yield(llm.StreamEvent{Usage: llm.Usage{InputTokens: 20}}, nil)
+		}
+	}
+}
+
+func (p *concurrentUsageProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.next()
+	return llm.Message{}, "end_turn", llm.Usage{}, nil
+}
+
+func TestBudgetConcurrentBreachReconcilesFinalUsage(t *testing.T) {
+	old := liveOutputReserve
+	liveOutputReserve = 10
+	t.Cleanup(func() { liveOutputReserve = old })
+
+	p := &concurrentUsageProvider{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 15, TokenMode: TokenAdvisory}
+	bp := NewBudgetProvider(p, b)
+
+	done := make(chan struct{})
+	go func() {
+		for range bp.Stream(context.Background(), llm.CompletionRequest{}) {
+		}
+		close(done)
+	}()
+	<-p.entered // call 1 admitted and in flight
+
+	// Call 2 breaches while call 1 is still in flight.
+	for range bp.Stream(context.Background(), llm.CompletionRequest{}) {
+	}
+	br := b.Breach()
+	if !br.Detected || br.DetectedUsed != 20 || br.DetectedOvershoot != 5 || br.DetectedInFlight != 1 {
+		t.Fatalf("initial breach = %+v, want detected used=20 overshoot=5 in_flight=1", br)
+	}
+	if br.Finalized {
+		t.Fatal("breach must not be finalized while a call is in flight")
+	}
+
+	close(p.release)
+	<-done
+	br = b.Breach()
+	if br.Used != 30 || br.Overshoot != 15 || br.InFlight != 0 || !br.Finalized {
+		t.Fatalf("final breach = %+v, want reconciled used=30 overshoot=15 in_flight=0 finalized", br)
+	}
+	if br.DetectedUsed != 20 || br.DetectedInFlight != 1 {
+		t.Fatalf("initial detection details lost: %+v", br)
+	}
+	callsBefore := p.calls
+	if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("no admission after a breach: %v", err)
+	}
+	if p.calls != callsBefore {
+		t.Fatal("rejected call reached the provider")
+	}
+}
+
+func TestBudgetBreachCallbackFiresOnce(t *testing.T) {
+	old := liveOutputReserve
+	liveOutputReserve = 10
+	t.Cleanup(func() { liveOutputReserve = old })
+	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 5, TokenMode: TokenAdvisory}
+	var fired atomic.Int64
+	b.SetBreachCallback(func() { fired.Add(1) })
+	b.reserve(llm.CompletionRequest{})
+	b.reconcile(0, llm.Usage{InputTokens: 20})
+	b.reserve(llm.CompletionRequest{}) // rejected
+	if fired.Load() != 1 {
+		t.Fatalf("breach callback fired %d times, want 1", fired.Load())
+	}
 }

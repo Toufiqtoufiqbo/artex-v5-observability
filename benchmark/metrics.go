@@ -267,6 +267,10 @@ type CaseMetrics struct {
 	BudgetBreach *BudgetBreach `json:"budget_breach,omitempty"`
 	// CleanupStatus is "failed" when any resource cleanup reported an error.
 	CleanupStatus string `json:"cleanup_status,omitempty"`
+	// CollectionState is complete|partial|failed for the evidence/finding
+	// collection stages; CollectionFailures names the stages that failed.
+	CollectionState    string   `json:"collection_state,omitempty"`
+	CollectionFailures []string `json:"collection_failures,omitempty"`
 	// FixtureDir is the lab temp directory; kept out of artifacts, used by
 	// cleanup tests to prove it was removed.
 	FixtureDir string `json:"-"`

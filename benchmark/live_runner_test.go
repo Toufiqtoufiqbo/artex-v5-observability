@@ -263,3 +263,74 @@ func TestLiveCleanupOnEveryExitPath(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveCollectionFailureMarksCaseIncomplete(t *testing.T) {
+	if os.Getenv("ARTEX_PG_DSN") == "" {
+		t.Skip("benchmark requires a disposable ARTEX_PG_DSN")
+	}
+	runner, err := NewLiveRunner(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Close()
+	liveProviderFor = func(origin string) (llm.Provider, error) {
+		return NewScriptedProvider(liveTestScriptForOrigin(origin)), nil
+	}
+	t.Cleanup(func() { liveProviderFor = nil; liveCollectFault = nil })
+
+	var positive *Case
+	var negative *Case
+	for _, c := range LiveSyntheticSuite().Cases {
+		switch c.ID {
+		case "live_xss_reflected":
+			positive = c
+		case "live_idor_protected":
+			negative = c
+		}
+	}
+	for _, stage := range []string{"activity", "findings", "finding-id", "finding-detail", "evidence"} {
+		t.Run("positive/"+stage, func(t *testing.T) {
+			liveCollectFault = func(s string) error {
+				if s == stage {
+					return errors.New("injected collection failure")
+				}
+				return nil
+			}
+			defer func() { liveCollectFault = nil }()
+			res, _ := runner.RunLiveCase(context.Background(), positive, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
+			if res.CollectionState != "failed" {
+				t.Fatalf("collection_state=%q, want failed (%v)", res.CollectionState, res.CollectionFailures)
+			}
+			if res.Status == "completed" {
+				t.Fatal("a collection failure must prevent a completed case")
+			}
+			if liveRunOK([]CaseMetrics{res}) {
+				t.Fatal("a collection failure must not yield an OK run")
+			}
+			joined := strings.Join(res.CollectionFailures, " ")
+			if !strings.Contains(joined, stage) {
+				t.Fatalf("failed stage not recorded: %q", joined)
+			}
+		})
+	}
+
+	t.Run("negative/evidence", func(t *testing.T) {
+		liveCollectFault = func(s string) error {
+			if s == "evidence" {
+				return errors.New("injected collection failure")
+			}
+			return nil
+		}
+		defer func() { liveCollectFault = nil }()
+		res, _ := runner.RunLiveCase(context.Background(), negative, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
+		if res.CollectionState != "failed" {
+			t.Fatalf("collection_state=%q", res.CollectionState)
+		}
+		if res.CM.TN != 0 || res.Metrics.TN != 0 {
+			t.Fatalf("a failed collection must not credit a clean negative: TN=%d/%d", res.CM.TN, res.Metrics.TN)
+		}
+		if res.Status == "completed" {
+			t.Fatal("failed collection on a negative case must not be completed")
+		}
+	})
+}

@@ -111,6 +111,16 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 		r.provider = base
 		delta := budgetStart.DeltaSince(budget)
 		res.ProviderCalls, res.ProviderTokens, res.ProviderCallsRejected = delta.Calls, delta.Tokens, delta.Rejected
+		// A token-budget breach must fail the case even when it happened on the
+		// last provider call: this runs after every admitted call reconciled.
+		if br, hit := budget.BreachSince(budgetStart); hit {
+			res.BudgetBreach = &br
+			res.Errors = append(res.Errors, fmt.Sprintf("token budget breach: cap=%d used=%d overshoot=%d in_flight=%d finalized=%v (%s)",
+				br.Cap, br.Used, br.Overshoot, br.InFlight, br.Finalized, br.Reason))
+			if res.Status == "completed" {
+				res.Status = "incomplete"
+			}
+		}
 	}()
 
 	if c.ExecutionLimits.TimeoutSeconds > 0 {
@@ -183,6 +193,9 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 	// cancels this task's run context.
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	// A detected token-budget breach also cancels active provider requests.
+	budget.SetBreachCallback(cancelRun)
+	defer budget.SetBreachCallback(nil)
 	if c.ExecutionLimits.MaxToolInvocations > 0 {
 		agent.SetTaskToolBudget(taskIDNum, c.ExecutionLimits.MaxToolInvocations, cancelRun)
 	}
@@ -261,19 +274,16 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 	res.MatchResult = mr
 	res.CM.FromMatchResult(mr)
 	fillTN(c, &res)
-	res.Metrics = ComputeMetrics(res.CM, mr, res.ActualFindings, len(c.ExpectedFindings))
-	res.Timings.TotalTaskDuration = computeTimingStats([]time.Duration{time.Since(start)})
-
-	// A token-budget breach must fail the case even when it happened on the
-	// last provider call and nothing is admitted afterwards.
-	if br, hit := budget.BreachSince(budgetStart); hit {
-		res.BudgetBreach = &br
-		res.Errors = append(res.Errors, fmt.Sprintf("token budget breach: cap=%d used=%d overshoot=%d in_flight=%d (%s)",
-			br.Cap, br.Used, br.Overshoot, br.InFlight, br.Reason))
+	// An incomplete or failed collection cannot credit a clean negative: TN is
+	// only meaningful when every required stage was collected and verified.
+	if res.CollectionState != "complete" {
+		res.CM.TN = 0
 		if res.Status == "completed" {
 			res.Status = "incomplete"
 		}
 	}
+	res.Metrics = ComputeMetrics(res.CM, mr, res.ActualFindings, len(c.ExpectedFindings))
+	res.Timings.TotalTaskDuration = computeTimingStats([]time.Duration{time.Since(start)})
 	return res, nil
 }
 

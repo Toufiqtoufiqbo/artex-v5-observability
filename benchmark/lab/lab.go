@@ -55,10 +55,19 @@ func (h *Handle) Reset() { h.requests.Store(0) }
 func (h *Handle) SetRequestLimit(n int64) { h.limit.Store(n) }
 
 // Close stops the server and removes the temporary directory.
+// closeFault is a test-only seam for deterministic cleanup-failure injection;
+// production leaves it nil.
+var closeFault func(*Handle) error
+
 // Close stops the server and removes the temporary directory. Both errors are
 // returned (joined) so a caller never assumes a resource was released.
 func (h *Handle) Close() error {
 	var errs []error
+	if closeFault != nil {
+		if err := closeFault(h); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if h.srv != nil {
 		if err := h.srv.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("stop fixture server: %w", err))
@@ -481,14 +490,21 @@ func ValidateAll(ctx context.Context) (map[string]bool, error) {
 			return !strings.Contains(b, MarkerTraversal)
 		},
 	}
+	var errs []error
 	for _, id := range IDs() {
 		h, err := Start(id)
 		if err != nil {
-			return out, fmt.Errorf("start %s: %w", id, err)
+			out[id] = false
+			errs = append(errs, fmt.Errorf("start %s: %w", id, err))
+			continue
 		}
 		probe, ok := probes[id]
 		out[id] = ok && probe(h.Origin)
-		_ = h.Close()
+		if cerr := h.Close(); cerr != nil {
+			// A fixture whose cleanup failed is not a successful validation.
+			out[id] = false
+			errs = append(errs, fmt.Errorf("%s cleanup: %w", id, cerr))
+		}
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }

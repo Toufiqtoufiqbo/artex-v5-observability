@@ -53,15 +53,23 @@ const (
 // time; a var only so tests can exercise boundaries with small numbers.
 var liveOutputReserve = 8192
 
-// BudgetBreach records an actual budget violation.
+// BudgetBreach records an actual budget violation. Detected* fields preserve
+// the first detection event; Used/Overshoot/InFlight are continuously
+// reconciled until every admitted call has returned (Finalized).
 type BudgetBreach struct {
-	Detected  bool      `json:"detected"`
-	Reason    string    `json:"reason,omitempty"`
-	Mode      TokenMode `json:"mode,omitempty"`
-	Cap       int       `json:"cap,omitempty"`
-	Used      int       `json:"used,omitempty"`
-	Overshoot int       `json:"overshoot,omitempty"`
-	InFlight  int       `json:"in_flight,omitempty"`
+	Detected bool      `json:"detected"`
+	Reason   string    `json:"reason,omitempty"`
+	Mode     TokenMode `json:"mode,omitempty"`
+	Cap      int       `json:"cap,omitempty"`
+
+	Used      int `json:"used,omitempty"`
+	Overshoot int `json:"overshoot,omitempty"`
+	InFlight  int `json:"in_flight,omitempty"`
+
+	DetectedUsed      int  `json:"detected_used,omitempty"`
+	DetectedOvershoot int  `json:"detected_overshoot,omitempty"`
+	DetectedInFlight  int  `json:"detected_in_flight,omitempty"`
+	Finalized         bool `json:"finalized,omitempty"`
 }
 
 // Budget is the shared live-run budget (all cases and repetitions).
@@ -70,17 +78,21 @@ type Budget struct {
 	MaxCallsTotal   int
 	MaxTotalTokens  int
 	TokenMode       TokenMode
+	// ProviderFormat is the Norma adapter format in use (llm_profiles.format);
+	// strict mode refuses formats whose request bounding has not been verified.
+	ProviderFormat string
 
-	mu         sync.Mutex
-	caseCalls  int
-	totalCalls int
-	rejected   int
-	tokens     int
-	reserved   int
-	inflight   int
-	exceeded   bool
-	breach     BudgetBreach
-	breachGen  int
+	mu           sync.Mutex
+	caseCalls    int
+	totalCalls   int
+	rejected     int
+	tokens       int
+	reserved     int
+	inflight     int
+	exceeded     bool
+	breach       BudgetBreach
+	breachGen    int
+	breachNotify func()
 }
 
 func (b *Budget) mode() TokenMode {
@@ -125,6 +137,14 @@ func (b *Budget) Reserved() int {
 	return b.reserved
 }
 
+// SetBreachCallback installs (or clears with nil) a function invoked exactly
+// once when a breach is first detected, e.g. to cancel active requests.
+func (b *Budget) SetBreachCallback(fn func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.breachNotify = fn
+}
+
 // Breach returns the recorded breach (Detected=false when none occurred).
 func (b *Budget) Breach() BudgetBreach {
 	b.mu.Lock()
@@ -165,15 +185,41 @@ func (b *Budget) rejectLocked(kind error, detail string) error {
 	return fmt.Errorf("%w: per-case=%d total=%d tokens=%d", kind, b.MaxCallsPerCase, b.MaxCallsTotal, b.MaxTotalTokens)
 }
 
-// inputTokenUpperBound returns a true upper bound on the input tokens of req:
-// the byte length of its JSON encoding. Every token covers at least one byte,
-// so tokens <= bytes. JSON escaping only adds bytes, keeping the bound valid.
+// strictInputMargin covers adapter framing that is not present in the internal
+// request (role labels, separators, protocol metadata). It is added to the
+// serialized-request bound; the wire-request tests below verify that each
+// supported adapter stays within it.
+var strictInputMargin = 64
+
+// strictSupportedFormats are the Norma adapters whose final wire request has
+// been verified (strict_bound_test.go) to stay within the strict input bound.
+var strictSupportedFormats = map[string]bool{"openai": true, "anthropic": true, "openai-responses": true}
+
+// CheckStrictSupport refuses strict token mode for a provider format whose
+// request bounding has not been verified. Advisory mode is unaffected.
+func (b *Budget) CheckStrictSupport() error {
+	if b.mode() != TokenStrict {
+		return nil
+	}
+	if b.ProviderFormat == "" {
+		return fmt.Errorf("strict token mode requires a known provider format; use -token-mode advisory to opt into the weaker output-only reservation")
+	}
+	if !strictSupportedFormats[b.ProviderFormat] {
+		return fmt.Errorf("strict token mode is not supported for provider format %q (verified: openai, anthropic, openai-responses); use -token-mode advisory explicitly or a verified provider", b.ProviderFormat)
+	}
+	return nil
+}
+
+// inputTokenUpperBound returns a conservative upper bound on the input tokens
+// of req: the byte length of its JSON encoding plus the adapter-framing margin.
+// Every token covers at least one byte, so tokens <= bytes; JSON escaping only
+// adds bytes. The margin is justified by the wire-request verification tests.
 func inputTokenUpperBound(req llm.CompletionRequest) (int, error) {
 	b, err := json.Marshal(req)
 	if err != nil {
 		return 0, err
 	}
-	return len(b), nil
+	return len(b) + strictInputMargin, nil
 }
 
 // reserve atomically admits one call and reserves token headroom.
@@ -239,10 +285,11 @@ func (b *Budget) reserve(req llm.CompletionRequest) (reservation, outputCap int,
 }
 
 // reconcile releases a reservation and records actual usage exactly once.
+// After a breach it keeps updating the final usage/overshoot figures until
+// every admitted call has reconciled, while preserving the first detection.
 func (b *Budget) reconcile(reservation int, used llm.Usage) {
 	actual := used.InputTokens + used.OutputTokens // cache tokens are a subset of input
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.reserved -= reservation
 	if b.reserved < 0 {
 		b.reserved = 0
@@ -251,24 +298,42 @@ func (b *Budget) reconcile(reservation int, used llm.Usage) {
 		b.inflight--
 	}
 	b.tokens += actual
-	if b.exceeded || b.MaxTotalTokens <= 0 {
-		return
+	firstDetection := false
+	if b.MaxTotalTokens > 0 {
+		reason := ""
+		if !b.exceeded {
+			if b.tokens > b.MaxTotalTokens {
+				reason = "token cap exceeded"
+			} else if b.mode() == TokenStrict && reservation > 0 && actual > reservation {
+				reason = "strict input-token bound violated"
+			}
+		}
+		if reason != "" {
+			b.exceeded = true
+			b.breachGen++
+			firstDetection = true
+			b.breach = BudgetBreach{Detected: true, Reason: reason, Mode: b.mode(),
+				Cap: b.MaxTotalTokens, Used: b.tokens, InFlight: b.inflight,
+				DetectedUsed: b.tokens, DetectedInFlight: b.inflight}
+			if b.tokens > b.MaxTotalTokens {
+				b.breach.DetectedOvershoot = b.tokens - b.MaxTotalTokens
+			}
+		}
+		if b.exceeded {
+			// Keep the reconciled figures current; never leave a stale overshoot.
+			b.breach.Used = b.tokens
+			b.breach.InFlight = b.inflight
+			b.breach.Overshoot = 0
+			if b.tokens > b.breach.Cap {
+				b.breach.Overshoot = b.tokens - b.breach.Cap
+			}
+			b.breach.Finalized = b.inflight == 0
+		}
 	}
-	reason := ""
-	if b.tokens > b.MaxTotalTokens {
-		reason = "token cap exceeded"
-	} else if b.mode() == TokenStrict && reservation > 0 && actual > reservation {
-		reason = "strict input-token bound violated"
-	}
-	if reason == "" {
-		return
-	}
-	b.exceeded = true
-	b.breachGen++
-	b.breach = BudgetBreach{Detected: true, Reason: reason, Mode: b.mode(),
-		Cap: b.MaxTotalTokens, Used: b.tokens, InFlight: b.inflight}
-	if b.tokens > b.MaxTotalTokens {
-		b.breach.Overshoot = b.tokens - b.MaxTotalTokens
+	notify := b.breachNotify
+	b.mu.Unlock()
+	if firstDetection && notify != nil {
+		notify()
 	}
 }
 

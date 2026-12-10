@@ -44,6 +44,9 @@ type RunManifest struct {
 	FixtureVersion    string `json:"fixture_version,omitempty"`
 	Model             string `json:"model,omitempty"`
 	TokenMode         string `json:"token_mode,omitempty"`
+	ProviderFormat    string `json:"provider_format,omitempty"`
+	AccountingMethod  string `json:"accounting_method,omitempty"`
+	ConfigClass       string `json:"config_class,omitempty"`
 	ConfigFingerprint string `json:"config_fingerprint"`
 	Redactions        int    `json:"secret_redactions"`
 	WorktreeEntries   int    `json:"worktree_entries"`

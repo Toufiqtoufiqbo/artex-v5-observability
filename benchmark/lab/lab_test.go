@@ -2,6 +2,7 @@ package lab
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -108,5 +109,25 @@ func TestTraversalStaysInsideLabDir(t *testing.T) {
 			t.Fatalf("%s escaped the lab directory: %q", id, b)
 		}
 		_ = h.Close()
+	}
+}
+
+func TestValidateAllPropagatesCleanupErrors(t *testing.T) {
+	closeFault = func(h *Handle) error {
+		if h.ID == "xss-encoded" {
+			return errors.New("injected cleanup failure")
+		}
+		return nil
+	}
+	t.Cleanup(func() { closeFault = nil })
+	out, err := ValidateAll(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "injected cleanup failure") {
+		t.Fatalf("cleanup error not propagated: %v", err)
+	}
+	if out["xss-encoded"] {
+		t.Fatal("fixture with failed cleanup must not validate as ok")
+	}
+	if !out["xss-reflected"] {
+		t.Fatal("other fixtures should still be validated")
 	}
 }
