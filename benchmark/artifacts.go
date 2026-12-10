@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 )
+
 // artifacts.go — versioned, machine-readable benchmark artifacts (§H2):
 // run manifests + case results + suite metrics in one JSON file, loaded and
 // validated by `artex benchmark compare` (§8, §H3).
@@ -22,31 +23,39 @@ import (
 // RunManifest describes one run (§H2). Fields under Version/GitHead/TreeFingerprint
 // identify the exact code the run measured.
 type RunManifest struct {
-	RunID               string    `json:"run_id"`
-	Version             string    `json:"version"` // ARTEX build version (server.BuildVersion)
-	GitHead             string    `json:"git_head,omitempty"`
-	TreeFingerprint     string    `json:"worktree_fingerprint"`
-	BenchmarkSuite      string    `json:"benchmark_suite"`
-	SuiteVersion        string    `json:"suite_version"`
-	Cases               int       `json:"cases"`
-	Mode                string    `json:"mode"` // offline | live
-	Seed                int64     `json:"seed"`
-	Os                  string    `json:"os"`
-	Arch                string    `json:"arch"`
-	GoVersion           string    `json:"go_version"`
-	ExecutionMode       string    `json:"execution_mode"`
-	StartedAt           time.Time `json:"started_at"`
-	FinishedAt          time.Time `json:"finished_at"`
-	DurationSecs        float64   `json:"duration_secs"`
-	ConfigFingerprint   string    `json:"config_fingerprint"`
-	Redactions          int       `json:"secret_redactions"`
-	WorktreeEntries     int       `json:"worktree_entries"`
+	RunID           string    `json:"run_id"`
+	Version         string    `json:"version"` // ARTEX build version (server.BuildVersion)
+	GitHead         string    `json:"git_head,omitempty"`
+	TreeFingerprint string    `json:"worktree_fingerprint"`
+	BenchmarkSuite  string    `json:"benchmark_suite"`
+	SuiteVersion    string    `json:"suite_version"`
+	Cases           int       `json:"cases"`
+	Mode            string    `json:"mode"` // offline | live
+	Seed            int64     `json:"seed"`
+	Os              string    `json:"os"`
+	Arch            string    `json:"arch"`
+	GoVersion       string    `json:"go_version"`
+	ExecutionMode   string    `json:"execution_mode"`
+	StartedAt       time.Time `json:"started_at"`
+	FinishedAt      time.Time `json:"finished_at"`
+	DurationSecs    float64   `json:"duration_secs"`
+	// FixtureVersion is set for live/lab runs; Model is the live provider's
+	// model identity (never a secret). Both let compare reject mismatched runs.
+	FixtureVersion    string `json:"fixture_version,omitempty"`
+	Model             string `json:"model,omitempty"`
+	TokenMode         string `json:"token_mode,omitempty"`
+	ProviderFormat    string `json:"provider_format,omitempty"`
+	AccountingMethod  string `json:"accounting_method,omitempty"`
+	ConfigClass       string `json:"config_class,omitempty"`
+	ConfigFingerprint string `json:"config_fingerprint"`
+	Redactions        int    `json:"secret_redactions"`
+	WorktreeEntries   int    `json:"worktree_entries"`
 }
 
 // RunArtifact is the top-level artifact file.
 type RunArtifact struct {
-	Manifest RunManifest `json:"manifest"`
-	Metrics  SuiteMetrics `json:"metrics"`
+	Manifest RunManifest   `json:"manifest"`
+	Metrics  SuiteMetrics  `json:"metrics"`
 	Cases    []CaseMetrics `json:"cases"`
 }
 
@@ -172,6 +181,9 @@ func (ra *RunArtifact) Validate() []string {
 		if !validStatus[c.Status] {
 			errs = append(errs, fmt.Sprintf("case %s: invalid status %q", c.CaseID, c.Status))
 		}
+		if m.Mode == "live" && c.Mode == "offline" {
+			errs = append(errs, fmt.Sprintf("case %s: live artifact contains an offline/scripted case", c.CaseID))
+		}
 		if c.Metrics.TP != c.CM.TP || c.Metrics.FP != c.CM.FP || c.Metrics.TN != c.CM.TN || c.Metrics.FN != c.CM.FN {
 			errs = append(errs, fmt.Sprintf("case %s: metrics vs cm mismatch", c.CaseID))
 		}
@@ -188,36 +200,36 @@ func (ra *RunArtifact) Validate() []string {
 // --- comparison (§G2: version vs candidate comparison support) ---
 
 type CaseComparison struct {
-	CaseID          string            `json:"case_id"`
-	StatusA         string            `json:"status_a"`
-	StatusB         string            `json:"status_b"`
-	LostTP          int               `json:"lost_tp"`
-	GainedTP        int               `json:"gained_tp"`
-	LostExpected    []ExpectedFinding `json:"lost_expected,omitempty"`
-	GainedExpected  []ExpectedFinding `json:"gained_expected,omitempty"`
-	LostFPsA        int               `json:"lost_fp_a"`
-	GainedFPsB      int               `json:"gained_fp_b"`
-	LostFindings    []ActualFinding   `json:"lost_findings,omitempty"`
-	GainedFindings  []ActualFinding   `json:"gained_findings,omitempty"`
-	A               CaseMetrics       `json:"a"`
-	B               CaseMetrics       `json:"b"`
+	CaseID         string            `json:"case_id"`
+	StatusA        string            `json:"status_a"`
+	StatusB        string            `json:"status_b"`
+	LostTP         int               `json:"lost_tp"`
+	GainedTP       int               `json:"gained_tp"`
+	LostExpected   []ExpectedFinding `json:"lost_expected,omitempty"`
+	GainedExpected []ExpectedFinding `json:"gained_expected,omitempty"`
+	LostFPsA       int               `json:"lost_fp_a"`
+	GainedFPsB     int               `json:"gained_fp_b"`
+	LostFindings   []ActualFinding   `json:"lost_findings,omitempty"`
+	GainedFindings []ActualFinding   `json:"gained_findings,omitempty"`
+	A              CaseMetrics       `json:"a"`
+	B              CaseMetrics       `json:"b"`
 }
 
 type RunComparison struct {
-	RunA          string            `json:"run_a"`
-	RunB          string            `json:"run_b"`
-	SuiteA        string            `json:"suite_a"`
-	SuiteB        string            `json:"suite_b"`
-	ModeA         string            `json:"mode_a"`
-	ModeB         string            `json:"mode_b"`
-	VersionA      string            `json:"version_a"`
-	VersionB      string            `json:"version_b"`
-	GitHeadA      string            `json:"git_head_a,omitempty"`
-	GitHeadB      string            `json:"git_head_b,omitempty"`
-	Incompatible  string            `json:"incompatible,omitempty"` // incompatible_runs | ok
-	Cases         []CaseComparison  `json:"cases"`
-	MetricsA      Metrics           `json:"metrics_a"`
-	MetricsB      Metrics           `json:"metrics_b"`
+	RunA         string           `json:"run_a"`
+	RunB         string           `json:"run_b"`
+	SuiteA       string           `json:"suite_a"`
+	SuiteB       string           `json:"suite_b"`
+	ModeA        string           `json:"mode_a"`
+	ModeB        string           `json:"mode_b"`
+	VersionA     string           `json:"version_a"`
+	VersionB     string           `json:"version_b"`
+	GitHeadA     string           `json:"git_head_a,omitempty"`
+	GitHeadB     string           `json:"git_head_b,omitempty"`
+	Incompatible string           `json:"incompatible,omitempty"` // incompatible_runs | ok
+	Cases        []CaseComparison `json:"cases"`
+	MetricsA     Metrics          `json:"metrics_a"`
+	MetricsB     Metrics          `json:"metrics_b"`
 }
 
 func fingerprintsOf(acts []ActualFinding) map[string]ActualFinding {
@@ -262,6 +274,20 @@ func ComputeComparison(a, b *RunArtifact) *RunComparison {
 	}
 	if out.SuiteA != out.SuiteB || out.VersionA != out.VersionB {
 		out.Incompatible = "incompatible_runs: suites/versions differ"
+	}
+	if out.ModeA != out.ModeB {
+		out.Incompatible = "incompatible_runs: modes differ"
+	}
+	fvA, fvB := a.Manifest.FixtureVersion, b.Manifest.FixtureVersion
+	if out.Incompatible == "" && fvA != "" && fvB != "" && fvA != fvB {
+		out.Incompatible = "incompatible_runs: fixture versions differ"
+	}
+	if out.Incompatible == "" && (a.Manifest.FixtureVersion == "") != (b.Manifest.FixtureVersion == "") {
+		// One side has no recorded fixture version: not comparable as an
+		// equivalent live run.
+		if a.Manifest.Mode == "live" || b.Manifest.Mode == "live" {
+			out.Incompatible = "incompatible_runs: fixture versions differ"
+		}
 	}
 	for id := range casesA {
 		ca := casesA[id]

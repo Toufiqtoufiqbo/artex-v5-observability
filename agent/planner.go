@@ -418,6 +418,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// VIII.5 Gate B / Phase 2.2.1 — the planner reads its own task dir; writes
 	// stay there too (WorkingDir).
 	tools = ContainFileTools(ContainLocalShell(tools), taskDir)
+	// Phase 2.3.1 - per-task tool dispatch cap, checked before each execution.
+	tools = GuardToolBudget(tools, taskID)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
 	if p.wantConstraints() {

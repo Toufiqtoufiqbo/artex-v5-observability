@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,21 +58,76 @@ func NewRunner(dir string) (*Runner, error) {
 
 func (r *Runner) SetProvider(p llm.Provider) { r.provider = p }
 
+// NewLiveRunner builds a Runner whose manager runs the recording proxy on an
+// ephemeral loopback port with capture enabled, and whose agents route target
+// traffic through it with a per-task capture credential. Production live runs
+// use it; NewRunner (capture off) is unchanged for offline suites.
+func NewLiveRunner(dir string) (*Runner, error) {
+	mgr, err := server.NewManager(dir, "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("open manager: %w", err)
+	}
+	if err := mgr.SetTrafficEnabled(true); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("enable traffic capture: %w", err)
+	}
+	pg := mgr.PG()
+	r := &Runner{mgr: mgr, pg: pg, engine: server.NewEngine(mgr), evidence: evidence.New(pg, nil, filepath.Join(dir, "evidence")), dir: dir}
+	r.engine.SetAgentResolver(func(t *server.Task) (*agent.Planner, *agent.Worker) {
+		p := agent.NewPlanner(r.provider, "live", dir, nil, 0, 0)
+		w := agent.NewWorker(r.provider, "live", dir, nil, 0, 0)
+		taskIDNum, _ := strconv.ParseInt(t.ID, 10, 64)
+		proxyAuth := mgr.ProxyAuthAddrForTask(taskIDNum)
+		p.SetProxy(mgr.ProxyAddr(), proxyAuth, mgr.ProxyCACert())
+		w.SetProxy(mgr.ProxyAddr(), proxyAuth, mgr.ProxyCACert())
+		p.SetFindingRecorder(r.evidence)
+		w.SetFindingRecorder(r.evidence)
+		return p, w
+	})
+	r.engine.SetReadiness(func() bool { return true })
+	return r, nil
+}
+
 func (r *Runner) Close() error { return r.mgr.Close() }
 
 // LiveProvider builds the live-mode provider from the active llm_profiles
-// entry (already configured/authorized; no new integration).
-func LiveProvider(pg *db.DB) (llm.Provider, string, string, error) {
+// entry (already configured/authorized; no new integration). It also returns
+// the profile name, model and format so callers can record provenance and
+// verify strict-budget support without exposing secrets.
+func LiveProvider(pg *db.DB) (llm.Provider, string, string, string, error) {
 	prof, err := pg.ActiveProfile()
 	if err != nil || prof == nil {
-		return nil, "", "", errors.New("no active LLM profile configured (live mode requires one)")
+		return nil, "", "", "", errors.New("no active LLM profile configured (live mode requires one)")
 	}
 	cfg := llm.Config{Format: llm.Format(prof.Format), BaseURL: prof.BaseURL, APIKey: prof.APIKey, Model: prof.Model}
 	prov, err := llm.NewProvider(cfg)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
-	return prov, prof.Name, prof.Model, nil
+	return prov, prof.Name, prof.Model, prof.Format, nil
+}
+
+// fillTN counts true negatives: expected-negative findings the engine did
+// NOT produce. FromMatchResult leaves TN zero, so negative cases would
+// otherwise always report TN=0.
+func fillTN(c *Case, res *CaseMetrics) {
+	if len(c.ExpectedNegativeFindings) == 0 {
+		return
+	}
+	tn := 0
+	for _, nf := range c.ExpectedNegativeFindings {
+		produced := false
+		for _, a := range res.ActualFindings {
+			if nf.matches(a) {
+				produced = true
+				break
+			}
+		}
+		if !produced {
+			tn++
+		}
+	}
+	res.CM.TN = tn
 }
 
 func intentTerminal(state string) bool {
@@ -147,6 +203,7 @@ func (r *Runner) RunCase(ctx context.Context, c *Case) (CaseMetrics, error) {
 	mr := MatchFindings(c.ExpectedFindings, res.ActualFindings)
 	res.MatchResult = mr
 	res.CM.FromMatchResult(mr)
+	fillTN(c, &res)
 	res.Metrics = ComputeMetrics(res.CM, mr, res.ActualFindings, len(c.ExpectedFindings))
 	dedupAfter := db.FindingDedupStats()
 	res.Dedup = DedupMetrics{
@@ -188,11 +245,14 @@ func waitCaseTerminal(ctx context.Context, r *Runner, ts *db.ExplorationStore, i
 // telemetry (offline: activity; live: llm_usage), and times the evidence sweep
 // (§E1 "evidence processing duration" / "finding validation").
 func (r *Runner) collectFindings(ctx context.Context, ts *db.ExplorationStore, intentIDs []int64, res *CaseMetrics, c *Case, start time.Time) {
+	if res.CollectionState == "" {
+		res.CollectionState = "complete"
+	}
 	actsAll := map[int64][]db.Activity{}
 	for _, intentID := range intentIDs {
 		acts, _, err := ts.ActivityList(&intentID, 0, 5000)
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("activity list intent %d: %v", intentID, err))
+		if ferr := liveCollectErr("activity", err); ferr != nil {
+			res.collectionFail("activity", ferr)
 			continue
 		}
 		actsAll[intentID] = acts
@@ -249,19 +309,31 @@ func (r *Runner) collectFindings(ctx context.Context, ts *db.ExplorationStore, i
 	res.Timings.ToolExecutionTime = computeTimingStats(toolDur)
 
 	nodes, _, err := ts.ListByKindPage(db.KindFinding, 0, 500)
-	if err != nil {
-		res.Errors = append(res.Errors, fmt.Sprintf("list findings: %v", err))
+	if ferr := liveCollectErr("findings", err); ferr != nil {
+		res.collectionFail("findings", ferr)
 	}
 	evStart := time.Now()
 	for _, node := range nodes {
+		if ferr := liveCollectErr("finding-id", nil); ferr != nil {
+			res.collectionFail("finding-id", ferr)
+			continue
+		}
 		findingID, err := r.pg.FindingIDByNodeID(node.ID)
 		if err != nil || findingID == 0 {
-			res.Errors = append(res.Errors, fmt.Sprintf("finding id lookup node=%d: %v", node.ID, err))
+			res.collectionFail("finding-id", fmt.Errorf("node=%d: %v", node.ID, err))
+			continue
+		}
+		if ferr := liveCollectErr("finding-detail", nil); ferr != nil {
+			res.collectionFail("finding-detail", ferr)
 			continue
 		}
 		f, err := r.pg.GetFinding(findingID)
 		if err != nil || f == nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("get finding %d: %v", findingID, err))
+			res.collectionFail("finding-detail", fmt.Errorf("finding=%d: %v", findingID, err))
+			continue
+		}
+		if ferr := liveCollectErr("evidence", nil); ferr != nil {
+			res.collectionFail("evidence", ferr)
 			continue
 		}
 		v, verr := r.evidence.ValidateFindingEvidence(ctx, findingID)
@@ -269,8 +341,11 @@ func (r *Runner) collectFindings(ctx context.Context, ts *db.ExplorationStore, i
 		if verr == nil {
 			state = string(v.State)
 		}
-		if state == "invalid" || state == "unknown" {
+		if verr != nil {
+			res.collectionFail("evidence", verr)
+		} else if state == "invalid" || state == "unknown" {
 			res.EvidenceValidationFailures++
+			res.collectionPartial("evidence", fmt.Sprintf("finding=%d state=%s", findingID, state))
 		}
 		res.ActualFindings = append(res.ActualFindings, NodeToActualFinding(node, findingID, state, f != nil && strings.TrimSpace(f.Evidence) != ""))
 		res.Timings.EvidenceValidationTime.Samples = append(res.Timings.EvidenceValidationTime.Samples, time.Since(evStart))
@@ -279,6 +354,37 @@ func (r *Runner) collectFindings(ctx context.Context, ts *db.ExplorationStore, i
 	sortActual(res.ActualFindings)
 	_ = c
 	_ = start
+}
+
+// liveCollectFault is a test-only seam for deterministic collection-failure
+// injection at a named stage; production leaves it nil.
+var liveCollectFault func(stage string) error
+
+// liveCollectErr combines the real stage error with the injected fault.
+func liveCollectErr(stage string, real error) error {
+	if real != nil {
+		return real
+	}
+	if liveCollectFault != nil {
+		return liveCollectFault(stage)
+	}
+	return nil
+}
+
+// collectionFail marks the case's evidence collection as failed at stage.
+func (res *CaseMetrics) collectionFail(stage string, err error) {
+	res.CollectionState = "failed"
+	res.CollectionFailures = append(res.CollectionFailures, fmt.Sprintf("%s: %v", stage, err))
+	res.Errors = append(res.Errors, fmt.Sprintf("collection %s: %v", stage, err))
+}
+
+// collectionPartial records a collected-but-unverified result; it downgrades a
+// complete state but never upgrades a failed one.
+func (res *CaseMetrics) collectionPartial(stage, detail string) {
+	if res.CollectionState == "complete" || res.CollectionState == "" {
+		res.CollectionState = "partial"
+	}
+	res.CollectionFailures = append(res.CollectionFailures, fmt.Sprintf("%s: %s", stage, detail))
 }
 
 // orderActivities returns activities sorted by created_at (ascending; defensive
