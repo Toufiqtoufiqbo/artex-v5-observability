@@ -118,3 +118,16 @@ observations, not statistical performance claims.
   `go test ./... -p 1 -count=1` with disposable PostgreSQL PASS (server
   214.525 s). Local Windows `-race` is not executable (requires cgo).
 - No live-model benchmark was run.
+
+## Phase 2.3.3 evidence (commit 7db4058)
+
+Tests added: `TestStrictInputBoundCoversWireRequest` (9 adapter/request
+combinations), `TestStrictInputBoundRejectsUnsupportedFormat`,
+`TestBudgetConcurrentBreachReconcilesFinalUsage`,
+`TestBudgetBreachCallbackFiresOnce`,
+`TestLiveCollectionFailureMarksCaseIncomplete` (5 positive stages + negative
+case), `TestValidateAllPropagatesCleanupErrors`.
+
+Results: benchmark and lab packages PASS with a disposable PostgreSQL
+database; focused suites repeated 20x PASS; full suite PASS (server 204.654 s
+on the clean run). CI runs on the final head are recorded in PR #5.

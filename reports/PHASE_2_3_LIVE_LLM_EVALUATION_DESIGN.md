@@ -164,3 +164,49 @@ from `budget_exceeded` (usage crossed the cap).
 
 Strict-mode limitation: the bound is conservative (request bytes), so a large
 prompt needs a correspondingly large budget. No pricing/cost is assumed.
+
+## Phase 2.3.3 verification (commit 7db4058)
+
+- **Strict input bound (Gate A):** the bound is the internal request JSON
+  byte length plus a 64-token adapter margin. It is now verified against the
+  *actual wire request* each supported Norma adapter builds (captured through
+  a test HTTP transport): openai, anthropic and openai-responses, for tiny,
+  long text + tools, and unicode requests. Worst observed wire-minus-internal
+  delta: 0 bytes (i.e. the wire request was never longer than the internal
+  one). Since a token covers at least one byte, prompt tokens <= wire bytes
+  <= bound for these verified adapters.
+- **Supported strict configurations:** the three adapters above, with any
+  BaseURL/gateway (the adapter's serialization is what is bounded; the
+  endpoint only changes the destination). `strict` refuses an unknown or
+  unverified provider format before the first call; `advisory` remains the
+  explicit opt-in and is never labeled strict.
+- **Recorded provenance:** artifacts carry provider format, token mode,
+  accounting method and configuration class; reservations (Budget), reported
+  usage (provider/llm_usage) and actual billing (not measured, never claimed)
+  are distinct.
+- **Concurrent breach reconciliation (Gate B):** the first detection event
+  (reason, used, overshoot, in-flight) is preserved while final used /
+  overshoot / in-flight are reconciled as remaining admitted calls return
+  (`Finalized` when none remain). Verified with two concurrent BudgetProvider
+  calls: initial detection `used=20, overshoot=5, in_flight=1`, final
+  `used=30, overshoot=15, in_flight=0, finalized=true`, no further admission.
+  A breach also triggers the registered cancellation callback exactly once.
+- **Evidence collection integrity (Gate C):** `CollectionState` is
+  `complete|partial|failed` with per-stage `CollectionFailures`. Injected
+  failures at activity, findings, finding-id, finding-detail and evidence
+  stages each produce a failed state, a non-completed case and
+  `liveRunOK == false`. A negative case with failed evidence collection gets
+  no TN credit and is not reported as a clean negative.
+- **Fixture cleanup (Gate D):** `lab.ValidateAll` now returns cleanup errors
+  (joined with start errors) and marks the affected fixture failed; the CLI
+  exits non-zero. Injected close failure is visible in the diagnostic output.
+- **Validation (personally executed):** `gofmt` clean on changed files;
+  `go vet ./...` and `go build ./...` exit 0; `go test ./benchmark/... -count=1`
+  PASS; focused `-count=20` PASS (budget/strict/F1/macro/gate 3.401 s, lab
+  5.236 s, tool budget 5.105 s); full `go test ./... -p 1 -count=1` with
+  disposable PostgreSQL PASS (server 204.654 s). One earlier full-suite run
+  hit the Go 10-minute test timeout in `server/TestPhase212FullServerProcessLifecycle`;
+  that test passes in isolation (30.09 s) and the server package passes alone
+  (194.167 s), so the timeout is recorded as an environmental transient, not a
+  code regression. Local Windows `-race` is not executable (requires cgo).
+- No live-model benchmark was run and no LLM profile was modified.
