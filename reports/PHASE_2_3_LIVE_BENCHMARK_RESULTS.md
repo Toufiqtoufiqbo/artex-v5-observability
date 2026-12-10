@@ -85,3 +85,36 @@ observations, not statistical performance claims.
   `gofmt` clean on changed files (pre-existing formatting nits in untouched
   code are unchanged). Local Windows `-race` is not executable (requires cgo).
 - Live benchmark was **not** run in this remediation.
+
+## Phase 2.3.2 evidence (commit b17ba35)
+
+- **F1:** TP=1 -> 1; FP-only -> 0 (defined); FN-only -> 0 (defined); all-negative
+  -> undefined; TP=FP=FN=1 -> 0.5. Macro F1 includes a measured zero and
+  excludes undefined cases (contributor counts recorded).
+- **Strict reservations:** with a 5-token output reserve, exactly 2 of 25
+  concurrent reservations were admitted for a budget of 2*(input bound+5);
+  reserved capacity never exceeded the cap.
+- **Strict input bound:** a 1000-byte request was refused when the budget was
+  below its bound; the provider was not called.
+- **Breach on the final call:** one successful call with an advisory cap of 10
+  and usage 15 produced `BudgetBreach{cap=10, used=15, overshoot=5}`, a
+  non-completed case status and `liveRunOK == false`.
+- **Breach with calls in flight:** `InFlight=1` recorded.
+- **Provider errors:** usage {input 7, output 3, cache 4} returned with an
+  error was accounted as 10 tokens (cache subset, not 14); a stream error event
+  carrying {input 9, output 3} was accounted as 12.
+- **Cancellation:** reservation released (`Reserved()==0`) and usage retained.
+- **After a breach:** no further request admitted (`ErrBudgetExceeded`),
+  provider call count unchanged.
+- **Cleanup:** 12 paths - fixture/task/scope/intent/provider/collect faults,
+  budget exhaustion, cancellation, timeout, normal completion, fixture
+  cleanup failure, token-budget breach - leave no task row, finding, scope row,
+  cached scope, fixture listener or fixture directory. A cleanup failure is
+  recorded in the artifact and blocks a completed verdict.
+- **Tool budget:** 50 concurrent dispatches with a cap of 5 executed exactly 5
+  and rejected 45; the cancel callback ran exactly once.
+- **Validation (personally executed):** `go vet ./...` and `go build ./...`
+  exit 0; `go test ./benchmark/... -count=1` PASS; full
+  `go test ./... -p 1 -count=1` with disposable PostgreSQL PASS (server
+  214.525 s). Local Windows `-race` is not executable (requires cgo).
+- No live-model benchmark was run.

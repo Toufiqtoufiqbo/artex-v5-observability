@@ -131,3 +131,36 @@ The Phase 2.3 guarantees were tightened after review:
 - **Repetitions:** each repetition records its own call/token/rejected deltas
   plus the cumulative totals; `repetitions.json` no longer reports cumulative
   values as per-repetition measurements.
+
+## Phase 2.3.2 strict token contract (commit b17ba35)
+
+The Phase 2.3.1 advisory reservation is no longer the default. Two named modes:
+
+- **strict (default):** before admission, the input bound is the byte length
+  of the JSON-encoded `CompletionRequest` (a token is never longer than the
+  bytes it encodes, so tokens <= bytes, independent of the provider's
+  tokenizer). The reservation is `inputBound + outputCap`, where `outputCap =
+  min(liveOutputReserve, remaining-inputBound, requested MaxTokens)`.
+  Concurrent calls cannot share budget, and admission is refused when
+  `inputBound+1` exceeds the remaining budget. `MaxTokens` is set from the
+  reservation; it caps **output only** and is never assumed to cap input.
+- **advisory (explicit `-token-mode advisory` or
+  `ARTEX_BENCHMARK_TOKEN_MODE=advisory`):** the Phase 2.3.1 behavior (output-only
+  reservation). Input overshoot can occur with **any number of concurrent
+  calls**, not only one; it is detected, recorded as a `BudgetBreach`, and
+  stops further admission. Advisory runs are never labeled strict.
+
+Accounting: `InputTokens` already includes cache tokens (subset), so the
+charged total is `input+output` exactly once. Cumulative stream usage is
+reconciled by field-wise peak. Usage carried by error events or returned with
+a provider error is kept. Every reservation is reconciled exactly once on
+success, error and cancellation.
+
+Breach propagation: `BudgetBreach{reason, mode, cap, used, overshoot,
+in_flight}` is attached to the case, forces a non-completed status, makes
+`liveRunOK` false and the CLI exit non-zero - including when the over-budget
+call is the final one. `budget_exhausted` (a call was refused) is distinct
+from `budget_exceeded` (usage crossed the cap).
+
+Strict-mode limitation: the bound is conservative (request bytes), so a large
+prompt needs a correspondingly large budget. No pricing/cost is assumed.

@@ -1,4 +1,4 @@
-# ARTEX v5 â€” Quickstart
+# ARTEX v5 Ã¢â‚¬â€ Quickstart
 
 **Status:** functionally complete and verified (IX.2.4: 7/7 detection + 8/8 planning). This guide covers local, authorized use only.
 
@@ -49,9 +49,9 @@ go run ./cmd/artex benchmark lab validate
 # Live mode is opt-in and budget-capped; it refuses to start without both:
 $env:ARTEX_BENCHMARK_ALLOW_LIVE = '1'
 $env:ARTEX_PG_DSN = 'postgres://artex@localhost:55432/artex_phase_2_1?sslmode=disable'
-go run ./cmd/artex benchmark run -suite artex-live-synthetic-lab -mode live -repetitions 3 -max-provider-calls 25 -max-total-provider-calls 250 -max-total-tokens 200000 -out benchmark-artifacts/live-1
+go run ./cmd/artex benchmark run -suite artex-live-synthetic-lab -mode live -repetitions 3 -max-provider-calls 25 -max-total-provider-calls 250 -max-total-tokens 200000 -token-mode strict -out benchmark-artifacts/live-1
 ```
-Live runs require a default `llm_profiles` provider, print the model identity
+Token budgeting is `strict` by default (a conservative input upper bound is reserved per call); `-token-mode advisory` is an explicit opt-in for the weaker output-only reservation. Live runs require a default `llm_profiles` provider, print the model identity
 and limits before starting, stop on budget exhaustion, and write one artifact
 per repetition plus `repetitions.json`. See
 `reports/PHASE_2_3_LIVE_BENCHMARK_RESULTS.md` for current status.
@@ -67,9 +67,9 @@ HTTP (with the existing auth) additionally exposes:
 
 ## 7. Safety
 - Use only against systems you own or have written authorization to test.
-- Scope is enforced by `agent/scopecheck.go` + dial accounting; it is fail-closed (unseeded or empty scope denies every request â€” set an explicit scope).
+- Scope is enforced by `agent/scopecheck.go` + dial accounting; it is fail-closed (unseeded or empty scope denies every request Ã¢â‚¬â€ set an explicit scope).
 - No API keys, prompts, cookies or DSNs are written to telemetry events; see `docs/CONFIG_AND_PRIVACY.md`.
 
 ## 8. Where the proof lives
-- `reports/PHASE9_2_4_STABILITY_AND_PROOF_RESULTS.md` â€” benchmark artifacts and run IDs.
-- `reports/GLOBAL_PROJECT_REAUDIT_V2.md` â€” full source-level phase audit.
+- `reports/PHASE9_2_4_STABILITY_AND_PROOF_RESULTS.md` Ã¢â‚¬â€ benchmark artifacts and run IDs.
+- `reports/GLOBAL_PROJECT_REAUDIT_V2.md` Ã¢â‚¬â€ full source-level phase audit.
