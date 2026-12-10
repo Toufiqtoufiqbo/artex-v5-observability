@@ -13,7 +13,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// live_suite_test.go — Phase 2.3 gate tests that need no database: suite
+// live_suite_test.go Ã¢â‚¬â€ Phase 2.3 gate tests that need no database: suite
 // ground-truth shape, model-visible objective hygiene, budget enforcement,
 // provenance separation, and network containment at the scope/egress layer.
 
@@ -199,10 +199,10 @@ func TestBudgetTotalCallCapAcrossCasesAndRepetitions(t *testing.T) {
 }
 
 func TestBudgetTokenBoundary(t *testing.T) {
-	// Output-driven usage: the reservation caps each request, so the configured
-	// limit is reachable exactly, never exceeded.
+	// Advisory mode: only output capacity is reserved. Output-driven usage
+	// reaches the configured limit exactly.
 	inner := &liveFakeProvider{input: 0, output: 5}
-	b := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 25}
+	b := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 25, TokenMode: TokenAdvisory}
 	bp := NewBudgetProvider(inner, b)
 	for i := 0; i < 10; i++ {
 		if _, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
@@ -216,21 +216,155 @@ func TestBudgetTokenBoundary(t *testing.T) {
 		t.Fatalf("call after token cap must be refused: %v", err)
 	}
 
-	// Input-driven overshoot is detected (not silently accepted): the input
-	// size is unknown before the request, so one call may cross the cap; all
-	// further calls stop and Exceeded() records it.
+	// Advisory input-driven overshoot is detected (not silently accepted).
 	big := &liveFakeProvider{input: 10}
-	b2 := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 5}
+	b2 := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 5, TokenMode: TokenAdvisory}
 	bp2 := NewBudgetProvider(big, b2)
 	_, _, _, _ = bp2.Complete(context.Background(), llm.CompletionRequest{})
-	if b2.Tokens() != 10 || !b2.Exceeded() {
-		t.Fatalf("overshoot not detected: tokens=%d exceeded=%v", b2.Tokens(), b2.Exceeded())
+	if b2.Tokens() != 10 || !b2.Breach().Detected {
+		t.Fatalf("overshoot not detected: tokens=%d breach=%+v", b2.Tokens(), b2.Breach())
 	}
-	if _, _, _, err := bp2.Complete(context.Background(), llm.CompletionRequest{}); !errors.Is(err, ErrBudgetExhausted) {
-		t.Fatalf("call after overshoot must be refused: %v", err)
+	if _, _, _, err := bp2.Complete(context.Background(), llm.CompletionRequest{}); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("call after overshoot must be refused with ErrBudgetExceeded: %v", err)
 	}
 	if big.calls != 1 {
 		t.Fatalf("refused call reached the provider: %d", big.calls)
+	}
+}
+
+func TestBudgetStrictModeBoundsInput(t *testing.T) {
+	req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText(strings.Repeat("a", 1000))}}
+	bound, err := inputTokenUpperBound(req)
+	if err != nil || bound < 1000 {
+		t.Fatalf("bound=%d err=%v", bound, err)
+	}
+	inner := &liveFakeProvider{input: 10, output: 5}
+	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: bound / 2, TokenMode: TokenStrict}
+	bp := NewBudgetProvider(inner, b)
+	_, _, _, err = bp.Complete(context.Background(), req)
+	if !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("strict mode must refuse a request whose input bound exceeds the budget: %v", err)
+	}
+	if inner.calls != 0 {
+		t.Fatalf("refused request reached the provider: %d", inner.calls)
+	}
+}
+
+func TestBudgetStrictConcurrentReservationsDeterministic(t *testing.T) {
+	old := liveOutputReserve
+	liveOutputReserve = 5
+	t.Cleanup(func() { liveOutputReserve = old })
+
+	req := llm.CompletionRequest{}
+	bound, err := inputTokenUpperBound(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Budget{MaxCallsPerCase: 1000, MaxCallsTotal: 1000, MaxTotalTokens: 2 * (bound + 5), TokenMode: TokenStrict}
+	var mu sync.Mutex
+	ok := 0
+	var wg sync.WaitGroup
+	for i := 0; i < 25; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := b.reserve(req); err == nil {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 2 {
+		t.Fatalf("admitted=%d, want exactly 2 reservations of the strict budget", ok)
+	}
+	if b.Reserved() > b.MaxTotalTokens {
+		t.Fatalf("reserved=%d exceeds cap %d", b.Reserved(), b.MaxTotalTokens)
+	}
+}
+
+func TestBudgetProviderErrorPartialUsage(t *testing.T) {
+	inner := &errorUsageProvider{usage: llm.Usage{InputTokens: 7, OutputTokens: 3, CacheReadTokens: 4}, err: errors.New("provider down")}
+	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 1000}
+	bp := NewBudgetProvider(inner, b)
+	_, _, _, err := bp.Complete(context.Background(), llm.CompletionRequest{})
+	if err == nil {
+		t.Fatal("expected the provider error")
+	}
+	if b.Tokens() != 10 {
+		t.Fatalf("partial usage on error not accounted: tokens=%d want 10 (cache subset)", b.Tokens())
+	}
+}
+
+func TestBudgetStreamingErrorEventUsage(t *testing.T) {
+	inner := &streamErrorUsageProvider{}
+	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 1000}
+	bp := NewBudgetProvider(inner, b)
+	var gotErr bool
+	for ev, err := range bp.Stream(context.Background(), llm.CompletionRequest{}) {
+		_ = ev
+		if err != nil {
+			gotErr = true
+		}
+	}
+	if !gotErr {
+		t.Fatal("expected the stream error")
+	}
+	if b.Tokens() != 12 {
+		t.Fatalf("usage carried by the error event not accounted: tokens=%d want 12", b.Tokens())
+	}
+}
+
+func TestBudgetReservationReleasedAfterCancellation(t *testing.T) {
+	inner := &blockingUsageProvider{usage: llm.Usage{InputTokens: 4, OutputTokens: 2}}
+	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 1000}
+	bp := NewBudgetProvider(inner, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { cancel() }()
+	for range bp.Stream(ctx, llm.CompletionRequest{}) {
+	}
+	if b.Reserved() != 0 {
+		t.Fatalf("reservation not released after cancellation: %d", b.Reserved())
+	}
+	if b.Tokens() != 6 {
+		t.Fatalf("tokens=%d want 6", b.Tokens())
+	}
+}
+
+func TestBudgetBreachWhileCallsInFlight(t *testing.T) {
+	old := liveOutputReserve
+	liveOutputReserve = 10
+	t.Cleanup(func() { liveOutputReserve = old })
+	b := &Budget{MaxCallsPerCase: 100, MaxCallsTotal: 100, MaxTotalTokens: 15, TokenMode: TokenAdvisory}
+	if _, _, err := b.reserve(llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.reserve(llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	b.reconcile(0, llm.Usage{InputTokens: 20})
+	br := b.Breach()
+	if !br.Detected || br.InFlight != 1 {
+		t.Fatalf("breach=%+v, want detected with 1 call in flight", br)
+	}
+	if br.Used != 20 || br.Cap != 15 || br.Overshoot != 5 {
+		t.Fatalf("breach details: %+v", br)
+	}
+}
+
+func TestLiveRunOKRequiresNoBreachAndCleanup(t *testing.T) {
+	ok := CaseMetrics{CaseID: "a", Status: "completed"}
+	breach := CaseMetrics{CaseID: "b", Status: "incomplete", BudgetBreach: &BudgetBreach{Detected: true}}
+	cleanup := CaseMetrics{CaseID: "c", Status: "incomplete", CleanupStatus: "failed"}
+	if !liveRunOK([]CaseMetrics{ok}) {
+		t.Fatal("clean run must be OK")
+	}
+	if liveRunOK([]CaseMetrics{ok, breach}) {
+		t.Fatal("a token-budget breach must never yield an OK run")
+	}
+	if liveRunOK([]CaseMetrics{ok, cleanup}) {
+		t.Fatal("a cleanup failure must never yield an OK run")
 	}
 }
 
@@ -239,7 +373,7 @@ func TestBudgetConcurrentReservationsNeverOversubscribe(t *testing.T) {
 	liveOutputReserve = 10
 	t.Cleanup(func() { liveOutputReserve = old })
 
-	b := &Budget{MaxCallsPerCase: 1000, MaxCallsTotal: 1000, MaxTotalTokens: 100}
+	b := &Budget{MaxCallsPerCase: 1000, MaxCallsTotal: 1000, MaxTotalTokens: 100, TokenMode: TokenAdvisory}
 	var mu sync.Mutex
 	sum, ok := 0, 0
 	var wg sync.WaitGroup
@@ -247,7 +381,7 @@ func TestBudgetConcurrentReservationsNeverOversubscribe(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, _, err := b.reserve(0)
+			res, _, err := b.reserve(llm.CompletionRequest{})
 			if err != nil {
 				return
 			}
@@ -380,4 +514,48 @@ func TestCompareRejectsModeMismatch(t *testing.T) {
 	if !strings.Contains(cmp.Incompatible, "modes differ") {
 		t.Fatalf("incompatible=%q, want modes differ", cmp.Incompatible)
 	}
+}
+
+// --- providers for token-accounting tests ---
+
+type errorUsageProvider struct {
+	usage llm.Usage
+	err   error
+	calls int
+}
+
+func (p *errorUsageProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) { yield(llm.StreamEvent{}, p.err) }
+}
+
+func (p *errorUsageProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.calls++
+	return llm.Message{}, "", p.usage, p.err
+}
+
+type streamErrorUsageProvider struct{}
+
+func (streamErrorUsageProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 9}}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{InputTokens: 9, OutputTokens: 3}}, errors.New("stream failed"))
+	}
+}
+
+func (streamErrorUsageProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, errors.New("stream failed")
+}
+
+type blockingUsageProvider struct{ usage llm.Usage }
+
+func (p *blockingUsageProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		<-ctx.Done()
+		yield(llm.StreamEvent{Usage: p.usage}, ctx.Err())
+	}
+}
+
+func (p *blockingUsageProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	<-ctx.Done()
+	return llm.Message{}, "", p.usage, ctx.Err()
 }

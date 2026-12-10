@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/benchmark/lab"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -143,6 +144,11 @@ func assertLiveResidueGone(t *testing.T, r *Runner, res CaseMetrics) {
 			t.Fatalf("fixture listener %s remains", addr)
 		}
 	}
+	if res.FixtureDir != "" {
+		if _, err := os.Stat(res.FixtureDir); !os.IsNotExist(err) {
+			t.Fatalf("fixture temp directory remains: %s (%v)", res.FixtureDir, err)
+		}
+	}
 }
 
 func TestLiveCleanupOnEveryExitPath(t *testing.T) {
@@ -213,5 +219,47 @@ func TestLiveCleanupOnEveryExitPath(t *testing.T) {
 	t.Run("normal-completion", func(t *testing.T) {
 		res, _ := runner.RunLiveCase(context.Background(), c, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
 		assertLiveResidueGone(t, runner, res)
+		if res.CleanupStatus == "failed" {
+			t.Fatalf("cleanup failed on the normal path: %v", res.Errors)
+		}
+	})
+
+	t.Run("fixture-cleanup-failure", func(t *testing.T) {
+		liveCloseFixture = func(h *lab.Handle) error {
+			_ = h.Close()
+			return errors.New("injected fixture cleanup failure")
+		}
+		defer func() { liveCloseFixture = func(h *lab.Handle) error { return h.Close() } }()
+		res, _ := runner.RunLiveCase(context.Background(), c, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 100000})
+		if res.CleanupStatus != "failed" {
+			t.Fatalf("cleanup failure not recorded: %+v", res)
+		}
+		if res.Status == "completed" {
+			t.Fatal("a cleanup failure must prevent a completed verdict")
+		}
+		joined := strings.Join(res.Errors, " ")
+		if !strings.Contains(joined, "fixture cleanup") {
+			t.Fatalf("cleanup error not surfaced: %q", joined)
+		}
+	})
+
+	t.Run("token-budget-breach-final-call", func(t *testing.T) {
+		// Advisory mode with a tiny cap: the single successful provider call
+		// itself pushes total usage past the cap, and no further call follows.
+		liveProviderFor = func(string) (llm.Provider, error) {
+			return &liveFakeProvider{input: 10, output: 5}, nil
+		}
+		defer func() { liveProviderFor = scripted }()
+		res, _ := runner.RunLiveCase(context.Background(), c, &Budget{MaxCallsPerCase: 50, MaxCallsTotal: 500, MaxTotalTokens: 10, TokenMode: TokenAdvisory})
+		assertLiveResidueGone(t, runner, res)
+		if res.BudgetBreach == nil || !res.BudgetBreach.Detected {
+			t.Fatalf("token-budget breach not propagated to the case: %+v", res)
+		}
+		if res.Status == "completed" {
+			t.Fatal("a token-budget breach must prevent a completed verdict")
+		}
+		if liveRunOK([]CaseMetrics{res}) {
+			t.Fatal("a breached case must not yield an OK run")
+		}
 	})
 }

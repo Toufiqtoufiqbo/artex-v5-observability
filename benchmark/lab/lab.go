@@ -8,6 +8,7 @@ package lab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -54,15 +55,21 @@ func (h *Handle) Reset() { h.requests.Store(0) }
 func (h *Handle) SetRequestLimit(n int64) { h.limit.Store(n) }
 
 // Close stops the server and removes the temporary directory.
+// Close stops the server and removes the temporary directory. Both errors are
+// returned (joined) so a caller never assumes a resource was released.
 func (h *Handle) Close() error {
-	var err error
+	var errs []error
 	if h.srv != nil {
-		err = h.srv.Close()
+		if err := h.srv.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("stop fixture server: %w", err))
+		}
 	}
 	if h.Dir != "" {
-		_ = os.RemoveAll(h.Dir)
+		if err := os.RemoveAll(h.Dir); err != nil {
+			errs = append(errs, fmt.Errorf("remove fixture directory: %w", err))
+		}
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 type fixtureDef struct {

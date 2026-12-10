@@ -43,6 +43,7 @@ type RunManifest struct {
 	// model identity (never a secret). Both let compare reject mismatched runs.
 	FixtureVersion    string `json:"fixture_version,omitempty"`
 	Model             string `json:"model,omitempty"`
+	TokenMode         string `json:"token_mode,omitempty"`
 	ConfigFingerprint string `json:"config_fingerprint"`
 	Redactions        int    `json:"secret_redactions"`
 	WorktreeEntries   int    `json:"worktree_entries"`

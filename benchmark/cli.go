@@ -17,12 +17,12 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// cli.go â€” `artex benchmark <cmd>` integration (Â§H). Commands:
-//   list     â€” list suites/cases (Â§H1)
-//   validate â€” validate suite/case ground truth (Â§H1)
-//   run      â€” run a suite, write artifacts, print summary (Â§H2-H4)
-//   compare  â€” compare two artifacts (Â§G2, Â§H)
-//   report   â€” human-readable summary of an artifact
+// cli.go ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â `artex benchmark <cmd>` integration (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H). Commands:
+//   list     ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â list suites/cases (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H1)
+//   validate ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â validate suite/case ground truth (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H1)
+//   run      ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â run a suite, write artifacts, print summary (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H2-H4)
+//   compare  ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â compare two artifacts (ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§G2, ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H)
+//   report   ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â human-readable summary of an artifact
 
 const usageText = `Usage:
   artex benchmark list [-suite ID]
@@ -30,7 +30,7 @@ const usageText = `Usage:
   artex benchmark lab list
   artex benchmark lab validate
   artex benchmark run -suite ID [-mode offline|live] [-dsn DSN] [-out DIR] [-seed N]
-      [-repetitions N] [-max-provider-calls N] [-max-total-provider-calls N] [-max-total-tokens N]
+      [-repetitions N] [-max-provider-calls N] [-max-total-provider-calls N] [-max-total-tokens N] [-token-mode strict|advisory]
   artex benchmark compare -runs A,B [-out FILE] [-verbose]
   artex benchmark report -run FILE [-out FILE] [-summary]
   artex benchmark oracles -suite FILE [-out DIR] [-timeout 30s] [-dry-run] [-json]
@@ -209,7 +209,7 @@ func cmdLab(args []string) int {
 func cmdRun(args []string) int {
 	_, vals, err := parseFlags("run", args, map[string]string{
 		"suite": "artex-v5-offline-baseline", "mode": "offline", "dsn": "", "out": "", "seed": "",
-		"repetitions": "1", "max-provider-calls": "0", "max-total-provider-calls": "0", "max-total-tokens": "0",
+		"repetitions": "1", "max-provider-calls": "0", "max-total-provider-calls": "0", "max-total-tokens": "0", "token-mode": "",
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "usage error: %v\n%s\n", err, usageText)
@@ -218,7 +218,7 @@ func cmdRun(args []string) int {
 	mode := fv(vals, "mode")
 	if ls := LiveSuiteByID(fv(vals, "suite")); ls != nil {
 		return cmdRunLive(ls, mode, fv(vals, "dsn"), fv(vals, "out"), fv(vals, "seed"),
-			atoiOr(fv(vals, "repetitions"), 1), atoiOr(fv(vals, "max-provider-calls"), 0), atoiOr(fv(vals, "max-total-provider-calls"), 0), atoiOr(fv(vals, "max-total-tokens"), 0))
+			atoiOr(fv(vals, "repetitions"), 1), atoiOr(fv(vals, "max-provider-calls"), 0), atoiOr(fv(vals, "max-total-provider-calls"), 0), atoiOr(fv(vals, "max-total-tokens"), 0), fv(vals, "token-mode"))
 	}
 	if ps := PlanningSuiteByID(fv(vals, "suite")); ps != nil {
 		return cmdRunPlanning(ps, mode, fv(vals, "dsn"), fv(vals, "out"), fv(vals, "seed"))
@@ -347,10 +347,10 @@ func cmdRun(args []string) int {
 	printSummary(&sm, results)
 	fmt.Printf("\nartifact: %s\n", artifactPath)
 	if !allOK {
-		fmt.Println("status: INCOMPLETE â€” some cases did not complete (see artifact)")
+		fmt.Println("status: INCOMPLETE ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â some cases did not complete (see artifact)")
 		return 1
 	}
-	fmt.Println("status: OK â€” all cases completed")
+	fmt.Println("status: OK ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â all cases completed")
 	return 0
 }
 
@@ -399,7 +399,7 @@ func cmdCompare(args []string) int {
 		totGainedTP += cc.GainedTP
 		totLostFP += cc.LostFPsA
 		totGainedFP += cc.GainedFPsB
-		fmt.Printf("  case=%s status=%sâ†’%s TP=%dâ†’%d FP=%dâ†’%d FN(A)=%d FN(B)=%d\n",
+		fmt.Printf("  case=%s status=%sÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢%s TP=%dÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢%d FP=%dÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢%d FN(A)=%d FN(B)=%d\n",
 			cc.CaseID, cc.StatusA, cc.StatusB, cc.A.CM.TP, cc.B.CM.TP, cc.A.CM.FP, cc.B.CM.FP, cc.A.CM.FN, cc.B.CM.FN)
 		if verbose {
 			for _, e := range cc.LostExpected {
@@ -416,7 +416,7 @@ func cmdCompare(args []string) int {
 			}
 		}
 	}
-	fmt.Printf("totals: TP %dâ†’%d (Î”+%d/âˆ’%d) FP %dâ†’%d (Î”+%d/âˆ’%d)\n",
+	fmt.Printf("totals: TP %dÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢%d (ÃƒÆ’Ã…Â½ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â+%d/ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢%d) FP %dÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢%d (ÃƒÆ’Ã…Â½ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â+%d/ÃƒÆ’Ã‚Â¢Ãƒâ€¹Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢%d)\n",
 		cmp.MetricsA.TP, cmp.MetricsB.TP, totGainedTP, totLostTP, cmp.MetricsA.FP, cmp.MetricsB.FP, totGainedFP, totLostFP)
 	if cmp.Incompatible != "ok" {
 		return 2
@@ -457,7 +457,7 @@ func cmdReport(args []string) int {
 	}
 	if out := fv(vals, "out"); out != "" {
 		var b strings.Builder
-		fmt.Fprintf(&b, "# ARTEX v5 benchmark report â€” %s\n\n", ra.Manifest.RunID)
+		fmt.Fprintf(&b, "# ARTEX v5 benchmark report ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â %s\n\n", ra.Manifest.RunID)
 		fmt.Fprintf(&b, "- mode: %s, suite: %s@%s, version: %s\n", ra.Manifest.Mode, ra.Manifest.BenchmarkSuite, ra.Manifest.SuiteVersion, ra.Manifest.Version)
 		fmt.Fprintf(&b, "- git head: %s\n\n", ra.Manifest.GitHead)
 		fmt.Fprintf(&b, "| case | status | TP | FP | TN | FN | precision | recall | evidence |\n|---|---|---|---|---|---|---|---|---|\n")
@@ -526,8 +526,9 @@ func printSummary(sm *SuiteMetrics, cases []CaseMetrics) {
 func fmtDur(ms float64) string { return fmt.Sprintf("%.0fms", ms) }
 
 // cmdRunPlanning runs a planning suite through the planning runner. Modes:
-//   offline â€” real Planner.Plan path (scripted provider, real add_intent tool)
-//   legacy  â€” pre-IX.2.2 write path (AddNode), for a reproducible before/after
+//
+//	offline ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â real Planner.Plan path (scripted provider, real add_intent tool)
+//	legacy  ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â pre-IX.2.2 write path (AddNode), for a reproducible before/after
 func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 	if mode == "" {
 		mode = "offline"
@@ -580,10 +581,10 @@ func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 	fmt.Print(art.Summary())
 	fmt.Printf("\nartifact: %s\n", path)
 	if art.Metrics.Passed != art.Metrics.MeasuredCases {
-		fmt.Println("status: FAIL â€” planning ground truth not satisfied (see artifact)")
+		fmt.Println("status: FAIL ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â planning ground truth not satisfied (see artifact)")
 		return 1
 	}
-	fmt.Println("status: OK â€” all measured planning cases satisfied ground truth")
+	fmt.Println("status: OK ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â all measured planning cases satisfied ground truth")
 	return 0
 }
 
@@ -592,7 +593,7 @@ func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 // budget, prints the active model identity (never secrets) and limits first,
 // stops on budget exhaustion, and writes one artifact per repetition plus a
 // per-case consistency summary.
-func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, flagMaxCalls, flagTotalCalls, flagMaxTokens int) int {
+func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, flagMaxCalls, flagTotalCalls, flagMaxTokens int, flagTokenMode string) int {
 	if mode != "live" {
 		fmt.Fprintf(os.Stderr, "live suite %s requires -mode live (got %q); offline scripted runs are never labeled live\n", suite.SuiteID, mode)
 		return 2
@@ -657,25 +658,30 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 	fmt.Printf("  budget: max_provider_calls_per_case=%d max_provider_calls_total=%d max_total_tokens=%d\n", maxCalls, maxTotalCalls, maxTokens)
 	fmt.Printf("  targets: loopback synthetic fixtures only (127.0.0.1, ephemeral ports)\n")
 
-	budget := &Budget{MaxCallsPerCase: maxCalls, MaxCallsTotal: maxTotalCalls, MaxTotalTokens: maxTokens}
+	tokenMode, merr := TokenModeFromEnv(envGet, flagTokenMode)
+	if merr != nil {
+		fmt.Fprintf(os.Stderr, "%v`n", merr)
+		return 2
+	}
+	budget := &Budget{MaxCallsPerCase: maxCalls, MaxCallsTotal: maxTotalCalls, MaxTotalTokens: maxTokens, TokenMode: tokenMode}
 	// Per-case execution limits from case data are honored by RunLiveCase
 	// (fixture requests, tool invocations, timeout); provider calls/tokens by
 	// the budget wrapper.
 
 	type repSummary struct {
-		RunID        string `json:"run_id"`
-		Rep          int    `json:"rep"`
-		TP           int    `json:"tp"`
-		FP           int    `json:"fp"`
-		TN           int    `json:"tn"`
-		FN           int    `json:"fn"`
-		Completed    int    `json:"completed_cases"`
-		Calls        int    `json:"provider_calls"`        // delta for this repetition only
-		Tokens       int    `json:"tokens"`                // delta for this repetition only
-		Rejected     int    `json:"rejected_calls"`        // delta for this repetition only
-		TotalCalls   int    `json:"total_provider_calls"`  // cumulative at repetition end
-		TotalTokens  int    `json:"total_tokens"`          // cumulative at repetition end
-		Stopped      bool   `json:"budget_stopped"`
+		RunID       string `json:"run_id"`
+		Rep         int    `json:"rep"`
+		TP          int    `json:"tp"`
+		FP          int    `json:"fp"`
+		TN          int    `json:"tn"`
+		FN          int    `json:"fn"`
+		Completed   int    `json:"completed_cases"`
+		Calls       int    `json:"provider_calls"`       // delta for this repetition only
+		Tokens      int    `json:"tokens"`               // delta for this repetition only
+		Rejected    int    `json:"rejected_calls"`       // delta for this repetition only
+		TotalCalls  int    `json:"total_provider_calls"` // cumulative at repetition end
+		TotalTokens int    `json:"total_tokens"`         // cumulative at repetition end
+		Stopped     bool   `json:"budget_stopped"`
 	}
 	var summaries []repSummary
 	// Per-case detection consistency across repetitions.
@@ -721,6 +727,9 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 			}
 		}
 		sm := ComputeSuiteMetrics(suite, results, "live")
+		if !liveRunOK(results) {
+			allOK = false
+		}
 		manifest := RunManifest{
 			RunID:             NewRunID("live"),
 			Mode:              "live",
@@ -728,6 +737,7 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 			BenchmarkSuite:    suite.SuiteID,
 			SuiteVersion:      suite.SuiteVersion,
 			FixtureVersion:    lab.Version,
+			TokenMode:         string(tokenMode),
 			Model:             model,
 			Cases:             len(results),
 			Version:           server.BuildVersion,
@@ -769,7 +779,7 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 			RunID: manifest.RunID, Rep: rep,
 			TP: sm.Micro.TP, FP: sm.Micro.FP, TN: sm.Micro.TN, FN: sm.Micro.FN,
 			Completed: completedCases,
-			Calls: repDelta.Calls, Tokens: repDelta.Tokens, Rejected: repDelta.Rejected,
+			Calls:     repDelta.Calls, Tokens: repDelta.Tokens, Rejected: repDelta.Rejected,
 			TotalCalls: budget.Calls(), TotalTokens: budget.Tokens(), Stopped: stopped,
 		})
 		if stopped {
@@ -791,10 +801,10 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 		fmt.Printf("repetitions summary: %s\n", summaryPath)
 	}
 	if !allOK {
-		fmt.Println("status: INCOMPLETE â€” some cases did not complete or budget was exhausted (see artifacts)")
+		fmt.Println("status: INCOMPLETE ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â some cases did not complete or budget was exhausted (see artifacts)")
 		return 1
 	}
-	fmt.Println("status: OK â€” all live cases completed")
+	fmt.Println("status: OK ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â all live cases completed")
 	return 0
 }
 
@@ -821,4 +831,15 @@ func fmtOpt(v float64, n int) string {
 		return "undefined"
 	}
 	return fmt.Sprintf("%.3f", v)
+}
+
+// liveRunOK reports whether every live case completed without a token-budget
+// breach or a cleanup failure. A run with either is never reported as OK.
+func liveRunOK(results []CaseMetrics) bool {
+	for _, c := range results {
+		if c.Status != "completed" || c.BudgetBreach != nil || c.CleanupStatus == "failed" {
+			return false
+		}
+	}
+	return true
 }

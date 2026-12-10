@@ -18,10 +18,11 @@ import (
 // tool runs; the first disallowed invocation never executes. A cap of 0 (or no
 // entry for the task) means unlimited, so normal agent surfaces are unchanged.
 type toolBudgetState struct {
-	limit    int
-	used     atomic.Int64
-	rejected atomic.Int64
-	cancel   func()
+	limit      int
+	used       atomic.Int64
+	rejected   atomic.Int64
+	cancel     func()
+	cancelOnce sync.Once
 }
 
 var toolBudgets sync.Map // task id (int64) -> *toolBudgetState
@@ -39,14 +40,19 @@ func SetTaskToolBudget(taskID int64, limit int, cancel func()) {
 // ClearTaskToolBudget drops a task's cap (call on every exit path).
 func ClearTaskToolBudget(taskID int64) { toolBudgets.Delete(taskID) }
 
-// TaskToolBudgetUsed returns (dispatched, rejected) for a task.
-func TaskToolBudgetUsed(taskID int64) (int64, int64) {
+// TaskToolBudgetCounts returns (attempted, executed, rejected) for a task.
+// attempted counts every dispatch that reached the guard; executed counts the
+// ones the underlying tool actually ran; rejected counts the ones refused at
+// the cap. attempted = executed + rejected.
+func TaskToolBudgetCounts(taskID int64) (attempted, executed, rejected int64) {
 	v, ok := toolBudgets.Load(taskID)
 	if !ok {
-		return 0, 0
+		return 0, 0, 0
 	}
 	st := v.(*toolBudgetState)
-	return st.used.Load(), st.rejected.Load()
+	attempted = st.used.Load()
+	rejected = st.rejected.Load()
+	return attempted, attempted - rejected, rejected
 }
 
 func consumeToolBudget(taskID int64) error {
@@ -59,7 +65,9 @@ func consumeToolBudget(taskID int64) error {
 	if st.limit > 0 && n > int64(st.limit) {
 		st.rejected.Add(1)
 		if st.cancel != nil {
-			st.cancel()
+			// Exactly one cancellation notification even under concurrent
+			// rejection.
+			st.cancelOnce.Do(st.cancel)
 		}
 		return fmt.Errorf("tool invocation budget exceeded: at most %d tool calls are allowed for this task", st.limit)
 	}

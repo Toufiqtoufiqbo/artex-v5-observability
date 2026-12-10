@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -14,7 +13,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// live_runner.go — Phase 2.3/2.3.1 live execution: one synthetic fixture, one
+// live_runner.go â€” Phase 2.3/2.3.1 live execution: one synthetic fixture, one
 // disposable task, an exact-origin scope + sealed egress allowlist, the real
 // Engine/Planner/Worker pipeline, then the normal finding/evidence pipeline.
 // Ground truth (case expectations) never enters task data: the model sees only
@@ -58,7 +57,16 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 		return res, nil
 	}
 	res.FixtureOrigin = fx.Origin
-	defer func() { _ = fx.Close() }() // registered immediately: always cleaned up
+	res.FixtureDir = fx.Dir
+	defer func() {
+		if cerr := liveCloseFixture(fx); cerr != nil {
+			res.CleanupStatus = "failed"
+			res.Errors = append(res.Errors, fmt.Sprintf("fixture cleanup: %v", cerr))
+			if res.Status == "completed" {
+				res.Status = "incomplete"
+			}
+		}
+	}() // registered immediately: always cleaned up
 	if c.ExecutionLimits.MaxFixtureRequests > 0 {
 		fx.SetRequestLimit(int64(c.ExecutionLimits.MaxFixtureRequests))
 	}
@@ -97,6 +105,7 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 	}
 	budget.BeginCase()
 	budgetStart := budget.Snapshot()
+	res.TokenMode = string(budget.mode())
 	r.provider = NewBudgetProvider(base, budget)
 	defer func() {
 		r.provider = base
@@ -130,10 +139,15 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 		agent.ClearTaskScopeForTask(taskIDNum)
 		agent.ClearTaskToolBudget(taskIDNum)
 		if _, derr := r.pg.DeleteFindingsByTask(taskIDNum); derr != nil {
+			res.CleanupStatus = "failed"
 			res.Errors = append(res.Errors, fmt.Sprintf("cleanup findings: %v", derr))
 		}
 		if derr := r.pg.DeleteTask(taskIDNum); derr != nil {
+			res.CleanupStatus = "failed"
 			res.Errors = append(res.Errors, fmt.Sprintf("cleanup task: %v", derr))
+		}
+		if res.CleanupStatus == "failed" && res.Status == "completed" {
+			res.Status = "incomplete"
 		}
 	}()
 	if err := liveInject("task"); err != nil {
@@ -201,8 +215,9 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 
 	r.engine.Run(runCtx, st)
 	allTerminal := waitCaseTerminal(runCtx, r, ts, intentIDs)
-	used, rejected := agent.TaskToolBudgetUsed(taskIDNum)
-	res.ToolInvocations = int(used)
+	used, executed, rejected := agent.TaskToolBudgetCounts(taskIDNum)
+	res.ToolAttempts = int(used)
+	res.ToolInvocations = int(executed)
 	res.ToolBudgetRejected = int(rejected)
 
 	taskStatus := ""
@@ -249,8 +264,12 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 	res.Metrics = ComputeMetrics(res.CM, mr, res.ActualFindings, len(c.ExpectedFindings))
 	res.Timings.TotalTaskDuration = computeTimingStats([]time.Duration{time.Since(start)})
 
-	if c.ExecutionLimits.MaxToolInvocations > 0 && used > int64(c.ExecutionLimits.MaxToolInvocations) {
-		res.Errors = append(res.Errors, fmt.Sprintf("tool invocation limit %d exceeded (%d)", c.ExecutionLimits.MaxToolInvocations, used))
+	// A token-budget breach must fail the case even when it happened on the
+	// last provider call and nothing is admitted afterwards.
+	if br, hit := budget.BreachSince(budgetStart); hit {
+		res.BudgetBreach = &br
+		res.Errors = append(res.Errors, fmt.Sprintf("token budget breach: cap=%d used=%d overshoot=%d in_flight=%d (%s)",
+			br.Cap, br.Used, br.Overshoot, br.InFlight, br.Reason))
 		if res.Status == "completed" {
 			res.Status = "incomplete"
 		}
@@ -258,12 +277,10 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 	return res, nil
 }
 
+// liveCloseFixture is a test-only seam for fixture cleanup failures.
+var liveCloseFixture = func(h *lab.Handle) error { return h.Close() }
+
 // budgetExceeded reports whether the shared budget stopped provider use.
 func (r *Runner) budgetExceeded(res *CaseMetrics) bool {
-	for _, e := range res.Errors {
-		if strings.Contains(e, "budget") {
-			return true
-		}
-	}
-	return false
+	return res.BudgetBreach != nil
 }

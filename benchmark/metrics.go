@@ -81,8 +81,11 @@ func ComputeMetrics(cm ConfusionMatrix, mr MatchResult, actualFindings []ActualF
 	if m.Accuracy, ok = ratio(cm.TP+cm.TN, cm.Total()); !ok {
 		m.UndefinedMetrics = append(m.UndefinedMetrics, "accuracy")
 	}
-	if m.Precision+m.Recall > 0 && isDefined(m, "precision") && isDefined(m, "recall") {
-		m.F1 = 2 * m.Precision * m.Recall / (m.Precision + m.Recall)
+	// Standard binary-classification F1: 2TP / (2TP + FP + FN). It is
+	// undefined only when that denominator is zero; an FP-only or FN-only case
+	// has F1 = 0 (a measured zero), not undefined.
+	if den := 2*cm.TP + cm.FP + cm.FN; den > 0 {
+		m.F1 = float64(2*cm.TP) / float64(den)
 	} else {
 		m.UndefinedMetrics = append(m.UndefinedMetrics, "f1")
 	}
@@ -255,6 +258,18 @@ type CaseMetrics struct {
 	ProviderTokens        int `json:"provider_tokens,omitempty"`
 	ProviderCallsRejected int `json:"provider_calls_rejected,omitempty"`
 	ToolBudgetRejected    int `json:"tool_budget_rejected,omitempty"`
+	// ToolAttempts counts every dispatch that reached the guard;
+	// ToolInvocations counts executed ones (attempts - rejected).
+	ToolAttempts int `json:"tool_attempts,omitempty"`
+	// TokenMode records the token-budget contract in force (strict|advisory).
+	TokenMode string `json:"token_mode,omitempty"`
+	// BudgetBreach is set when the token budget was actually exceeded.
+	BudgetBreach *BudgetBreach `json:"budget_breach,omitempty"`
+	// CleanupStatus is "failed" when any resource cleanup reported an error.
+	CleanupStatus string `json:"cleanup_status,omitempty"`
+	// FixtureDir is the lab temp directory; kept out of artifacts, used by
+	// cleanup tests to prove it was removed.
+	FixtureDir string `json:"-"`
 }
 
 // DedupMetrics is the per-case delta of the finding dedup lifecycle counters.

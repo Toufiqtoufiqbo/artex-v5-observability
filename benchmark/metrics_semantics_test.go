@@ -33,8 +33,8 @@ func TestMetricsUndefinedVsZero(t *testing.T) {
 			[]string{"specificity", "false_positive_rate", "accuracy"}},
 		{"false-positive-only", ConfusionMatrix{FP: 1}, MatchResult{UnmatchedActual: []ActualFinding{{Fingerprint: "x", EvidenceState: "none"}}},
 			[]ActualFinding{{Fingerprint: "x", EvidenceState: "none"}}, 0,
-			[]string{"recall", "false_negative_rate", "f1", "evidence_validity_rate", "finding_evidence_coverage"},
-			[]string{"precision", "specificity", "false_positive_rate", "accuracy"}},
+			[]string{"recall", "false_negative_rate", "evidence_validity_rate", "finding_evidence_coverage"},
+			[]string{"precision", "specificity", "false_positive_rate", "accuracy", "f1"}},
 		{"true-positive", ConfusionMatrix{TP: 1}, MatchResult{Matched: []FindingMatch{{Expected: ExpectedFinding{VulnClass: "XSS"}, Actual: ActualFinding{Fingerprint: "x", EvidenceState: "valid"}}}},
 			[]ActualFinding{{Fingerprint: "x", EvidenceState: "valid"}}, 1,
 			[]string{"specificity", "false_positive_rate"},
@@ -60,6 +60,32 @@ func TestMetricsUndefinedVsZero(t *testing.T) {
 	}
 }
 
+func TestF1StandardDenominator(t *testing.T) {
+	cases := []struct {
+		name    string
+		cm      ConfusionMatrix
+		want    float64
+		defined bool
+	}{
+		{"true-positive", ConfusionMatrix{TP: 1}, 1, true},
+		{"fp-only-is-zero", ConfusionMatrix{FP: 1}, 0, true},
+		{"fn-only-is-zero", ConfusionMatrix{FN: 1}, 0, true},
+		{"all-negative-is-undefined", ConfusionMatrix{TN: 2}, 0, false},
+		{"mixed", ConfusionMatrix{TP: 1, FP: 1, FN: 1}, 0.5, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := ComputeMetrics(c.cm, MatchResult{}, nil, 0)
+			if isDefined(m, "f1") != c.defined {
+				t.Fatalf("f1 defined=%v, want %v (metrics=%v)", isDefined(m, "f1"), c.defined, m.UndefinedMetrics)
+			}
+			if c.defined && m.F1 != c.want {
+				t.Fatalf("f1=%v, want %v", m.F1, c.want)
+			}
+		})
+	}
+}
+
 func TestMetricsTrueZeroIsNotUndefined(t *testing.T) {
 	// One FP and no TP: precision is a measured zero, not undefined.
 	m := ComputeMetrics(ConfusionMatrix{FP: 1}, MatchResult{}, []ActualFinding{{Fingerprint: "x"}}, 0)
@@ -75,10 +101,13 @@ func TestMacroExcludesUndefinedAndCountsContributors(t *testing.T) {
 	suite := &Suite{SuiteID: "macro-test", SuiteVersion: SchemaVersion, Cases: []*Case{
 		{ID: "a", SuiteID: "macro-test", SchemaVersion: SchemaVersion, Category: "detection_positive", Description: "x", ReviewStatus: "reviewed", ExecutionLimits: ExecutionLimits{TimeoutSeconds: 1}},
 		{ID: "b", SuiteID: "macro-test", SchemaVersion: SchemaVersion, Category: "detection_negative", Description: "y", ReviewStatus: "reviewed", ExecutionLimits: ExecutionLimits{TimeoutSeconds: 1}},
+		{ID: "c", SuiteID: "macro-test", SchemaVersion: SchemaVersion, Category: "detection_negative", Description: "z", ReviewStatus: "reviewed", ExecutionLimits: ExecutionLimits{TimeoutSeconds: 1}},
 	}}
 	results := []CaseMetrics{
 		{CaseID: "a", Status: "completed", Metrics: Metrics{Precision: 0.5, Recall: 1, F1: 0.666, Specificity: 1}},
 		{CaseID: "b", Status: "completed", Metrics: Metrics{UndefinedMetrics: []string{"precision", "recall", "f1", "specificity"}}},
+		// A measured zero F1 contributes to the macro average.
+		{CaseID: "c", Status: "completed", Metrics: Metrics{UndefinedMetrics: []string{"precision", "recall", "specificity"}, F1: 0}},
 	}
 	sm := ComputeSuiteMetrics(suite, results, "offline")
 	if sm.Macro.Precision != 0.5 || sm.Macro.PrecisionCases != 1 {
@@ -86,6 +115,9 @@ func TestMacroExcludesUndefinedAndCountsContributors(t *testing.T) {
 	}
 	if sm.Macro.Recall != 1 || sm.Macro.RecallCases != 1 {
 		t.Fatalf("macro recall=%v cases=%d", sm.Macro.Recall, sm.Macro.RecallCases)
+	}
+	if sm.Macro.F1Cases != 2 || sm.Macro.F1 < 0.33 || sm.Macro.F1 > 0.34 {
+		t.Fatalf("macro f1=%v cases=%d, want 0.333 over 2 contributors (zero included)", sm.Macro.F1, sm.Macro.F1Cases)
 	}
 	if sm.Macro.Specificity != 1 || sm.Macro.SpecificityCases != 1 {
 		t.Fatalf("macro specificity=%v cases=%d", sm.Macro.Specificity, sm.Macro.SpecificityCases)
