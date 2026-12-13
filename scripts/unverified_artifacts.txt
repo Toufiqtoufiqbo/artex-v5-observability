@@ -1,0 +1,13 @@
+# Historical benchmark artifacts that cannot be provenance-verified.
+# Format: <artifact-dir> <reason>
+# These predate the provenance contract (RunStatus/ExpectedCases/WorktreeDirty)
+# and record git_head e6ec56999175509551a1e43a3ee3b053d0941bd9, a commit that
+# does not exist in this repository. They are retained as history only; the
+# verifier reports them as UNVERIFIED and no claim may rest on them.
+v91-baseline3                     pre-contract artifact; git_head e6ec569 is absent from repository history
+v921-dedup-offline                pre-contract artifact; git_head e6ec569 is absent from repository history
+v923-benchmark-after              pre-contract artifact; git_head e6ec569 is absent from repository history
+v924-hardening                    pre-contract artifact; git_head e6ec569 is absent from repository history
+v924-hardening-regression         pre-contract artifact; git_head e6ec569 is absent from repository history
+v924-stability-offline            pre-contract artifact; git_head e6ec569 is absent from repository history
+v925-bounded-hardening            pre-contract artifact; git_head e6ec569 is absent from repository history

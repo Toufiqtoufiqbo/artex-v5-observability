@@ -1,6 +1,6 @@
-# ARTEX v5 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Quickstart
+# ARTEX v5 — Quickstart
 
-**Status:** functionally complete and verified (IX.2.4: 7/7 detection + 8/8 planning). This guide covers local, authorized use only.
+**Status:** functionality documented by source and tests in this repository; benchmark numbers must be reproduced locally. Historical artifacts under `benchmark-artifacts/` predate the provenance gate and are unverified (see `NOTICE` and `scripts/unverified_artifacts.txt`). This guide covers local, authorized use only.
 
 ---
 
@@ -38,7 +38,7 @@ go run ./cmd/artex benchmark list
 go run ./cmd/artex benchmark run -suite artex-v5-offline-baseline -mode offline -out benchmark-artifacts/my-run-1 -seed 1
 go run ./cmd/artex benchmark run -suite artex-v5-planning-v922 -mode offline -out benchmark-artifacts/my-run-2 -seed 1
 ```
-Expected (IX.2.4 proof): offline 7/7 TP=4 FP=0; planning 8/8, inflation=0.
+Expected on the reference machine (IX.2.4, historical — reproduce before citing): offline 7/7 TP=4 FP=0; planning 8/8, inflation=0. The checked-in artifacts behind those numbers are unverified; see `NOTICE`.
 
 ### Synthetic lab (Phase 2.3)
 The live suite runs the real Planner/Worker against isolated loopback-only
@@ -67,9 +67,9 @@ HTTP (with the existing auth) additionally exposes:
 
 ## 7. Safety
 - Use only against systems you own or have written authorization to test.
-- Scope is enforced by `agent/scopecheck.go` + dial accounting; it is fail-closed (unseeded or empty scope denies every request ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â set an explicit scope).
+- Scope is enforced by `agent/scopecheck.go` + dial accounting; it is fail-closed (unseeded or empty scope denies every request — set an explicit scope).
 - No API keys, prompts, cookies or DSNs are written to telemetry events; see `docs/CONFIG_AND_PRIVACY.md`.
 
 ## 8. Where the proof lives
-- `reports/PHASE9_2_4_STABILITY_AND_PROOF_RESULTS.md` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â benchmark artifacts and run IDs.
-- `reports/GLOBAL_PROJECT_REAUDIT_V2.md` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â full source-level phase audit.
+- `reports/PHASE9_2_4_STABILITY_AND_PROOF_RESULTS.md` — benchmark artifacts and run IDs.
+- `reports/GLOBAL_PROJECT_REAUDIT_V2.md` — full source-level phase audit.
