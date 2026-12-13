@@ -24,18 +24,18 @@ type Config struct {
 // aggregate metrics. It is safe for concurrent use, never blocks execution and
 // must never change control flow when disabled.
 type Recorder struct {
-	cfg Config
-	mu  sync.Mutex // serialize writes
-	f   *os.File
-	w   *bufio.Writer
-	bw  bool // events-dir mode (w != nil)
-	n   writeFailures
+	cfg           Config
+	mu            sync.Mutex // serialize writes
+	f             *os.File
+	w             *bufio.Writer
+	bw            bool // events-dir mode (w != nil)
+	n             writeFailures
 	eventsInStore int64
 }
 
 type writeFailures struct{ v atomic.Uint64 }
 
-func (w *writeFailures) add() { w.v.Add(1) }
+func (w *writeFailures) add()         { w.v.Add(1) }
 func (w *writeFailures) load() uint64 { return w.v.Load() }
 
 // NewRecorder returns a Recorder; when cfg.Dir != "" it opens/appends events-<ts>.jsonl.
@@ -85,6 +85,9 @@ func (r *Recorder) Append(ev *Event) {
 	// Rotation: bound disk usage. Failures here are counted but never affect execution.
 	if err := r.rotateIfNeeded(); err != nil {
 		r.n.add()
+		if r.w == nil {
+			return // writer lost (failed rotation): stop, do not panic
+		}
 	}
 	line, err := ev.MarshalJSON()
 	if err != nil {
@@ -120,11 +123,17 @@ func (r *Recorder) rotateIfNeeded() error {
 		return nil
 	}
 	if err := r.w.Flush(); err != nil {
+		r.stopLocked()
 		return err
 	}
 	if err := r.f.Close(); err != nil {
+		r.stopLocked()
 		return err
 	}
+	// The old writer is now unusable. Clear it before every failure path so a
+	// later Append cannot write to a closed file descriptor (it sees r.w==nil
+	// and records a write failure instead of silently failing forever).
+	r.f, r.w = nil, nil
 	rotated := filepath.Join(r.cfg.Dir, fmt.Sprintf("events-%s.jsonl", time.Now().UTC().Format("20060102T150405.000000000Z")))
 	if err := os.Rename(filepath.Join(r.cfg.Dir, EventsFileName), rotated); err != nil {
 		return err
@@ -143,6 +152,8 @@ func (r *Recorder) rotateIfNeeded() error {
 	r.f, r.w = f, bufio.NewWriter(f)
 	return nil
 }
+
+func (r *Recorder) stopLocked() { r.f, r.w = nil, nil }
 
 // EventsInStore returns the number of events appended in this session.
 func (r *Recorder) EventsInStore() int64 {

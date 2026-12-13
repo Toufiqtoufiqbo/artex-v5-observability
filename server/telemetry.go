@@ -30,12 +30,25 @@ func emitEngineTaskSettled(t *Task, outcome, errClass string) {
 	ev.Outcome = outcome
 	ev.ErrorClass = errClass
 	telemetry.Emit(ev)
-	telemetry.DefaultRegistry().Inc("engine.tasks."+map[string]string{
-		"completed":  "completed",
-		"failed":     "failed",
-		"cancelled":  "cancelled",
-		"timed_out":  "timed_out",
-	}[outcome], nil, 1)
+	name := ""
+	switch outcome {
+	case "completed":
+		name = "engine.tasks.completed"
+	case "failed":
+		name = "engine.tasks.failed"
+	case "cancelled":
+		name = "engine.tasks.cancelled"
+	case "timed_out":
+		name = "engine.tasks.timed_out"
+	}
+	if name == "" {
+		return // unknown outcome: the event is recorded, no ad-hoc metric
+	}
+	var labels map[string]string
+	if outcome == "failed" && errClass != "" {
+		labels = map[string]string{"error_class": errClass}
+	}
+	telemetry.DefaultRegistry().Inc(name, labels, 1)
 }
 
 func emitPlannerWakeupStarted(t *Task) *telemetry.Event {
@@ -44,9 +57,11 @@ func emitPlannerWakeupStarted(t *Task) *telemetry.Event {
 	return ev
 }
 
-func emitPlannerWakeupCompleted(t *Task, start time.Time) {
-	ev := telemetry.NewEvent(telemetry.PlannerWakeupCompleted, "engine", t.ID)
-	ev.DurationMS = msPtr(time.Since(start))
+func emitPlannerWakeupCompleted(t *Task, start *telemetry.Event) {
+	ev := telemetry.NewChildEvent(telemetry.PlannerWakeupCompleted, "engine", t.ID, start)
+	if start != nil {
+		ev.DurationMS = msPtr(time.Since(start.StartedAt))
+	}
 	telemetry.Emit(ev)
 }
 
@@ -63,7 +78,7 @@ func emitWorkerExecutionFinished(t *Task, ev *telemetry.Event, outcome, errClass
 	if ev == nil {
 		return
 	}
-	ev2 := telemetry.NewEvent(telemetry.WorkerExecutionCompleted, "worker", t.ID)
+	ev2 := telemetry.NewChildEvent(telemetry.WorkerExecutionCompleted, "worker", t.ID, ev)
 	ev2.Stage = "execute"
 	ev2.Operation = ev.Operation
 	ev2.Outcome = outcome

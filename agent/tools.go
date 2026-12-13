@@ -1107,7 +1107,7 @@ func emitIntentTelemetry(t *ToolSet, it intentItem, start time.Time, res db.Inte
 	}
 	if err != nil {
 		telemetry.Emit(ev.End(telemetry.OutcomeFailed, telemetry.ErrClassInternal))
-		telemetry.DefaultRegistry().Inc("planner.intents_rejected", nil, 1)
+		telemetry.DefaultRegistry().Inc("planner.intents_rejected", map[string]string{"outcome": "rejected"}, 1)
 	} else if res.ID > 0 {
 		if outcome == db.IntentOutcomeDuplicate {
 			ev.EventType = telemetry.PlannerIntentDuplicate
