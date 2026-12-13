@@ -1,4 +1,4 @@
-# PHASE8_4_4 â€” RUNTIME VALIDATION (Phase H)
+# PHASE8_4_4 — RUNTIME VALIDATION (Phase H)
 
 Isolated runtime of the VIII.4.4 binary.
 

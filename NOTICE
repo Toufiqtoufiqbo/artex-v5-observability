@@ -1,0 +1,28 @@
+ARTEX v5 — repository notice
+============================
+
+This repository is a derivative snapshot of the ARTEX project. It is not the
+original upstream repository, and the original upstream repository is not
+available at the URL previously used in README.md.
+
+Source of truth
+---------------
+The only authoritative artifact for any result in this repository is a run that
+can be reproduced from a commit present in this repository's history, with a
+clean or explicitly recorded worktree state. See:
+  - scripts/verify_artifacts.py   (provenance + internal-consistency checks)
+  - scripts/unverified_artifacts.txt  (historical artifacts that fail them)
+
+Historical benchmark artifacts
+------------------------------
+benchmark-artifacts/* were captured before the provenance contract existed and
+record git_head e6ec56999175509551a1e43a3ee3b053d0941bd9, which does not exist
+in this repository's history. They are retained for historical context only.
+They are reported as UNVERIFIED, and no correctness, security, or performance
+claim may rest on them. The QUICKSTART numbers derived from those artifacts are
+likewise unverified until rerun.
+
+Licensing
+---------
+See LICENSE. Third-party components and SDKs (including Norma) retain their own
+licenses and notices.

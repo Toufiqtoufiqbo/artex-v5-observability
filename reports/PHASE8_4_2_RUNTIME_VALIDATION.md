@@ -1,4 +1,4 @@
-# PHASE8_4_2 â€” RUNTIME VALIDATION (Phase H)
+# PHASE8_4_2 — RUNTIME VALIDATION (Phase H)
 
 Isolated runtime of the VIII.4.2-modified binary.
 
@@ -25,7 +25,7 @@ POST /api/auth/init (<admin password, redacted>) â†’ 200
 POST /api/llm â†’ 200; GET /api/llm â†’ 200
   {provider: "openai", model: "nvidia/nemotron-3.5-lightning-30b-a3b",
    base_url: "https://integrate.api.nvidia.com/v1", key_set: true}
-Log: "[engine] no LLM provider configured â€” engine idle until set via /api/llm or env"
+Log: "[engine] no LLM provider configured — engine idle until set via /api/llm or env"
      "ARTEX dev backend listening on 127.0.0.1:8799 (data=..., workers=3)"
 ```
 

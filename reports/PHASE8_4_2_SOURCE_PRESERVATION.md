@@ -1,4 +1,4 @@
-# PHASE8_4_2 â€” SOURCE PRESERVATION
+# PHASE8_4_2 — SOURCE PRESERVATION
 
 Date: 2026-11-21
 Repo: `<REPO_ROOT>`
@@ -56,14 +56,14 @@ backups\phase8_4_2\
 â”œâ”€â”€ git-diff.txt
 â”œâ”€â”€ git-status-short.txt
 â”œâ”€â”€ task_scope.go
-â”œâ”€â”€ agent-snapshot\           (71 files â€” pre-phase copy of agent/, including VIII.4.1 changes)
+├── agent-snapshot\           (71 files — pre-phase copy of agent/, including VIII.4.1 changes)
 â”œâ”€â”€ phase-change-list.txt
 â””â”€â”€ phase-change-hashes.txt
 ```
 
 ## 4. VIII.4.1 changes preserved
 
-Verified: `agent/scopecheck.go` in the tree still contains the VIII.4.1 fail-closed implementation; `agent/scope_failclosed_test.go` present; `backups\phase8_4_2\agent-snapshot\scopecheck.go` matches the VIII.4.1 post-hash `FA8B8601â€¦` (see hashes file).
+Verified: `agent/scopecheck.go` in the tree still contains the VIII.4.1 fail-closed implementation; `agent/scope_failclosed_test.go` present; `backups\phase8_4_2\agent-snapshot\scopecheck.go` matches the VIII.4.1 post-hash `FA8B8601…` (see hashes file).
 
 ## 5. No destructive Git operations
 
@@ -71,7 +71,7 @@ Verified: `agent/scopecheck.go` in the tree still contains the VIII.4.1 fail-clo
 
 ## 6. Existing uncommitted changes preserved
 
-Post-phase `git status --short` still shows `M agent/tools.go` and `M agent/worker.go` â€” identical entries to the pre-phase capture (diff hashes unchanged, recorded above).
+Post-phase `git status --short` still shows `M agent/tools.go` and `M agent/worker.go` — identical entries to the pre-phase capture (diff hashes unchanged, recorded above).
 
 ## 7. Result
 
