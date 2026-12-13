@@ -240,6 +240,10 @@ server {
 - 测试：`go test ./...`
 - Mock 预览（无后端）：`cd web && NEXT_PUBLIC_MOCK=1 npm run dev`
 
+### 基准测试可复现性
+
+任何 benchmark 数字都只有在可复现时才算证据。流水线会把 `git_head`、`worktree_dirty`、`run_status`、`expected_cases` 写进 `run.json`，并由 `python scripts/verify_artifacts.py` 校验；`benchmark-artifacts/` 下的历史产物引用了本仓库不存在的提交，一律标记为 UNVERIFIED（见 `NOTICE` 与 `scripts/unverified_artifacts.txt`）。完整跑法与前置条件见 `docs/LIVE_BENCHMARK.md`。
+
 ---
 
 ## 系统技术架构
