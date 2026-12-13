@@ -2,7 +2,9 @@ package evidence
 
 import (
 	"bytes"
+	"net/url"
 	"regexp"
+	"strings"
 )
 
 // Secret scrubbing for evidence snapshots.
@@ -60,3 +62,40 @@ func ScrubSecrets(b []byte) []byte {
 
 // scrubHeader scrubs a raw header block.
 func scrubHeader(h string) string { return scrubString(h) }
+
+// scrubURL makes a recorded URL safe to carry in a portable snapshot. Two
+// classes of credential live in the URL itself rather than in the headers, and
+// both survive scrubHeader/ScrubSecrets when the URL is carried verbatim:
+//
+//   - userinfo ("user:password@host") — never needed to identify a finding, and
+//     remote MCP destinations reject that form outright (mcphttp), so there is
+//     no legitimate form of it to preserve;
+//   - query parameters named like credentials (?password=, ?token=, ?api_key=),
+//     which the value scrubbing would catch in a body but not in a path.
+//
+// The scheme/host/path are preserved so the finding still points at the proof;
+// only the credential-bearing parts are rewritten.
+func scrubURL(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		// Unparsable URLs are still scrubbed as text rather than stored raw.
+		return scrubString(raw)
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			if credentialParamRe.MatchString(k) {
+				q.Set(k, secretPlaceholder)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+// credentialParamRe matches query/fragment parameter names that carry secrets.
+var credentialParamRe = regexp.MustCompile(`(?i)^(password|passwd|pwd|secret|secret_key|client_secret|api_key|apikey|access_token|refresh_token|id_token|auth_token|token|session|sessionid|session_id|authorization|auth|private_key|admin_token|api_token|credentials|signature|sig)$`)
