@@ -48,6 +48,7 @@ def tracked_files(scan_all: bool):
 def main() -> int:
     scan_all = "--all" in sys.argv
     problems = []
+    replacement_hits = []
     checked = 0
     for p in tracked_files(scan_all):
         if p.suffix.lower() in BINARY_SUFFIXES:
@@ -65,7 +66,17 @@ def main() -> int:
             continue
         for i, line in enumerate(text.splitlines(), 1):
             if any(m in line for m in MOJIBAKE):
-                problems.append((p, f"line {i}: mojibake (CP1252-double-encoded UTF-8) (U+FFFD is allowed: sanitizers use it)"))
+                problems.append((p, f"line {i}: mojibake (CP1252-double-encoded UTF-8)"))
+        # U+FFFD is legal (sanitizers emit it deliberately, e.g.
+        # strings.ToValidUTF8(s, "\uFFFD")), but a file full of it is corruption
+        # that was re-saved as UTF-8 — which is exactly how .gitignore lost its
+        # comments. Report it without failing the build; deliberate sanitizer
+        # uses are excluded so the note stays actionable.
+        authored = [
+            ln for ln in text.splitlines() if "\ufffd" in ln and "ToValidUTF8" not in ln
+        ]
+        if authored:
+            replacement_hits.append((p, len(authored)))
     if problems:
         for p, why in problems:
             try:
@@ -76,6 +87,14 @@ def main() -> int:
         print(f"\n{len(problems)} problem line(s) in {checked} files")
         return 1
     print(f"OK: {checked} tracked text files are clean UTF-8")
+    for p, n in replacement_hits:
+        try:
+            rel = p.relative_to(ROOT)
+        except ValueError:
+            rel = p
+        print(f"NOTE {rel}: {n} U+FFFD replacement character(s) — text was corrupted and re-saved")
+    if replacement_hits:
+        print(f"{len(replacement_hits)} file(s) contain replacement characters")
     return 0
 
 if __name__ == "__main__":
