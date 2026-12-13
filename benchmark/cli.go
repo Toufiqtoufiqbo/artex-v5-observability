@@ -456,7 +456,7 @@ func cmdReport(args []string) int {
 			fmt.Fprintf(os.Stderr, "artifact validation: %s\n", e)
 		}
 	}
-	printSummary(&ra.Metrics, ra.Cases)
+	printRunSummary(&ra.Metrics, ra.Cases, runStatusLine(ra.Manifest))
 	if summary {
 		b, _ := json.MarshalIndent(ra.Manifest, "", "  ")
 		fmt.Println(string(b))
@@ -465,6 +465,7 @@ func cmdReport(args []string) int {
 		var b strings.Builder
 		fmt.Fprintf(&b, "# ARTEX v5 benchmark report — %s\n\n", ra.Manifest.RunID)
 		fmt.Fprintf(&b, "- mode: %s, suite: %s@%s, version: %s\n", ra.Manifest.Mode, ra.Manifest.BenchmarkSuite, ra.Manifest.SuiteVersion, ra.Manifest.Version)
+		fmt.Fprintf(&b, "- %s\n", runStatusLine(ra.Manifest))
 		fmt.Fprintf(&b, "- git head: %s\n\n", ra.Manifest.GitHead)
 		fmt.Fprintf(&b, "| case | status | TP | FP | TN | FN | precision | recall | evidence |\n|---|---|---|---|---|---|---|---|---|\n")
 		for _, c := range ra.Cases {
@@ -478,6 +479,30 @@ func cmdReport(args []string) int {
 		fmt.Printf("report written: %s\n", out)
 	}
 	return 0
+}
+
+// runStatusLine renders the artifact's completeness so a partial run can never
+// be mistaken for a complete one when only the metrics table is read.
+func runStatusLine(m RunManifest) string {
+	if m.RunStatus == "" {
+		return "run_status=(undeclared legacy artifact)"
+	}
+	line := "run_status=" + m.RunStatus
+	if m.ExpectedCases > 0 {
+		line += fmt.Sprintf(" expected_cases=%d reported=%d", m.ExpectedCases, m.Cases)
+		if m.RunStatus == "partial" || m.Cases < m.ExpectedCases {
+			line += " <- INCOMPLETE RUN: metrics below cover only the reported cases"
+		}
+	}
+	return line
+}
+
+// printRunSummary prints the suite summary with the artifact's status line.
+func printRunSummary(sm *SuiteMetrics, cases []CaseMetrics, status string) {
+	if status != "" {
+		fmt.Println(status)
+	}
+	printSummary(sm, cases)
 }
 
 func printSummary(sm *SuiteMetrics, cases []CaseMetrics) {
