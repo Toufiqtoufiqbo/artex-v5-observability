@@ -75,6 +75,13 @@ func (t *Traffic) AllowedEgressHosts() []string {
 	return out
 }
 
+// EgressAllowlistState returns the current allowlist and sealed flag in one
+// atomic read, so a caller can restore exactly the state it replaced. Reading
+// the two fields separately races with any concurrent update.
+func (t *Traffic) EgressAllowlistState() (hosts []string, sealed bool) {
+	return t.AllowedEgressHosts(), t.egressSealed.Load()
+}
+
 // EgressAllowed reports whether the request's logical destination is allowed
 // by the policy.
 //   - unsealed (legacy): everything allowed.
