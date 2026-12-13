@@ -2,8 +2,8 @@
 """Fail on non-UTF-8 or mojibake text in tracked files.
 
 The repository has no encoding policy in CI, so a Windows/CP1252 editor can
-silently double-encode UTF-8 text (e.g. an em dash becomes "â€”"). This check
-rejects that class of corruption before it lands.
+silently double-encode UTF-8 text (an em dash's three UTF-8 bytes misread as
+CP1252 characters). This check rejects that class of corruption before it lands.
 
 Usage: python scripts/check_encoding.py [--all]
   (default) scan `git ls-files`; --all scans the working tree.
@@ -20,8 +20,9 @@ BINARY_SUFFIXES = {
     ".zip", ".gz", ".tgz", ".7z", ".exe", ".dll", ".so", ".dylib",
     ".db", ".sqlite", ".wasm", ".woff", ".woff2", ".ttf", ".pdf",
 }
-# Mojibake markers: CP1252-decoded UTF-8 lead bytes.
-MOJIBAKE = ("Ã", "â€", "Â")
+# Mojibake markers: CP1252-decoded UTF-8 lead bytes, written as escapes so
+# this file does not itself contain (and trip on) the sequences it detects.
+MOJIBAKE = ("\u00c3", "\u00e2\u20ac", "\u00c2")
 # Generated/minified output is not authored text.
 SKIP_DIRS = {".git", "node_modules", "web/out", "web/.next"}
 
