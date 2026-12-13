@@ -1,4 +1,4 @@
-# PHASE8_4_3 â€” RUNTIME VALIDATION (Phase H)
+# PHASE8_4_3 — RUNTIME VALIDATION (Phase H)
 
 ## 1. Identity
 

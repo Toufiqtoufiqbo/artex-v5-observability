@@ -1,4 +1,4 @@
-# PHASE8_3_1 â€” MODIFIED SNAPSHOT (v5)
+# PHASE8_3_1 — MODIFIED SNAPSHOT (v5)
 
 - Tree: `artex-original` @ `e6ec569` ("docs(changelog): å®šç‰ˆ 0.3.15"), detached HEAD.
 - Modified (tracked): `agent/tools.go`, `agent/worker.go`.
