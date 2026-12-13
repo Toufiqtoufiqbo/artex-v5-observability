@@ -800,14 +800,18 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	h := hex.EncodeToString(sum[:])
 	// One bucket level (256 buckets) is enough to keep any single directory small;
 	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
+	// Captured bodies are target credentials (session cookies, tokens, PII):
+	// owner-only, matching the export path in archive.go and the import test.
+	// A world-readable blob would expose them to every local user for the life
+	// of the recording — the same threat model that forces 0600 on the JWT key.
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
-	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+	if err := os.MkdirAll(blobDir, 0o700); err != nil {
 		log.Printf("[traffic] 创建 blob 目录失败：%v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+		if err := os.WriteFile(blobPath, body, 0o600); err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 		}
@@ -1271,8 +1275,21 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	if strings.TrimSpace(rel) == "" {
 		return "", "", fmt.Errorf("exchange %s 无正文记录", id)
 	}
-	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
-	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
+	// The legacy path comes from the index, not from this process: confine it
+	// to the recording directory exactly as readEvidence does, so an index row
+	// cannot make this reader hand out files from elsewhere (defense in depth —
+	// the index sits beside the CA key and jwt.key in the data directory).
+	if !filepath.IsLocal(rel) {
+		return "", "", fmt.Errorf("exchange %s 的遗留路径越出录制目录", id)
+	}
+	rb, rbErr := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
+	pb, pbErr := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
+	if rbErr != nil || pbErr != nil {
+		// Never return empty content with a nil error: callers cannot tell
+		// "no legacy capture" from "capture unreadable" and would treat a
+		// failed read as an empty exchange.
+		return "", "", errors.Join(rbErr, pbErr)
+	}
 	return string(rb), string(pb), nil
 }
 

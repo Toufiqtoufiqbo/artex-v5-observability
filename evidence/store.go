@@ -183,7 +183,7 @@ func (s *Store) ValidateFindingEvidence(ctx context.Context, findingID int64) (o
 		ev.DurationMS = msPtr64(uint64(time.Since(validationStart).Milliseconds()))
 		telemetry.Emit(ev)
 		reg := telemetry.DefaultRegistry()
-		reg.Inc("evidence.validations", nil, 1)
+		reg.Inc("evidence.validations", map[string]string{"state": string(out.State)}, 1)
 		if out.State == EvidenceInvalid {
 			reg.Inc("evidence.failures", map[string]string{"reason": "invalid_bindings"}, 1)
 		}
@@ -363,7 +363,7 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 		if err != nil {
 			return err
 		}
-		v := db.TrafficEvidenceSnapshot{SourceTrafficID: e.ID, CapturedAt: e.TS, URL: e.URL, Method: e.Method, Status: e.Status, ContentType: e.ContentType,
+		v := db.TrafficEvidenceSnapshot{SourceTrafficID: e.ID, CapturedAt: e.TS, URL: scrubURL(e.URL), Method: e.Method, Status: e.Status, ContentType: e.ContentType,
 			ReqHead: scrubHeader(e.ReqHead), RespHead: scrubHeader(e.RespHead), ReqHash: rh, RespHash: ph, ReqLen: int64(len(reqScrub)), RespLen: int64(len(respScrub))}
 		// Raw wire bytes: normalize once here so the ID, the stored row and every
 		// downstream consumer (archive, API responses) all see the same text.
