@@ -17,12 +17,12 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// cli.go ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â `artex benchmark <cmd>` integration (ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H). Commands:
-//   list     ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â list suites/cases (ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H1)
-//   validate ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â validate suite/case ground truth (ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H1)
-//   run      ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â run a suite, write artifacts, print summary (ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H2-H4)
-//   compare  ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â compare two artifacts (ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§G2, ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§H)
-//   report   ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â human-readable summary of an artifact
+// cli.go — `artex benchmark <cmd>` integration (§H). Commands:
+//   list     — list suites/cases (§H1)
+//   validate — validate suite/case ground truth (§H1)
+//   run      — run a suite, write artifacts, print summary (§H2-H4)
+//   compare  — compare two artifacts (§G2, §H)
+//   report   — human-readable summary of an artifact
 
 const usageText = `Usage:
   artex benchmark list [-suite ID]
@@ -305,6 +305,10 @@ func cmdRun(args []string) int {
 	}
 
 	sm := ComputeSuiteMetrics(suite, results, mode)
+	runStatus := "completed"
+	if !allOK || len(results) != len(suite.Cases) {
+		runStatus = "partial"
+	}
 	manifest := RunManifest{
 		RunID:             NewRunID(mode),
 		Mode:              mode,
@@ -312,6 +316,8 @@ func cmdRun(args []string) int {
 		BenchmarkSuite:    suite.SuiteID,
 		SuiteVersion:      suite.SuiteVersion,
 		Cases:             len(results),
+		ExpectedCases:     len(suite.Cases),
+		RunStatus:         runStatus,
 		Version:           server.BuildVersion,
 		Os:                runtime.GOOS,
 		Arch:              runtime.GOARCH,
@@ -324,7 +330,8 @@ func cmdRun(args []string) int {
 		Redactions:        redactions,
 		GitHead:           gitHead,
 		TreeFingerprint:   worktreeFingerprint,
-		WorktreeEntries:   len(strings.Split(worktreeFingerprint, "\n")),
+		WorktreeEntries:   countWorktreeEntries(worktreeFingerprint),
+		WorktreeDirty:     worktreeDirty(worktreeFingerprint),
 	}
 	if errs := manifest.Validate(); len(errs) > 0 {
 		for _, e := range errs {
@@ -346,10 +353,10 @@ func cmdRun(args []string) int {
 	printSummary(&sm, results)
 	fmt.Printf("\nartifact: %s\n", artifactPath)
 	if !allOK {
-		fmt.Println("status: INCOMPLETE ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â some cases did not complete (see artifact)")
+		fmt.Println("status: INCOMPLETE — some cases did not complete (see artifact)")
 		return 1
 	}
-	fmt.Println("status: OK ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â all cases completed")
+	fmt.Println("status: OK — all cases completed")
 	return 0
 }
 
@@ -398,7 +405,7 @@ func cmdCompare(args []string) int {
 		totGainedTP += cc.GainedTP
 		totLostFP += cc.LostFPsA
 		totGainedFP += cc.GainedFPsB
-		fmt.Printf("  case=%s status=%sÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢%s TP=%dÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢%d FP=%dÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢%d FN(A)=%d FN(B)=%d\n",
+		fmt.Printf("  case=%s status=%s→%s TP=%d→%d FP=%d→%d FN(A)=%d FN(B)=%d\n",
 			cc.CaseID, cc.StatusA, cc.StatusB, cc.A.CM.TP, cc.B.CM.TP, cc.A.CM.FP, cc.B.CM.FP, cc.A.CM.FN, cc.B.CM.FN)
 		if verbose {
 			for _, e := range cc.LostExpected {
@@ -415,7 +422,7 @@ func cmdCompare(args []string) int {
 			}
 		}
 	}
-	fmt.Printf("totals: TP %dÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢%d (ÃƒÆ’Ã†â€™Ãƒâ€¦Ã‚Â½ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â+%d/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã¢â‚¬Â¹ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢%d) FP %dÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢%d (ÃƒÆ’Ã†â€™Ãƒâ€¦Ã‚Â½ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â+%d/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã¢â‚¬Â¹ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢%d)\n",
+	fmt.Printf("totals: TP %d→%d (Δ+%d/−%d) FP %d→%d (Δ+%d/−%d)\n",
 		cmp.MetricsA.TP, cmp.MetricsB.TP, totGainedTP, totLostTP, cmp.MetricsA.FP, cmp.MetricsB.FP, totGainedFP, totLostFP)
 	if cmp.Incompatible != "ok" {
 		return 2
@@ -456,7 +463,7 @@ func cmdReport(args []string) int {
 	}
 	if out := fv(vals, "out"); out != "" {
 		var b strings.Builder
-		fmt.Fprintf(&b, "# ARTEX v5 benchmark report ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â %s\n\n", ra.Manifest.RunID)
+		fmt.Fprintf(&b, "# ARTEX v5 benchmark report — %s\n\n", ra.Manifest.RunID)
 		fmt.Fprintf(&b, "- mode: %s, suite: %s@%s, version: %s\n", ra.Manifest.Mode, ra.Manifest.BenchmarkSuite, ra.Manifest.SuiteVersion, ra.Manifest.Version)
 		fmt.Fprintf(&b, "- git head: %s\n\n", ra.Manifest.GitHead)
 		fmt.Fprintf(&b, "| case | status | TP | FP | TN | FN | precision | recall | evidence |\n|---|---|---|---|---|---|---|---|---|\n")
@@ -526,8 +533,8 @@ func fmtDur(ms float64) string { return fmt.Sprintf("%.0fms", ms) }
 
 // cmdRunPlanning runs a planning suite through the planning runner. Modes:
 //
-//	offline ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â real Planner.Plan path (scripted provider, real add_intent tool)
-//	legacy  ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â pre-IX.2.2 write path (AddNode), for a reproducible before/after
+//	offline — real Planner.Plan path (scripted provider, real add_intent tool)
+//	legacy  — pre-IX.2.2 write path (AddNode), for a reproducible before/after
 func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 	if mode == "" {
 		mode = "offline"
@@ -580,10 +587,10 @@ func cmdRunPlanning(s *PlanningSuite, mode, dsn, outDir, seedRaw string) int {
 	fmt.Print(art.Summary())
 	fmt.Printf("\nartifact: %s\n", path)
 	if art.Metrics.Passed != art.Metrics.MeasuredCases {
-		fmt.Println("status: FAIL ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â planning ground truth not satisfied (see artifact)")
+		fmt.Println("status: FAIL — planning ground truth not satisfied (see artifact)")
 		return 1
 	}
-	fmt.Println("status: OK ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â all measured planning cases satisfied ground truth")
+	fmt.Println("status: OK — all measured planning cases satisfied ground truth")
 	return 0
 }
 
@@ -659,12 +666,12 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 
 	tokenMode, merr := TokenModeFromEnv(envGet, flagTokenMode)
 	if merr != nil {
-		fmt.Fprintf(os.Stderr, "%v`n", merr)
+		fmt.Fprintf(os.Stderr, "%v\n", merr)
 		return 2
 	}
 	budget := &Budget{MaxCallsPerCase: maxCalls, MaxCallsTotal: maxTotalCalls, MaxTotalTokens: maxTokens, TokenMode: tokenMode, ProviderFormat: provFormat}
 	if cerr := budget.CheckStrictSupport(); cerr != nil {
-		fmt.Fprintf(os.Stderr, "%v`n", cerr)
+		fmt.Fprintf(os.Stderr, "%v\n", cerr)
 		return 2
 	}
 	// Per-case execution limits from case data are honored by RunLiveCase
@@ -746,6 +753,8 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 			ConfigClass:       "norma-adapter",
 			Model:             model,
 			Cases:             len(results),
+			ExpectedCases:     len(suite.Cases),
+			RunStatus:         liveRunStatus(stopped, results, len(suite.Cases)),
 			Version:           server.BuildVersion,
 			Os:                runtime.GOOS,
 			Arch:              runtime.GOARCH,
@@ -758,7 +767,8 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 			Redactions:        redactions,
 			GitHead:           gitHead,
 			TreeFingerprint:   worktreeFingerprint,
-			WorktreeEntries:   len(strings.Split(worktreeFingerprint, "\n")),
+			WorktreeEntries:   countWorktreeEntries(worktreeFingerprint),
+			WorktreeDirty:     worktreeDirty(worktreeFingerprint),
 		}
 		art := RunArtifact{Manifest: manifest, Metrics: sm, Cases: results}
 		if errs := art.Validate(); len(errs) > 0 {
@@ -807,10 +817,10 @@ func cmdRunLive(suite *Suite, mode, dsn, outDir, seedRaw string, repetitions, fl
 		fmt.Printf("repetitions summary: %s\n", summaryPath)
 	}
 	if !allOK {
-		fmt.Println("status: INCOMPLETE ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â some cases did not complete or budget was exhausted (see artifacts)")
+		fmt.Println("status: INCOMPLETE — some cases did not complete or budget was exhausted (see artifacts)")
 		return 1
 	}
-	fmt.Println("status: OK ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â all live cases completed")
+	fmt.Println("status: OK — all live cases completed")
 	return 0
 }
 
@@ -837,6 +847,15 @@ func fmtOpt(v float64, n int) string {
 		return "undefined"
 	}
 	return fmt.Sprintf("%.3f", v)
+}
+
+// liveRunStatus classifies one repetition. A budget-stopped or incomplete
+// repetition is partial; only a full, clean repetition is completed.
+func liveRunStatus(stopped bool, results []CaseMetrics, expected int) string {
+	if stopped || len(results) != expected || !liveRunOK(results) {
+		return "partial"
+	}
+	return "completed"
 }
 
 // liveRunOK reports whether every live case completed without a token-budget
