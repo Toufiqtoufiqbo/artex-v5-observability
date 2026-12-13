@@ -21,34 +21,34 @@ type EventType string
 
 // Contract (Gate B2): lifecycle event types.
 const (
-	EngineTaskStarted         EventType = "ENGINE_TASK_STARTED"
-	EngineTaskCompleted       EventType = "ENGINE_TASK_COMPLETED"
-	EngineTaskFailed          EventType = "ENGINE_TASK_FAILED"
-	EngineTaskTimedOut        EventType = "ENGINE_TASK_TIMED_OUT"
-	EngineTaskCancelled       EventType = "ENGINE_TASK_CANCELLED"
-	PlannerWakeupStarted      EventType = "ENGINE_PLANNER_WAKEUP_STARTED"
-	PlannerWakeupCompleted    EventType = "ENGINE_PLANNER_WAKEUP_COMPLETED"
-	PlannerPlanStarted        EventType = "PLANNER_PLAN_STARTED"
-	PlannerPlanCompleted      EventType = "PLANNER_PLAN_COMPLETED"
-	PlannerPlanFailed         EventType = "PLANNER_PLAN_FAILED"
-	PlannerGoalDecomposed     EventType = "PLANNER_GOAL_DECOMPOSED"
-	PlannerIntentCreated      EventType = "PLANNER_INTENT_CREATED"
-	PlannerIntentDuplicate    EventType = "PLANNER_INTENT_DUPLICATE_SUPPRESSED"
-	PlannerPlanValidated      EventType = "PLANNER_PLAN_VALIDATED"
-	WorkerExecutionStarted    EventType = "WORKER_EXECUTION_STARTED"
-	WorkerExecutionCompleted  EventType = "WORKER_EXECUTION_COMPLETED"
-	WorkerExecutionFailed     EventType = "WORKER_EXECUTION_FAILED"
-	ToolInvoked               EventType = "TOOL_INVOKED"
-	ToolCompleted             EventType = "TOOL_COMPLETED"
-	ToolFailed                EventType = "TOOL_FAILED"
-	ProviderCallStarted       EventType = "PROVIDER_CALL_STARTED"
-	ProviderCallCompleted     EventType = "PROVIDER_CALL_COMPLETED"
-	ProviderCallFailed        EventType = "PROVIDER_CALL_FAILED"
-	ProviderRetry             EventType = "PROVIDER_RETRY"
-	FindingSubmitted          EventType = "FINDING_SUBMITTED"
-	FindingDuplicate          EventType = "FINDING_DUPLICATE"
-	FindingPersisted          EventType = "FINDING_PERSISTED"
-	EvidenceValidated         EventType = "EVIDENCE_VALIDATED"
+	EngineTaskStarted        EventType = "ENGINE_TASK_STARTED"
+	EngineTaskCompleted      EventType = "ENGINE_TASK_COMPLETED"
+	EngineTaskFailed         EventType = "ENGINE_TASK_FAILED"
+	EngineTaskTimedOut       EventType = "ENGINE_TASK_TIMED_OUT"
+	EngineTaskCancelled      EventType = "ENGINE_TASK_CANCELLED"
+	PlannerWakeupStarted     EventType = "ENGINE_PLANNER_WAKEUP_STARTED"
+	PlannerWakeupCompleted   EventType = "ENGINE_PLANNER_WAKEUP_COMPLETED"
+	PlannerPlanStarted       EventType = "PLANNER_PLAN_STARTED"
+	PlannerPlanCompleted     EventType = "PLANNER_PLAN_COMPLETED"
+	PlannerPlanFailed        EventType = "PLANNER_PLAN_FAILED"
+	PlannerGoalDecomposed    EventType = "PLANNER_GOAL_DECOMPOSED"
+	PlannerIntentCreated     EventType = "PLANNER_INTENT_CREATED"
+	PlannerIntentDuplicate   EventType = "PLANNER_INTENT_DUPLICATE_SUPPRESSED"
+	PlannerPlanValidated     EventType = "PLANNER_PLAN_VALIDATED"
+	WorkerExecutionStarted   EventType = "WORKER_EXECUTION_STARTED"
+	WorkerExecutionCompleted EventType = "WORKER_EXECUTION_COMPLETED"
+	WorkerExecutionFailed    EventType = "WORKER_EXECUTION_FAILED"
+	ToolInvoked              EventType = "TOOL_INVOKED"
+	ToolCompleted            EventType = "TOOL_COMPLETED"
+	ToolFailed               EventType = "TOOL_FAILED"
+	ProviderCallStarted      EventType = "PROVIDER_CALL_STARTED"
+	ProviderCallCompleted    EventType = "PROVIDER_CALL_COMPLETED"
+	ProviderCallFailed       EventType = "PROVIDER_CALL_FAILED"
+	ProviderRetry            EventType = "PROVIDER_RETRY"
+	FindingSubmitted         EventType = "FINDING_SUBMITTED"
+	FindingDuplicate         EventType = "FINDING_DUPLICATE"
+	FindingPersisted         EventType = "FINDING_PERSISTED"
+	EvidenceValidated        EventType = "EVIDENCE_VALIDATED"
 )
 
 // Outcome values used in events/metrics.
@@ -63,20 +63,26 @@ const (
 
 // ErrorClass values (Gate D3). USAGE_UNKNOWN is the required token outcome.
 const (
-	ErrClassValidation         = "validation_error"
-	ErrClassAuthorization      = "authorization_rejection"
-	ErrClassToolUnavailable    = "tool_unavailable"
-	ErrClassProvider           = "provider_failure"
-	ErrClassTimeout            = "timeout"
-	ErrClassCancellation       = "cancellation"
-	ErrClassPersistence        = "persistence_failure"
-	ErrClassEvidenceIntegrity  = "evidence_integrity_failure"
-	ErrClassInternal           = "internal_execution_failure"
-	ErrClassUnknown            = "unknown_failure"
-	UsageUnknown               = "USAGE_UNKNOWN"
+	ErrClassValidation        = "validation_error"
+	ErrClassAuthorization     = "authorization_rejection"
+	ErrClassToolUnavailable   = "tool_unavailable"
+	ErrClassProvider          = "provider_failure"
+	ErrClassTimeout           = "timeout"
+	ErrClassCancellation      = "cancellation"
+	ErrClassPersistence       = "persistence_failure"
+	ErrClassEvidenceIntegrity = "evidence_integrity_failure"
+	ErrClassInternal          = "internal_execution_failure"
+	ErrClassUnknown           = "unknown_failure"
+	UsageUnknown              = "USAGE_UNKNOWN"
 )
 
-// UsageMetadata: distinguishes missing metadata from zero usage (Gate E2).
+// UsageMetadata records token counters exactly as surfaced by the provider.
+//
+// There is deliberately no "reported" flag: the upstream SDK (norma llm.Usage)
+// exposes only InputTokens/OutputTokens, so an omitted usage block and a genuine
+// 0/0 report are indistinguishable. Available therefore means "a nonzero token
+// counter was surfaced"; it is not proof that usage is complete or present.
+// Consumers must treat zeros as unknown, never as measured zero consumption.
 type UsageMetadata struct {
 	Available bool `json:"available"`
 	Input     *int `json:"input_tokens,omitempty"`
@@ -85,28 +91,32 @@ type UsageMetadata struct {
 
 // Event is the canonical execution event (Gate B1).
 type Event struct {
-	EventID        string            `json:"event_id"`
-	EventType      EventType         `json:"event_type"`
-	EventVersion   int               `json:"event_version"`
-	RunID          string            `json:"run_id,omitempty"`
-	TaskID         string            `json:"task_id,omitempty"`
-	ParentTaskID   string            `json:"parent_task_id,omitempty"`
-	ExecutionID    string            `json:"execution_id,omitempty"`
-	Component      string            `json:"component"`
-	Stage          string            `json:"stage,omitempty"`
-	Operation      string            `json:"operation,omitempty"`
-	CorrelationID  string            `json:"correlation_id,omitempty"`
-	StartedAt      time.Time         `json:"started_at"`
-	CompletedAt    *time.Time        `json:"completed_at,omitempty"`
-	DurationMS     *int64            `json:"duration_ms,omitempty"`
-	QueueWaitMS    *int64            `json:"queue_wait_ms,omitempty"`
-	Outcome        string            `json:"outcome,omitempty"`
-	ErrorClass     string            `json:"error_class,omitempty"`
-	RetryNumber    int               `json:"retry_number,omitempty"`
-	Provider       string            `json:"provider,omitempty"`
-	Model          string            `json:"model,omitempty"`
-	UsageMetadata  UsageMetadata     `json:"usage_metadata"`
-	Metrics        map[string]any    `json:"metrics,omitempty"`
+	EventID      string    `json:"event_id"`
+	EventType    EventType `json:"event_type"`
+	EventVersion int       `json:"event_version"`
+	// ParentEventID links a completion/failure event to the start event it
+	// closes. Completion events carry their own unique EventID; reusing the
+	// start's ID would make one logical lifecycle look like two duplicates.
+	ParentEventID string         `json:"parent_event_id,omitempty"`
+	RunID         string         `json:"run_id,omitempty"`
+	TaskID        string         `json:"task_id,omitempty"`
+	ParentTaskID  string         `json:"parent_task_id,omitempty"`
+	ExecutionID   string         `json:"execution_id,omitempty"`
+	Component     string         `json:"component"`
+	Stage         string         `json:"stage,omitempty"`
+	Operation     string         `json:"operation,omitempty"`
+	CorrelationID string         `json:"correlation_id,omitempty"`
+	StartedAt     time.Time      `json:"started_at"`
+	CompletedAt   *time.Time     `json:"completed_at,omitempty"`
+	DurationMS    *int64         `json:"duration_ms,omitempty"`
+	QueueWaitMS   *int64         `json:"queue_wait_ms,omitempty"`
+	Outcome       string         `json:"outcome,omitempty"`
+	ErrorClass    string         `json:"error_class,omitempty"`
+	RetryNumber   int            `json:"retry_number,omitempty"`
+	Provider      string         `json:"provider,omitempty"`
+	Model         string         `json:"model,omitempty"`
+	UsageMetadata UsageMetadata  `json:"usage_metadata"`
+	Metrics       map[string]any `json:"metrics,omitempty"`
 }
 
 const eventVersion = 1
@@ -130,6 +140,17 @@ func NewEvent(eventType EventType, component string, taskID string) *Event {
 		TaskID:       Redact(taskID),
 		StartedAt:    time.Now().UTC(),
 	}
+}
+
+// NewChildEvent creates a new event that closes parent. It preserves the
+// correlation id so log exporters can group the pair.
+func NewChildEvent(eventType EventType, component string, taskID string, parent *Event) *Event {
+	ev := NewEvent(eventType, component, taskID)
+	if parent != nil {
+		ev.ParentEventID = parent.EventID
+		ev.CorrelationID = parent.CorrelationID
+	}
+	return ev
 }
 
 // NewEventID returns a sortable unique id (time-based).

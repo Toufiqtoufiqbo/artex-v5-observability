@@ -12,14 +12,58 @@ import (
 // Bounded: timelines for one task only; use ReadEvents + custom filters for
 // full-graph views.
 type TimelineNode struct {
-	Event     *Event          `json:"event"`
-	Children  []*TimelineNode `json:"children,omitempty"`
+	Event    *Event          `json:"event"`
+	Children []*TimelineNode `json:"children,omitempty"`
 }
 
 type Timeline struct {
-	TaskID    string          `json:"task_id,omitempty"`
-	Root      *TimelineNode   `json:"root,omitempty"`
-	Flat      []*Event        `json:"flat,omitempty"`
+	TaskID string        `json:"task_id,omitempty"`
+	Root   *TimelineNode `json:"root,omitempty"`
+	Flat   []*Event      `json:"flat,omitempty"`
+}
+
+// spanStart maps every completion type to the start type it closes. It is the
+// fallback for logs written before ParentEventID was introduced.
+var spanStart = map[EventType]EventType{
+	WorkerExecutionCompleted: WorkerExecutionStarted,
+	WorkerExecutionFailed:    WorkerExecutionStarted,
+	PlannerPlanCompleted:     PlannerPlanStarted,
+	PlannerPlanFailed:        PlannerPlanStarted,
+	PlannerWakeupCompleted:   PlannerWakeupStarted,
+	EngineTaskCompleted:      EngineTaskStarted,
+	EngineTaskFailed:         EngineTaskStarted,
+	EngineTaskTimedOut:       EngineTaskStarted,
+	EngineTaskCancelled:      EngineTaskStarted,
+}
+
+// popClosedSpan removes the stack entry (and any spans opened after it) that
+// the completion event closes. Resolution order:
+//  1. explicit ParentEventID (current producers);
+//  2. the same EventID (legacy planner re-emitted its start event);
+//  3. the nearest open span of the matching start type (older logs and
+//     engine events that do not carry a parent id).
+func popClosedSpan(stack []*TimelineNode, ev *Event) []*TimelineNode {
+	startType := spanStart[ev.EventType]
+	if ev.ParentEventID != "" {
+		for i := len(stack) - 1; i > 0; i-- {
+			if stack[i].Event != nil && stack[i].Event.EventID == ev.ParentEventID {
+				return stack[:i]
+			}
+		}
+	}
+	for i := len(stack) - 1; i > 0; i-- {
+		if stack[i].Event != nil && stack[i].Event.EventID == ev.EventID {
+			return stack[:i]
+		}
+	}
+	if startType != "" {
+		for i := len(stack) - 1; i > 0; i-- {
+			if stack[i].Event != nil && stack[i].Event.EventType == startType {
+				return stack[:i]
+			}
+		}
+	}
+	return stack
 }
 
 // BuildTimeline reconstructs the execution order for one task (H2).
@@ -38,17 +82,12 @@ func BuildTimeline(evs []*Event, taskID string) Timeline {
 		node := &TimelineNode{Event: ev}
 		stack[len(stack)-1].Children = append(stack[len(stack)-1].Children, node)
 		switch ev.EventType {
-		case WorkerExecutionStarted, PlannerPlanStarted, EngineTaskStarted:
+		case WorkerExecutionStarted, PlannerPlanStarted, PlannerWakeupStarted, EngineTaskStarted:
 			stack = append(stack, node)
 		case WorkerExecutionCompleted, WorkerExecutionFailed,
-			PlannerPlanCompleted, PlannerPlanFailed,
+			PlannerPlanCompleted, PlannerPlanFailed, PlannerWakeupCompleted,
 			EngineTaskCompleted, EngineTaskFailed, EngineTaskTimedOut, EngineTaskCancelled:
-			// Pop back to the node this event closes (walk the stack).
-			for i := len(stack) - 1; i > 0; i-- {
-				if stack[i].Event != nil && stack[i].Event.EventID == ev.EventID {
-					stack = stack[:i]
-				}
-			}
+			stack = popClosedSpan(stack, ev)
 		}
 	}
 	return Timeline{TaskID: taskID, Root: root, Flat: flat}
@@ -96,4 +135,6 @@ func (t Timeline) String() string {
 }
 
 // SortFlat sorts events by StartedAt ascending (B2 chronological order).
-func (t Timeline) SortFlat() { sort.Slice(t.Flat, func(i, j int) bool { return t.Flat[i].StartedAt.Before(t.Flat[j].StartedAt) }) }
+func (t Timeline) SortFlat() {
+	sort.Slice(t.Flat, func(i, j int) bool { return t.Flat[i].StartedAt.Before(t.Flat[j].StartedAt) })
+}
