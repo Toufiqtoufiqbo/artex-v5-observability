@@ -455,7 +455,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
 		BashEnv:               proxyEnv(proxyClientAddr(p.proxyAddr, p.proxyAuthAddr), p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:            taskDir,                              // 本任务工作目录 <workDir>/tasks/<taskID>
+		WorkingDir:            taskDir,                                                                // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
@@ -507,18 +507,22 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 		})
 	planDur := uint64(time.Since(planStart).Milliseconds())
-	planEv.DurationMS = int64Ptr(int64(planDur))
-	planEv.Outcome = telemetry.OutcomeOK
+	outcome := telemetry.OutcomeOK
 	if err != nil {
-		planEv.Outcome = telemetry.OutcomeFailed
+		outcome = telemetry.OutcomeFailed
 	}
-	// Emit a distinct COMPLETED event — re-emitting the STARTED pointer would
-	// duplicate STARTED and never produce a completion (global re-audit F1).
-	planEv.EventType = telemetry.PlannerPlanCompleted
-	planEv.End(planEv.Outcome, "")
-	telemetry.Emit(planEv)
+	// Emit a distinct COMPLETED event with its own EventID and a ParentEventID
+	// pointing at the STARTED event. Mutating/re-emitting the start pointer
+	// produced two events with the same id and made the timeline depend on a
+	// duplicate-id accident.
+	planDone := telemetry.NewChildEvent(telemetry.PlannerPlanCompleted, "planner", fmt.Sprint(taskID), planEv)
+	planDone.Stage = planEv.Stage
+	planDone.Operation = planEv.Operation
+	planDone.DurationMS = int64Ptr(int64(planDur))
+	planDone.End(outcome, "")
+	telemetry.Emit(planDone)
 	telemetry.DefaultRegistry().Observe("planner.duration_ms", planDur)
-	telemetry.DefaultRegistry().Inc("planner.plans", map[string]string{"outcome": planEv.Outcome}, 1)
+	telemetry.DefaultRegistry().Inc("planner.plans", map[string]string{"outcome": outcome}, 1)
 	if intents := intentCountForTelemetry(ts) - intentsBefore; intents > 0 {
 		telemetry.DefaultRegistry().Inc("planner.intents_generated", nil, uint64(intents))
 	}

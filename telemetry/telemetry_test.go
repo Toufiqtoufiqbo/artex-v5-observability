@@ -109,11 +109,44 @@ func TestRegistryMetrics(t *testing.T) {
 	r.Inc("engine.tasks.completed", map[string]string{"outcome": OutcomeOK}, 1)
 	r.Observe("engine.tasks.duration_ms", 42)
 	snap := r.Snapshot()
-	if snap["engine.tasks.completed"].Value != 1 {
-		t.Fatalf("counter = %d, want 1", snap["engine.tasks.completed"].Value)
+	if snap["engine.tasks.completed{outcome=ok}"].Value != 1 {
+		t.Fatalf("counter = %d, want 1 (snap=%v)", snap["engine.tasks.completed{outcome=ok}"].Value, snap)
 	}
 	if snap["engine.tasks.duration_ms"].Percentiles == nil || snap["engine.tasks.duration_ms"].Percentiles["max"] != 42 {
 		t.Fatalf("histogram percentiles missing: %+v", snap["engine.tasks.duration_ms"])
+	}
+}
+
+func TestRegistryLabelsAreIndependentSeries(t *testing.T) {
+	r := NewRegistry()
+	r.Inc("provider.calls", map[string]string{"status": "ok"}, 3)
+	r.Inc("provider.calls", map[string]string{"status": "failed"}, 1)
+	snap := r.Snapshot()
+	if got := snap["provider.calls{status=ok}"].Value; got != 3 {
+		t.Fatalf("ok series=%d, want 3", got)
+	}
+	if got := snap["provider.calls{status=failed}"].Value; got != 1 {
+		t.Fatalf("failed series=%d, want 1", got)
+	}
+	if len(snap["provider.calls{status=ok}"].Labels) != 1 {
+		t.Fatalf("labels lost: %+v", snap["provider.calls{status=ok}"])
+	}
+}
+
+func TestRegistryDropsUndeclaredLabelKeys(t *testing.T) {
+	r := NewRegistry()
+	// provider.calls declares only "status"; "model" must not create a new
+	// unbounded series.
+	r.Inc("provider.calls", map[string]string{"status": "ok", "model": "secret-model"}, 1)
+	r.Inc("provider.calls", map[string]string{"status": "ok"}, 1)
+	snap := r.Snapshot()
+	if got := snap["provider.calls{status=ok}"].Value; got != 2 {
+		t.Fatalf("declared-label series=%d, want 2 (snap=%v)", got, snap)
+	}
+	for k := range snap {
+		if strings.Contains(k, "model") {
+			t.Fatalf("undeclared label leaked into series key %q", k)
+		}
 	}
 }
 

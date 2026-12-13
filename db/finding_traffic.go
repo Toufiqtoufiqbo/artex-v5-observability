@@ -498,10 +498,10 @@ RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Sum
 		ev.Stage = "persistence"
 		ev.Outcome = telemetry.OutcomeOK
 		telemetry.Emit(ev)
-		telemetry.DefaultRegistry().Inc("finding.submitted", nil, 1)
+		telemetry.DefaultRegistry().Inc("finding.submitted", map[string]string{"outcome": "new"}, 1)
 		telemetry.DefaultRegistry().Inc("finding.new", nil, 1)
 	} else if err == nil && out.Outcome != "new" {
-		telemetry.DefaultRegistry().Inc("finding.submitted", nil, 1)
+		telemetry.DefaultRegistry().Inc("finding.submitted", map[string]string{"outcome": out.Outcome}, 1)
 	} else {
 		telemetry.DefaultRegistry().Inc("finding.persistence_failures", nil, 1)
 	}

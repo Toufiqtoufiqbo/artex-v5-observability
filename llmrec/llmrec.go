@@ -280,6 +280,8 @@ func emitProviderCallEvent(taskID, model, worker, status string, latencyMs int, 
 	ev.Provider = "" // provider identity via profile is recorded in llm_usage; not included here.
 	ev.DurationMS = int64Ptr(int64(latencyMs))
 	ev.UsageMetadata = telemetry.UsageMetadata{
+		// Nonzero-only: norma has no usage-presence flag, so 0/0 cannot be
+		// distinguished from an omitted block. See telemetry.UsageMetadata.
 		Available: usage.InputTokens != 0 || usage.OutputTokens != 0,
 		Input:     intPtr(usage.InputTokens),
 		Output:    intPtr(usage.OutputTokens),
