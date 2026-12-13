@@ -33,8 +33,8 @@ func TestMetricsUndefinedVsZero(t *testing.T) {
 			[]string{"specificity", "false_positive_rate", "accuracy"}},
 		{"false-positive-only", ConfusionMatrix{FP: 1}, MatchResult{UnmatchedActual: []ActualFinding{{Fingerprint: "x", EvidenceState: "none"}}},
 			[]ActualFinding{{Fingerprint: "x", EvidenceState: "none"}}, 0,
-			[]string{"recall", "false_negative_rate", "evidence_validity_rate", "finding_evidence_coverage"},
-			[]string{"precision", "specificity", "false_positive_rate", "accuracy", "f1"}},
+			[]string{"recall", "false_negative_rate", "finding_evidence_coverage"},
+			[]string{"precision", "specificity", "false_positive_rate", "accuracy", "f1", "evidence_validity_rate"}},
 		{"true-positive", ConfusionMatrix{TP: 1}, MatchResult{Matched: []FindingMatch{{Expected: ExpectedFinding{VulnClass: "XSS"}, Actual: ActualFinding{Fingerprint: "x", EvidenceState: "valid"}}}},
 			[]ActualFinding{{Fingerprint: "x", EvidenceState: "valid"}}, 1,
 			[]string{"specificity", "false_positive_rate"},
@@ -150,5 +150,52 @@ func TestMatcherRejectsInvalidEvidenceForRequiredFinding(t *testing.T) {
 	none := ActualFinding{VulnClass: "XSS", Fingerprint: "xss", EvidenceState: "none"}
 	if mr := MatchFindings([]ExpectedFinding{e}, []ActualFinding{none}); len(mr.Matched) != 1 {
 		t.Fatalf("offline structural match regressed: %+v", mr)
+	}
+}
+
+func TestLiveMatcherRequiresVerifiedEvidence(t *testing.T) {
+	e := ExpectedFinding{VulnClass: "XSS", EvidenceRequired: true}
+	opts := MatchOptions{RequireVerifiedEvidence: true}
+	for _, state := range []string{"none", "invalid", "unknown", ""} {
+		a := ActualFinding{VulnClass: "XSS", Fingerprint: "xss", EvidenceState: state}
+		if mr := MatchFindingsWithOptions([]ExpectedFinding{e}, []ActualFinding{a}, opts); len(mr.Matched) != 0 {
+			t.Fatalf("state %q counted as live TP: %+v", state, mr.Matched)
+		}
+		if len(MatchFindingsWithOptions([]ExpectedFinding{e}, []ActualFinding{a}, opts).UnmatchedActual) != 1 {
+			t.Fatalf("state %q must remain an unmatched FP", state)
+		}
+	}
+	valid := ActualFinding{VulnClass: "XSS", Fingerprint: "xss", EvidenceState: "valid"}
+	if mr := MatchFindingsWithOptions([]ExpectedFinding{e}, []ActualFinding{valid}, opts); len(mr.Matched) != 1 {
+		t.Fatalf("valid evidence rejected: %+v", mr)
+	}
+}
+
+func TestEvidenceValidityRateCountsNoEvidence(t *testing.T) {
+	actual := []ActualFinding{
+		{Fingerprint: "a", EvidenceState: "valid"},
+		{Fingerprint: "b", EvidenceState: "none"},
+	}
+	m := ComputeMetrics(ConfusionMatrix{TP: 1}, MatchResult{}, actual, 1)
+	if hasUndefined(m, "evidence_validity_rate") {
+		t.Fatal("rate must be defined when findings exist")
+	}
+	if m.EvidenceValidityRate != 0.5 {
+		t.Fatalf("rate=%v, want 0.5 (valid/total, none included in denominator)", m.EvidenceValidityRate)
+	}
+}
+
+func TestFillTNNegativeCaseWithoutExplicitNegatives(t *testing.T) {
+	c := &Case{Category: "detection_negative"}
+	res := CaseMetrics{}
+	fillTN(c, &res)
+	if res.CM.TN != 1 {
+		t.Fatalf("clean negative case TN=%d, want 1", res.CM.TN)
+	}
+	res.ActualFindings = []ActualFinding{{VulnClass: "XSS", Fingerprint: "xss", EvidenceState: "none"}}
+	res.CM.TN = 0
+	fillTN(c, &res)
+	if res.CM.TN != 0 {
+		t.Fatalf("negative case with a finding earned TN=%d", res.CM.TN)
 	}
 }

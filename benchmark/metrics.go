@@ -106,7 +106,10 @@ func ComputeMetrics(cm ConfusionMatrix, mr MatchResult, actualFindings []ActualF
 		}
 	}
 	m.FindingsTotal = len(actualFindings)
-	if m.EvidenceValidityRate, ok = ratio(m.EvidenceValidFindings, m.FindingsTotal-m.FindingsWithoutEvidence); !ok {
+	// Denominator is every observed finding, including those with no evidence.
+	// Excluding them made "1 valid + 1 none" report 100% and made an all-none
+	// run undefined instead of a measured 0%.
+	if m.EvidenceValidityRate, ok = ratio(m.EvidenceValidFindings, m.FindingsTotal); !ok {
 		m.UndefinedMetrics = append(m.UndefinedMetrics, "evidence_validity_rate")
 	}
 	matchedValid := 0
@@ -195,17 +198,20 @@ type Timings struct {
 
 // ModelUsage is the §E2/§E3 consumption/cost view.
 type ModelUsage struct {
-	Calls                  int            `json:"calls"`
-	CallsPerLane           map[string]int `json:"calls_per_lane,omitempty"`
-	InputTokens            int            `json:"input_tokens"`
-	OutputTokens           int            `json:"output_tokens"`
-	TotalTokens            int            `json:"total_tokens"`
-	CacheReadTokens        int            `json:"cache_read_tokens"`
-	CacheWriteTokens       int            `json:"cache_write_tokens"`
-	ProviderErrors         int            `json:"provider_errors"`
-	Model                  string         `json:"model,omitempty"`
-	Profile                string         `json:"profile_name,omitempty"`
-	UsageMetadataAvailable bool           `json:"usage_metadata_available"`
+	Calls            int            `json:"calls"`
+	CallsPerLane     map[string]int `json:"calls_per_lane,omitempty"`
+	InputTokens      int            `json:"input_tokens"`
+	OutputTokens     int            `json:"output_tokens"`
+	TotalTokens      int            `json:"total_tokens"`
+	CacheReadTokens  int            `json:"cache_read_tokens"`
+	CacheWriteTokens int            `json:"cache_write_tokens"`
+	ProviderErrors   int            `json:"provider_errors"`
+	Model            string         `json:"model,omitempty"`
+	Profile          string         `json:"profile_name,omitempty"`
+	// UsageMetadataAvailable reports that a nonzero token counter was recorded.
+	// It is not proof that the provider reported complete usage: the ledger has
+	// no presence flag, so zero and omitted are indistinguishable.
+	UsageMetadataAvailable bool `json:"usage_metadata_available"`
 }
 
 // Reliability is the §E4 reliability view.
@@ -405,7 +411,8 @@ func ComputeSuiteMetrics(suite *Suite, results []CaseMetrics, mode string) Suite
 	out.CaseCompletionCount = completed
 	out.ModelUsage = ModelUsage{Calls: calls, InputTokens: inputTokens, OutputTokens: outputTokens,
 		CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite, ProviderErrors: providerErrors,
-		UsageMetadataAvailable: calls > 0}
+		// Nonzero-only: the ledger has no usage-presence flag (see telemetry.UsageMetadata).
+		UsageMetadataAvailable: inputTokens+outputTokens > 0}
 	out.Timings = Timings{
 		TotalTaskDuration:      computeTimingStats(totalDur),
 		PlannerModelTime:       computeTimingStats(planDur),

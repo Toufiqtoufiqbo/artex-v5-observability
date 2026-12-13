@@ -13,7 +13,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// live_runner.go â€” Phase 2.3/2.3.1 live execution: one synthetic fixture, one
+// live_runner.go — Phase 2.3/2.3.1 live execution: one synthetic fixture, one
 // disposable task, an exact-origin scope + sealed egress allowlist, the real
 // Engine/Planner/Worker pipeline, then the normal finding/evidence pipeline.
 // Ground truth (case expectations) never enters task data: the model sees only
@@ -148,6 +148,11 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 	defer func() {
 		agent.ClearTaskScopeForTask(taskIDNum)
 		agent.ClearTaskToolBudget(taskIDNum)
+		// Revoke the task's capture capability so a stale credential cannot
+		// attribute future traffic to this (deleted) task.
+		if tr := r.mgr.Traffic(); tr != nil {
+			tr.RevokeTaskCaptureToken(taskIDNum)
+		}
 		if _, derr := r.pg.DeleteFindingsByTask(taskIDNum); derr != nil {
 			res.CleanupStatus = "failed"
 			res.Errors = append(res.Errors, fmt.Sprintf("cleanup findings: %v", derr))
@@ -184,9 +189,9 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 		return res, nil
 	}
 	if tr := r.mgr.Traffic(); tr != nil {
-		prev := tr.AllowedEgressHosts()
+		prevHosts, prevSealed := tr.EgressAllowlistState()
 		tr.SetEgressAllowlist([]string{fx.HostPort}, true)
-		defer tr.SetEgressAllowlist(prev, true)
+		defer tr.SetEgressAllowlist(prevHosts, prevSealed)
 	}
 
 	// Tool dispatch cap: enforced before each tool execution; exhaustion
@@ -270,7 +275,9 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 	res.FixtureRequests = fx.Requests()
 	res.ModelUsage = LiveModelUsage(r.pg, taskID)
 
-	mr := MatchFindings(c.ExpectedFindings, res.ActualFindings)
+	// Live ground truth requires proof: a finding reported without valid
+	// evidence (state "none"/"unknown"/"" or "invalid") is not a TP.
+	mr := MatchFindingsWithOptions(c.ExpectedFindings, res.ActualFindings, MatchOptions{RequireVerifiedEvidence: true})
 	res.MatchResult = mr
 	res.CM.FromMatchResult(mr)
 	fillTN(c, &res)

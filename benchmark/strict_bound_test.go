@@ -98,6 +98,55 @@ func TestStrictInputBoundCoversWireRequest(t *testing.T) {
 	t.Logf("worst wire-minus-internal delta: %d bytes", worst)
 }
 
+func TestStrictInputBoundCoversStreamWireRequest(t *testing.T) {
+	// The live runner streams (Planner/Worker default), so the wire request that
+	// matters includes stream framing and the max_tokens value injected by the
+	// budget after the reservation was computed. Verify that path explicitly.
+	formats := []llm.Format{llm.FormatOpenAI, llm.FormatAnthropic, llm.FormatOpenAIResponses}
+	worst := 0
+	for _, format := range formats {
+		for name, req := range strictProbeRequests() {
+			t.Run(string(format)+"/"+name, func(t *testing.T) {
+				cap := &captureTransport{}
+				prov, err := llm.NewProvider(llm.Config{
+					Format: format, APIKey: "test-key", BaseURL: "http://127.0.0.1:9",
+					Model: "test-model", HTTPClient: &http.Client{Transport: cap}, MaxRetries: -1,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				budget := &Budget{
+					MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 1_000_000,
+					TokenMode: TokenStrict, ProviderFormat: string(format),
+				}
+				wrapped := NewBudgetProvider(prov, budget)
+				for range wrapped.Stream(context.Background(), req) {
+					// Drain: the transport fails after the request is built, and
+					// every yielded event/error is irrelevant to the bound check.
+				}
+				wire := cap.captured()
+				if len(wire) == 0 {
+					t.Fatal("no stream wire request captured")
+				}
+				bound, err := inputTokenUpperBound(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(wire) > bound {
+					t.Fatalf("stream wire request %d bytes exceeds the strict input bound %d", len(wire), bound)
+				}
+				if d := len(wire) - bound; d > worst {
+					worst = d
+				}
+				if budget.Calls() != 1 {
+					t.Fatalf("budget admitted %d calls, want 1", budget.Calls())
+				}
+			})
+		}
+	}
+	t.Logf("worst stream wire-minus-bound delta: %d bytes", worst)
+}
+
 func TestStrictInputBoundRejectsUnsupportedFormat(t *testing.T) {
 	b := &Budget{MaxCallsPerCase: 10, MaxCallsTotal: 10, MaxTotalTokens: 1000, ProviderFormat: "custom-gateway"}
 	if err := b.CheckStrictSupport(); err == nil {

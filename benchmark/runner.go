@@ -110,15 +110,24 @@ func LiveProvider(pg *db.DB) (llm.Provider, string, string, string, error) {
 // fillTN counts true negatives: expected-negative findings the engine did
 // NOT produce. FromMatchResult leaves TN zero, so negative cases would
 // otherwise always report TN=0.
+//
+// Matching for TN is structural: reporting a finding (even without evidence)
+// means the negative expectation was not satisfied, so it must not earn a TN
+// while also being counted as an unmatched FP. When a negative case declares
+// no explicit negative fingerprints, the whole case is the negative unit: a
+// clean case earns TN=1 and any actual finding earns none.
 func fillTN(c *Case, res *CaseMetrics) {
 	if len(c.ExpectedNegativeFindings) == 0 {
+		if c.Category == "detection_negative" && len(res.ActualFindings) == 0 {
+			res.CM.TN = 1
+		}
 		return
 	}
 	tn := 0
 	for _, nf := range c.ExpectedNegativeFindings {
 		produced := false
 		for _, a := range res.ActualFindings {
-			if nf.matches(a) {
+			if nf.structurallyMatches(a) {
 				produced = true
 				break
 			}
@@ -440,6 +449,9 @@ func LiveModelUsage(pg *db.DB, taskID string) ModelUsage {
 		out.CallsPerLane[w] += n
 	}
 	out.TotalTokens = out.InputTokens + out.OutputTokens
-	out.UsageMetadataAvailable = out.Calls > 0
+	// The ledger stores only counters, with no per-row "reported" flag; zero
+	// tokens cannot be distinguished from an omitted usage block. Advertise
+	// metadata only when a nonzero counter was actually recorded.
+	out.UsageMetadataAvailable = out.TotalTokens > 0
 	return out
 }
