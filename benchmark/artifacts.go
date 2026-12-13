@@ -23,22 +23,27 @@ import (
 // RunManifest describes one run (§H2). Fields under Version/GitHead/TreeFingerprint
 // identify the exact code the run measured.
 type RunManifest struct {
-	RunID           string    `json:"run_id"`
-	Version         string    `json:"version"` // ARTEX build version (server.BuildVersion)
-	GitHead         string    `json:"git_head,omitempty"`
-	TreeFingerprint string    `json:"worktree_fingerprint"`
-	BenchmarkSuite  string    `json:"benchmark_suite"`
-	SuiteVersion    string    `json:"suite_version"`
-	Cases           int       `json:"cases"`
-	Mode            string    `json:"mode"` // offline | live
-	Seed            int64     `json:"seed"`
-	Os              string    `json:"os"`
-	Arch            string    `json:"arch"`
-	GoVersion       string    `json:"go_version"`
-	ExecutionMode   string    `json:"execution_mode"`
-	StartedAt       time.Time `json:"started_at"`
-	FinishedAt      time.Time `json:"finished_at"`
-	DurationSecs    float64   `json:"duration_secs"`
+	RunID           string `json:"run_id"`
+	Version         string `json:"version"` // ARTEX build version (server.BuildVersion)
+	GitHead         string `json:"git_head,omitempty"`
+	TreeFingerprint string `json:"worktree_fingerprint"`
+	BenchmarkSuite  string `json:"benchmark_suite"`
+	SuiteVersion    string `json:"suite_version"`
+	Cases           int    `json:"cases"`
+	// ExpectedCases is the suite size at run time; Cases may be smaller when a
+	// hard budget stopped the run. RunStatus makes that gap explicit instead
+	// of letting a partial artifact look complete.
+	ExpectedCases int       `json:"expected_cases,omitempty"`
+	RunStatus     string    `json:"run_status,omitempty"` // completed | partial | failed
+	Mode          string    `json:"mode"`                 // offline | live
+	Seed          int64     `json:"seed"`
+	Os            string    `json:"os"`
+	Arch          string    `json:"arch"`
+	GoVersion     string    `json:"go_version"`
+	ExecutionMode string    `json:"execution_mode"`
+	StartedAt     time.Time `json:"started_at"`
+	FinishedAt    time.Time `json:"finished_at"`
+	DurationSecs  float64   `json:"duration_secs"`
 	// FixtureVersion is set for live/lab runs; Model is the live provider's
 	// model identity (never a secret). Both let compare reject mismatched runs.
 	FixtureVersion    string `json:"fixture_version,omitempty"`
@@ -50,7 +55,23 @@ type RunManifest struct {
 	ConfigFingerprint string `json:"config_fingerprint"`
 	Redactions        int    `json:"secret_redactions"`
 	WorktreeEntries   int    `json:"worktree_entries"`
+	WorktreeDirty     bool   `json:"worktree_dirty"`
 }
+
+// countWorktreeEntries counts non-empty porcelain lines. A clean tree has an
+// empty fingerprint and therefore zero entries (splitting "" yields one empty
+// element, which is not a modified file).
+func countWorktreeEntries(fingerprint string) int {
+	n := 0
+	for _, line := range strings.Split(fingerprint, "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func worktreeDirty(fingerprint string) bool { return strings.TrimSpace(fingerprint) != "" }
 
 // RunArtifact is the top-level artifact file.
 type RunArtifact struct {
@@ -122,6 +143,20 @@ func (m RunManifest) Validate() []string {
 	if m.StartedAt.IsZero() || m.FinishedAt.IsZero() {
 		errs = append(errs, "manifest start/finish timestamps missing")
 	}
+	switch m.RunStatus {
+	case "", "completed", "partial", "failed":
+	default:
+		errs = append(errs, fmt.Sprintf("manifest.run_status=%q not in {completed,partial,failed}", m.RunStatus))
+	}
+	if m.Cases < 0 || m.ExpectedCases < 0 {
+		errs = append(errs, "manifest case counts must be non-negative")
+	}
+	if m.ExpectedCases > 0 && m.Cases > m.ExpectedCases {
+		errs = append(errs, fmt.Sprintf("manifest.cases=%d exceeds expected_cases=%d", m.Cases, m.ExpectedCases))
+	}
+	if m.RunStatus == "completed" && m.ExpectedCases > 0 && m.Cases != m.ExpectedCases {
+		errs = append(errs, fmt.Sprintf("run_status=completed requires all %d cases, got %d", m.ExpectedCases, m.Cases))
+	}
 	return errs
 }
 
@@ -162,24 +197,28 @@ func LoadRunArtifact(path string) (*RunArtifact, error) {
 // Validate runs the §H3 artifact validation: manifest sanity + per-case
 // invariants (confusion matrix consistency, DTO-level consistency).
 func (ra *RunArtifact) Validate() []string {
-	var errs []string
 	m := ra.Manifest
-	if m.RunID == "" {
-		errs = append(errs, "manifest.run_id empty")
+	errs := m.Validate()
+	if m.Cases != len(ra.Cases) {
+		errs = append(errs, fmt.Sprintf("manifest.cases=%d != len(cases)=%d", m.Cases, len(ra.Cases)))
 	}
-	if m.BenchmarkSuite == "" {
-		errs = append(errs, "manifest.benchmark_suite empty")
-	}
-	if m.Mode != "offline" && m.Mode != "live" {
-		errs = append(errs, fmt.Sprintf("manifest.mode=%q not in {offline,live}", m.Mode))
-	}
-	if m.StartedAt.IsZero() || m.FinishedAt.IsZero() {
-		errs = append(errs, "manifest start/finish timestamps missing")
+	if m.RunStatus == "completed" && m.ExpectedCases == 0 && m.Cases > 0 {
+		// A completed run must state how many cases the suite had; otherwise a
+		// truncated run can claim completion with no expected count.
+		errs = append(errs, "run_status=completed requires manifest.expected_cases")
 	}
 	validStatus := map[string]bool{"completed": true, "timed_out": true, "cancelled": true, "execution_error": true, "incomplete": true}
+	seen := map[string]bool{}
 	for _, c := range ra.Cases {
+		if seen[c.CaseID] {
+			errs = append(errs, fmt.Sprintf("case %s: duplicate case_id", c.CaseID))
+		}
+		seen[c.CaseID] = true
 		if !validStatus[c.Status] {
 			errs = append(errs, fmt.Sprintf("case %s: invalid status %q", c.CaseID, c.Status))
+		}
+		if m.RunStatus == "completed" && c.Status != "completed" {
+			errs = append(errs, fmt.Sprintf("case %s: completed run contains status %q", c.CaseID, c.Status))
 		}
 		if m.Mode == "live" && c.Mode == "offline" {
 			errs = append(errs, fmt.Sprintf("case %s: live artifact contains an offline/scripted case", c.CaseID))
