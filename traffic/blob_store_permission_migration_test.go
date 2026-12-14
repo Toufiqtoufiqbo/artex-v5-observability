@@ -189,15 +189,41 @@ func TestHardenBlobStoreRefusesSymlinkedRoot(t *testing.T) {
 	if err := os.Symlink(outside, root); err != nil {
 		t.Skipf("platform cannot create symlinks: %v", err)
 	}
+	// Capture the target's mode before the call: asserting an absolute mode
+	// would be wrong, because t.TempDir() creates 0o777&^umask (0755 on a
+	// typical CI runner), not 0700. The invariant is "unchanged".
+	before, err := os.Stat(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := HardenBlobStore(dir); err == nil {
 		t.Fatal("a symlinked blob store root was accepted")
 	} else if !errors.Is(err, ErrInsecureBlobStore) {
 		t.Fatalf("error = %v, want ErrInsecureBlobStore", err)
 	}
-	// The link target must not be touched.
-	if st, err := os.Stat(outside); err != nil {
+	after, err := os.Stat(outside)
+	if err != nil {
 		t.Fatal(err)
-	} else if st.Mode().Perm() != 0o700 {
-		t.Fatalf("symlink target was chmod'ed through: mode now %o", st.Mode().Perm())
+	}
+	if after.Mode().Perm() != before.Mode().Perm() {
+		t.Fatalf("symlink target was chmod'ed through: mode %o -> %o",
+			before.Mode().Perm(), after.Mode().Perm())
+	}
+}
+
+// A blob store root that is not a directory is refused on every platform,
+// including Windows (where the mode bits are not meaningful but a stray file
+// named _blobs still is not a store).
+func TestHardenBlobStoreRefusesNonDirectoryRoot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "_blobs"), []byte("not a store"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := HardenBlobStore(dir)
+	if err == nil {
+		t.Fatal("a regular file at the blob store root was accepted")
+	}
+	if !errors.Is(err, ErrInsecureBlobStore) {
+		t.Fatalf("error = %v, want ErrInsecureBlobStore", err)
 	}
 }
