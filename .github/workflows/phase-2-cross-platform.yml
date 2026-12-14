@@ -10,15 +10,25 @@ name: Cross-platform validation (Phase 2.0)
 permissions:
   contents: read
 
+# NOTE: `pull_request.branches` filters on the PR's BASE branch, so a PR
+# stacked on another feature branch (for example PR #8, based on
+# work/phase-2-3-live-llm-benchmark) would never run this workflow when only
+# `main` is listed. Every base branch that a PR in this repository legitimately
+# targets is therefore listed explicitly, alongside the trust branches as push
+# triggers. Additive only: no existing trigger or job is removed.
 on:
   push:
     branches:
       - work/phase-2-stability
       - work/phase-2-e2e-recovery
       - work/trust-correctness
+      - work/trust-independence
+      - work/trust-on-5
   pull_request:
     branches:
       - main
+      - work/phase-2-3-live-llm-benchmark
+      - work/trust-on-5
   workflow_dispatch:
 
 jobs:
