@@ -15,6 +15,7 @@ on:
     branches:
       - work/phase-2-stability
       - work/phase-2-e2e-recovery
+      - work/trust-correctness
   pull_request:
     branches:
       - main
@@ -77,7 +78,7 @@ jobs:
           fails=$(grep -c '^--- FAIL' "$log" || true)
           cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
           echo "::notice title=${{ matrix.package }} summary on ubuntu-latest::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
-          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+          { grep -E -A6 '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 90 \
             | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
               [ -n "$line" ] && echo "::error title=${{ matrix.package }} ubuntu-latest::$line"
             done
@@ -177,7 +178,7 @@ jobs:
           fails=$(grep -c '^--- FAIL' "$log" || true)
           cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
           echo "::notice title=${{ matrix.package }} summary on windows-latest::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
-          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+          { grep -E -A6 '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 90 \
             | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
               [ -n "$line" ] && echo "::error title=${{ matrix.package }} windows-latest::$line"
             done
@@ -189,6 +190,27 @@ jobs:
           name: phase2-log-${{ matrix.package }}-windows-${{ github.run_id }}-${{ github.run_attempt }}
           path: race-${{ matrix.package }}.log
           if-no-files-found: warn
+
+  repository-contracts:
+    name: repository contracts (encoding, artifacts, benchmark units)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: UTF-8 / mojibake guard
+        run: python3 scripts/check_encoding.py
+      - name: Verify artifact gate self-test
+        run: python3 scripts/verify_artifacts.py --self-test
+      - name: Artifact provenance and internal consistency
+        run: python3 scripts/verify_artifacts.py
+      - name: Benchmark unit tests (no database needed)
+        run: go test ./benchmark -count=1
 
   race-linux:
     name: ubuntu-latest race / ${{ matrix.package }}
@@ -242,9 +264,9 @@ jobs:
           races=$(grep -c 'WARNING: DATA RACE' "$log" || true)
           fails=$(grep -c '^--- FAIL' "$log" || true)
           echo "::notice title=race ${{ matrix.package }} summary::exit=${code} races=${races} failing_tests=${fails}"
-          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+          { grep -E -A6 '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 90 \
             | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error title=race ${{ matrix.package }}::$line"
+              [ -n "$line" ] && echo "::error title=${{ matrix.package }} race::$line"
             done
           exit 0
       - name: Preserve log
