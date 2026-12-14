@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -184,12 +185,19 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
-	// egressAllowlist, when set, is the explicit outbound-destination
-	// allowlist enforced by the upstream hook (VIII.4.3; VIII.4.4 adds the
-	// `sealed` flag). map[string]struct{} keyed by lowercase "host" or
-	// "host:port" (both forms accepted).
-	egressAllowlist atomic.Value // map[string]struct{}
-	egressSealed    atomic.Bool  // VIII.4.4: sealed=authoritative (deny-all when list empty)
+	// egressPolicy is the current outbound policy as one immutable,
+	// atomically published snapshot (allowlist + sealed + generation). Every
+	// read loads a single pointer, so no reader can observe a mixed state, and
+	// a scoped lease can tell whether the policy it installed is still current.
+	egressPolicy atomic.Pointer[EgressPolicy]
+	// egressWriteMu serializes policy publication (short critical sections
+	// only, so an operator update never blocks behind a scoped lease).
+	egressWriteMu sync.Mutex
+	// scopedMu provides exclusive scoped-policy ownership. It is separate from
+	// egressWriteMu so an operator policy update can land while a lease is held.
+	scopedMu sync.Mutex
+	// egressGen is the monotonic publication counter behind EgressPolicy.generation.
+	egressGen atomic.Uint64
 	// VIII.4.6 Gate D — optional address-prefix policy and the loopback
 	// forwarder that performs the pinned upstream dial when sealed.
 	egressPrefixes atomic.Value // []netip.Prefix
@@ -261,9 +269,20 @@ func freeLoopbackAddr() (string, error) {
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
 	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		// The blob store root is created owner-only: it holds captured bodies.
+		mode := os.FileMode(0o755)
+		if d == filepath.Join(dir, "_blobs") {
+			mode = 0o700
+		}
+		if err := os.MkdirAll(d, mode); err != nil {
 			return nil, err
 		}
+	}
+	// MkdirAll cannot repair a pre-existing directory's mode, so the store is
+	// hardened explicitly before anything can read from it. Fail closed: an
+	// existing store that cannot be made owner-only must not be served.
+	if err := HardenBlobStore(dir); err != nil {
+		return nil, err
 	}
 	// busy_timeout is a per-connection setting, so it belongs in the DSN rather
 	// than in a one-off Exec: the pool opens connections on demand, and an Exec
@@ -285,7 +304,13 @@ func Open(dir, addr string) (*Traffic, error) {
 	// VIII.4.4.1 — fail-closed production default: the proxy starts sealed.
 	// An empty/absent allowlist denies all upstream destinations until
 	// SetEgressAllowlist is called by the trusted runtime configuration.
-	t.egressSealed.Store(true)
+	// The initial snapshot is published (generation 1) so a lease taken before
+	// any operator update still has a well-defined "previous" state.
+	t.egressPolicy.Store(&EgressPolicy{
+		allowlist:  map[string]struct{}{},
+		sealed:     true,
+		generation: t.egressGen.Add(1),
+	})
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -767,6 +792,79 @@ func newExchangeID(now time.Time, _ int64) (string, error) {
 	return fmt.Sprintf("%d-%s", now.Unix(), hex.EncodeToString(b[:])), nil
 }
 
+// ErrInsecureBlobStore marks a blob store that could not be made owner-only.
+// Callers must treat it as "do not serve captured bodies", not as a warning.
+var ErrInsecureBlobStore = errors.New("traffic: blob store could not be secured")
+
+// HardenBlobStore enforces owner-only permissions on an existing blob store.
+//
+// New writes are already restrictive (0600 files, 0700 directories), but a store
+// created by an earlier build — or repaired by hand — can still hold
+// world-readable captures, and neither MkdirAll nor the "file exists" fast path
+// repairs modes. This runs at Open(), before any blob is served or exported, so
+// an installation never keeps serving readable credentials.
+//
+// Semantics:
+//   - POSIX: directories become 0700 and files 0600. Traversal uses Lstat
+//     (filepath.WalkDir does not follow symlinks), and a symlink or any other
+//     non-regular entry anywhere in the store is refused rather than chmod'ed
+//     through — following it could hit a file outside the blob store.
+//   - Windows: mode bits are not an isolation control (the POSIX owner-only
+//     bits are emulated, not enforced), so nothing is attempted here. The store
+//     inherits the ACL of its parent directory under %LOCALAPPDATA% by default,
+//     which is per-user; an operator who moves the data directory elsewhere must
+//     ensure that location is not readable by other principals. This is a
+//     documented limitation, not a guarantee: Windows ACL isolation is not
+//     verified by this function.
+//   - The migration is idempotent and cheap: it only chmod'fs, never rewrites
+//     or deletes content, and it is safe to run on every start.
+func HardenBlobStore(dir string) error {
+	root := filepath.Join(dir, "_blobs")
+	if runtime.GOOS == "windows" {
+		// ACL model; nothing safe to do with mode bits. Documented above.
+		return nil
+	}
+	if _, err := os.Lstat(root); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // nothing to migrate (fresh install)
+		}
+		return fmt.Errorf("%w: %v", ErrInsecureBlobStore, err)
+	}
+	if err := os.Chmod(root, 0o700); err != nil {
+		return fmt.Errorf("%w: root %s: %v", ErrInsecureBlobStore, root, err)
+	}
+	var unsafe []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil // removed concurrently; nothing to secure
+			}
+			return err
+		}
+		// WalkDir reports Lstat metadata, so d.Type() is the entry's own type
+		// and a symlink is never traversed.
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() && !d.IsDir() {
+			unsafe = append(unsafe, path)
+			return nil
+		}
+		mode := os.FileMode(0o600)
+		if d.IsDir() {
+			mode = 0o700
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", path, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInsecureBlobStore, err)
+	}
+	if len(unsafe) > 0 {
+		return fmt.Errorf("%w: non-regular entries in blob store: %s", ErrInsecureBlobStore, strings.Join(unsafe, ", "))
+	}
+	return nil
+}
+
 // storedBody is one body after the inline/spill decision: inline is what goes in
 // the SQLite column (the whole body, or a preview when spilled), hash names the
 // blob when it spilled, and index is the text handed to FTS (empty for binary).
@@ -804,17 +902,44 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	// owner-only, matching the export path in archive.go and the import test.
 	// A world-readable blob would expose them to every local user for the life
 	// of the recording — the same threat model that forces 0600 on the JWT key.
+	// Captured bodies are target credentials (session cookies, tokens, PII):
+	// owner-only, matching the export path in archive.go and the import test.
+	// A world-readable blob would expose them to every local user for the life
+	// of the recording — the same threat model that forces 0600 on the JWT key.
+	//
+	// os.MkdirAll does not repair the mode of a directory that already exists,
+	// and the "file exists" branch below would leave an older, wider mode in
+	// place, so both are chmod'ed explicitly after creation. HardenBlobStore
+	// repairs pre-existing stores at Open().
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
 		log.Printf("[traffic] 创建 blob 目录失败：%v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
+	if err := os.Chmod(blobDir, 0o700); err != nil {
+		log.Printf("[traffic] 加固 blob 目录失败：%v", err)
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+	}
 	blobPath := filepath.Join(blobDir, h+".bin")
-	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
+	// Written unconditionally when absent, then chmod'ed either way: a file left
+	// over from an older build (0644) must not keep its mode just because it
+	// exists. Content is immutable by hash, so rewriting it is safe.
+	write := true
+	if _, err := os.Stat(blobPath); err == nil {
+		write = false
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[traffic] 检查 blob %s 失败：%v", h, err)
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+	}
+	if write {
 		if err := os.WriteFile(blobPath, body, 0o600); err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 		}
+	}
+	if err := os.Chmod(blobPath, 0o600); err != nil {
+		log.Printf("[traffic] 加固 blob %s 失败：%v", h, err)
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	sb := storedBody{hash: h, index: indexText()}
 	if text {
@@ -957,7 +1082,9 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash[2:4], hash+".bin"),
 	} {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		// Lstat, not Stat: a symlink planted at a blob path must not be
+		// followed (it could point anywhere). Only regular files are blobs.
+		if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() {
 			return p, nil
 		}
 	}
@@ -981,6 +1108,13 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 	if err != nil {
 		f.Close()
 		return nil, 0, err
+	}
+	// A blob that is not owner-only must not be served: the migration at Open()
+	// is the normal path, and this is the backstop for a file that appeared or
+	// was relaxed afterwards (POSIX only — Windows has no mode bits to check).
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
+		f.Close()
+		return nil, 0, fmt.Errorf("%w: blob %s mode %o", ErrInsecureBlobStore, hash, st.Mode().Perm())
 	}
 	if err := t.verifyBlob(f, hash, st); err != nil {
 		f.Close()
@@ -1275,22 +1409,74 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	if strings.TrimSpace(rel) == "" {
 		return "", "", fmt.Errorf("exchange %s 无正文记录", id)
 	}
-	// The legacy path comes from the index, not from this process: confine it
-	// to the recording directory exactly as readEvidence does, so an index row
-	// cannot make this reader hand out files from elsewhere (defense in depth —
-	// the index sits beside the CA key and jwt.key in the data directory).
-	if !filepath.IsLocal(rel) {
-		return "", "", fmt.Errorf("exchange %s 的遗留路径越出录制目录", id)
-	}
-	rb, rbErr := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
-	pb, pbErr := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
-	if rbErr != nil || pbErr != nil {
-		// Never return empty content with a nil error: callers cannot tell
-		// "no legacy capture" from "capture unreadable" and would treat a
-		// failed read as an empty exchange.
-		return "", "", errors.Join(rbErr, pbErr)
+	// The legacy path comes from the index, not from this process: it is read
+	// through a handle rooted at the recording directory, so neither a lexical
+	// escape nor a symlink out of the tree can hand out another file (the index
+	// sits beside the CA key and jwt.key in the data directory).
+	rb, pb, rerr := t.readLegacyExchange(rel)
+	if rerr != nil {
+		return "", "", fmt.Errorf("exchange %s: %w", id, rerr)
 	}
 	return string(rb), string(pb), nil
+}
+
+// ErrLegacyPathEscape marks a legacy capture path that is not confined to the
+// recording directory. Index rows carry this path, and the index is data an
+// operator or a compromised writer controls, so a read that escapes would hand
+// out arbitrary files (the data directory also holds the CA key and jwt.key).
+var ErrLegacyPathEscape = errors.New("traffic: legacy path escapes the recording directory")
+
+// readLegacyExchange reads one legacy request/response pair from the recording
+// directory.
+//
+// Confinement is a rooted file handle (os.OpenRoot), not a path check: the
+// operation is performed relative to a handle rooted at the recording
+// directory, so neither a lexical "../" nor a symlink that resolves outside the
+// root can reach another file. filepath.IsLocal is kept as a cheap pre-filter,
+// but the root is the security boundary — IsLocal alone says nothing about
+// symlinks. Rooted handles are closed before returning and their close errors
+// are reported.
+func (t *Traffic) readLegacyExchange(rel string) (req []byte, resp []byte, err error) {
+	if strings.TrimSpace(rel) == "" {
+		return nil, nil, fmt.Errorf("traffic: empty legacy path")
+	}
+	if !filepath.IsLocal(rel) {
+		return nil, nil, fmt.Errorf("%w: %q", ErrLegacyPathEscape, rel)
+	}
+	root, err := os.OpenRoot(t.dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if cerr := root.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	req, reqErr := readRootedLegacy(root, rel, "request.http")
+	resp, respErr := readRootedLegacy(root, rel, "response.http")
+	// Never report a half-read exchange as complete: a missing file is a real
+	// failure (and an attacker could hide one half of a legacy pair).
+	if reqErr != nil || respErr != nil {
+		return nil, nil, errors.Join(reqErr, respErr)
+	}
+	return req, resp, nil
+}
+
+// readRootedLegacy reads one file of a legacy exchange through a rooted handle.
+func readRootedLegacy(root *os.Root, rel, name string) ([]byte, error) {
+	f, err := root.Open(filepath.Join(rel, name))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("traffic: legacy %s/%s is not a regular file", rel, name)
+	}
+	return io.ReadAll(f)
 }
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body

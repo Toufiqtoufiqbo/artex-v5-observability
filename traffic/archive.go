@@ -79,19 +79,13 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
 		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
-			// Index-supplied legacy paths are confined to the recording dir
-			// exactly as in Traffic.Get and readEvidence: an export must not
-			// copy in files from outside the recording.
-			if !filepath.IsLocal(legacyPath) {
-				return 0, fmt.Errorf("exchange %s 的遗留路径越出录制目录", item.ID)
-			}
-			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
-			if readErr != nil && !os.IsNotExist(readErr) {
-				return 0, readErr
-			}
-			resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
-			if readErr != nil && !os.IsNotExist(readErr) {
-				return 0, readErr
+			// Index-supplied legacy paths are read through a handle rooted at
+			// the recording directory, exactly as in Traffic.Get: an export
+			// must not copy in files from outside the recording, whether the
+			// escape is lexical ("../") or a symlink.
+			req, resp, rerr := t.readLegacyExchange(legacyPath)
+			if rerr != nil {
+				return 0, fmt.Errorf("exchange %s: %w", item.ID, rerr)
 			}
 			item.ReqHead, item.RespHead = string(req), string(resp)
 		} else if err != nil {
