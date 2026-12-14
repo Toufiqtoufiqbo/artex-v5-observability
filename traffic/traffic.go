@@ -820,31 +820,31 @@ var ErrInsecureBlobStore = errors.New("traffic: blob store could not be secured"
 //     or deletes content, and it is safe to run on every start.
 func HardenBlobStore(dir string) error {
 	root := filepath.Join(dir, "_blobs")
-	if runtime.GOOS == "windows" {
-		// ACL model; nothing safe to do with mode bits. Documented above.
-		return nil
-	}
-	if st, err := os.Lstat(root); err != nil {
+	// Structural checks are platform-independent: a symlinked or non-directory
+	// blob store root, or a symlink anywhere inside the tree, is refused
+	// everywhere. chmod would follow those links and harden files outside the
+	// store, and blob paths are content-addressed regular files by construction.
+	st, err := os.Lstat(root)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // nothing to migrate (fresh install)
 		}
 		return fmt.Errorf("%w: %v", ErrInsecureBlobStore, err)
-	} else if st.Mode()&fs.ModeSymlink != 0 {
-		// chmod would follow the link and harden whatever it points at.
+	}
+	if st.Mode()&fs.ModeSymlink != 0 {
 		return fmt.Errorf("%w: blob store root %s is a symlink", ErrInsecureBlobStore, root)
-	} else if !st.IsDir() {
+	}
+	if !st.IsDir() {
 		return fmt.Errorf("%w: blob store root %s is not a directory", ErrInsecureBlobStore, root)
 	}
-	if err := os.Chmod(root, 0o700); err != nil {
-		return fmt.Errorf("%w: root %s: %v", ErrInsecureBlobStore, root, err)
-	}
+
 	var unsafe []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			if errors.Is(werr, os.ErrNotExist) {
 				return nil // removed concurrently; nothing to secure
 			}
-			return err
+			return werr
 		}
 		// WalkDir reports Lstat metadata, so d.Type() is the entry's own type
 		// and a symlink is never traversed.
@@ -852,20 +852,29 @@ func HardenBlobStore(dir string) error {
 			unsafe = append(unsafe, path)
 			return nil
 		}
+		// Mode repair is POSIX-only: on Windows the mode bits are not an
+		// isolation control (documented above).
+		if runtime.GOOS == "windows" {
+			return nil
+		}
 		mode := os.FileMode(0o600)
 		if d.IsDir() {
 			mode = 0o700
 		}
-		if err := os.Chmod(path, mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", path, err)
-		}
-		return nil
+		return os.Chmod(path, mode)
 	})
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInsecureBlobStore, err)
+	if walkErr != nil {
+		return fmt.Errorf("%w: %v", ErrInsecureBlobStore, walkErr)
 	}
 	if len(unsafe) > 0 {
 		return fmt.Errorf("%w: non-regular entries in blob store: %s", ErrInsecureBlobStore, strings.Join(unsafe, ", "))
+	}
+	if runtime.GOOS == "windows" {
+		// ACL model; nothing safe to do with mode bits. Documented above.
+		return nil
+	}
+	if err := os.Chmod(root, 0o700); err != nil {
+		return fmt.Errorf("%w: root %s: %v", ErrInsecureBlobStore, root, err)
 	}
 	return nil
 }
