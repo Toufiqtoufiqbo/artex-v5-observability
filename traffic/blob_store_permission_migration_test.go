@@ -172,11 +172,29 @@ func TestHardenBlobStoreRefusesSymlinks(t *testing.T) {
 	if _, err := Open(dir, "127.0.0.1:0"); err == nil {
 		t.Fatal("Open() accepted an insecure blob store")
 	}
-	// The target outside the store must be untouched.
-	if st, err := os.Stat(secret); err != nil {
+	// The target outside the store must be untouched. The absolute value is
+	// only meaningful on POSIX: Windows emulates mode bits and reports 0666 for
+	// a file written 0600 (and 0777 for a 0700 directory), so an absolute
+	// assertion there tests the emulation, not the code.
+	before, err := os.Stat(secret)
+	if err != nil {
 		t.Fatal(err)
-	} else if st.Mode().Perm() != 0o600 {
-		t.Fatalf("symlink target was chmod'ed through: mode now %o", st.Mode().Perm())
+	}
+	if err := HardenBlobStore(dir); err == nil {
+		t.Fatal("a blob store containing a symlink was accepted")
+	} else if !errors.Is(err, ErrInsecureBlobStore) {
+		t.Fatalf("error = %v, want ErrInsecureBlobStore", err)
+	}
+	after, err := os.Stat(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Mode().Perm() != before.Mode().Perm() {
+		t.Fatalf("symlink target was chmod'ed through: mode %o -> %o",
+			before.Mode().Perm(), after.Mode().Perm())
+	}
+	if runtime.GOOS != "windows" && after.Mode().Perm() != 0o600 {
+		t.Fatalf("symlink target mode = %o, want 0600", after.Mode().Perm())
 	}
 }
 
