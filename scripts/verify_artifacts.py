@@ -50,6 +50,13 @@ def git_commit_exists(head):
     ).returncode == 0
 
 
+def porcelain_entries(fingerprint):
+    """Non-empty porcelain lines in a `git status --short` fingerprint."""
+    if not isinstance(fingerprint, str):
+        return None
+    return [ln for ln in fingerprint.splitlines() if ln.strip()]
+
+
 def check_artifact(path, grandfathered):
     errs = []
     warnings = []
@@ -145,11 +152,60 @@ def check_artifact(path, grandfathered):
             warnings.append("worktree was dirty at capture time")
         else:
             errs.append("worktree_dirty=true: artifact was captured from modified sources")
-    if fingerprint:
-        lines = [ln for ln in fingerprint.splitlines() if ln.strip()]
-        if m.get("worktree_entries") != len(lines):
-            errs.append(f"worktree_entries={m.get('worktree_entries')} != non-empty lines={len(lines)}")
+    errs.extend(_check_worktree_provenance(m, grandfathered))
     return errs, warnings
+
+
+def _check_worktree_provenance(m, grandfathered):
+    """Enforce the dirty/fingerprint/entries invariants.
+
+    The three fields describe one fact (what the source tree looked like when
+    the run started), so they must agree. An artifact claiming a clean tree
+    while carrying a non-empty `git status --short` fingerprint is claiming
+    reproducibility it does not have, and that is exactly the claim the gate
+    exists to police.
+    """
+    errs = []
+    dirty = m.get("worktree_dirty")
+
+    if "worktree_fingerprint" not in m:
+        # Absent field. A new artifact must state its provenance; a historical
+        # one degrades to a warning (it cannot verify for other reasons anyway).
+        if not grandfathered:
+            errs.append("no worktree_fingerprint: new artifacts must record the worktree state")
+        return errs
+
+    fingerprint = m.get("worktree_fingerprint")
+    if not isinstance(fingerprint, str):
+        # Present but not a string: the field cannot describe a tree state.
+        if grandfathered:
+            return errs
+        errs.append(f"worktree_fingerprint is not a string: {fingerprint!r}")
+        return errs
+
+    nonempty = len(porcelain_entries(fingerprint))
+    if grandfathered:
+        # Historical artifacts report their disagreement as a warning only, so
+        # they never block the build and are never silently accepted as valid.
+        return errs
+
+    if dirty is True and nonempty == 0:
+        errs.append("worktree_dirty=true but the fingerprint is empty (contradictory provenance)")
+    if dirty is False and nonempty > 0:
+        errs.append(
+            f"worktree_dirty=false but the fingerprint lists {nonempty} change(s): "
+            "a clean-worktree claim with a dirty fingerprint is not reproducible evidence"
+        )
+    entries = m.get("worktree_entries")
+    if entries is None:
+        errs.append("no worktree_entries")
+    elif not isinstance(entries, int) or isinstance(entries, bool):
+        errs.append(f"worktree_entries={entries!r} is not an integer")
+    elif entries < 0:
+        errs.append(f"worktree_entries={entries} is negative")
+    elif entries != nonempty:
+        errs.append(f"worktree_entries={entries} != {nonempty} porcelain entries in the fingerprint")
+    return errs
 
 
 def _self_test():
@@ -177,6 +233,7 @@ def _self_test():
             "finished_at": "2026-01-01T00:00:01Z",
             "git_head": head,
             "worktree_dirty": False,
+            "worktree_fingerprint": "",
             "worktree_entries": 0,
         },
         "cases": [{
@@ -211,6 +268,43 @@ def _self_test():
         ("duplicate case ids rejected", lambda d: d["cases"].append(copy.deepcopy(d["cases"][0])), False, True),
         ("metrics/cm mismatch rejected",
          lambda d: d["cases"][0]["metrics"].update(tp=1), False, True),
+        # --- Gate D: dirty / fingerprint / entries must describe one fact ---
+        ("clean claim with a dirty fingerprint rejected",
+         lambda d: d["manifest"].update(
+             worktree_dirty=False,
+             worktree_fingerprint="M benchmark/cli.go\n?? scratch.txt\n",
+             worktree_entries=2), False, True),
+        ("dirty claim with an empty fingerprint rejected",
+         lambda d: d["manifest"].update(
+             worktree_dirty=True,
+             worktree_fingerprint="",
+             worktree_entries=0), False, True),
+        ("worktree_entries disagreeing with the fingerprint rejected",
+         lambda d: d["manifest"].update(
+             worktree_dirty=False,
+             worktree_fingerprint="",
+             worktree_entries=3), False, True),
+        ("negative worktree_entries rejected",
+         lambda d: d["manifest"].update(worktree_entries=-1), False, True),
+        ("missing worktree_fingerprint rejected",
+         lambda d: d["manifest"].pop("worktree_fingerprint"), False, True),
+        ("missing worktree_entries rejected",
+         lambda d: d["manifest"].pop("worktree_entries"), False, True),
+        ("non-string worktree_fingerprint rejected",
+         lambda d: d["manifest"].update(worktree_fingerprint=17), False, True),
+        # A genuinely dirty artifact is rejected as evidence (it is not
+        # silently accepted), while the same shape is only a warning for a
+        # ledgered historical artifact.
+        ("valid dirty artifact rejected as new evidence",
+         lambda d: d["manifest"].update(
+             worktree_dirty=True,
+             worktree_fingerprint="M agent/planner.go\n",
+             worktree_entries=1), False, True),
+        ("legacy dirty artifact warns only",
+         lambda d: d["manifest"].update(
+             worktree_dirty=True,
+             worktree_fingerprint="M agent/planner.go\n",
+             worktree_entries=1), True, False),
     ]
     failures = 0
     for name, mutate, grandfathered, want_err in checks:
