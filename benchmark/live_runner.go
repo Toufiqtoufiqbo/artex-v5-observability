@@ -189,9 +189,22 @@ func (r *Runner) RunLiveCase(ctx context.Context, c *Case, budget *Budget) (res 
 		return res, nil
 	}
 	if tr := r.mgr.Traffic(); tr != nil {
-		prevHosts, prevSealed := tr.EgressAllowlistState()
-		tr.SetEgressAllowlist([]string{fx.HostPort}, true)
-		defer tr.SetEgressAllowlist(prevHosts, prevSealed)
+		// Scoped egress policy: install the exact fixture origin for the
+		// duration of this case and restore the operator's policy afterwards.
+		// The lease is generation-aware, so a concurrent operator update wins
+		// over a stale cleanup instead of being overwritten by it.
+		lease, lerr := tr.BeginScopedEgress(ctx, []string{fx.HostPort}, true)
+		if lerr != nil {
+			res.Status = "execution_error"
+			res.Errors = append(res.Errors, fmt.Sprintf("scoped egress policy: %v", lerr))
+			return res, nil
+		}
+		defer func() {
+			if eerr := lease.End(); eerr != nil {
+				res.CleanupStatus = "failed"
+				res.Errors = append(res.Errors, fmt.Sprintf("scoped egress restore: %v", eerr))
+			}
+		}()
 	}
 
 	// Tool dispatch cap: enforced before each tool execution; exhaustion

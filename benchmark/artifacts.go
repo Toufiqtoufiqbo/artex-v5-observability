@@ -71,6 +71,36 @@ func countWorktreeEntries(fingerprint string) int {
 	return n
 }
 
+// validateWorktreeProvenance enforces the three worktree fields agreeing on
+// one fact: what the source tree looked like when the run started. An artifact
+// can otherwise claim a clean tree while carrying a non-empty
+// `git status --short` fingerprint, which is a reproducibility claim it does
+// not have. Companion to scripts/verify_artifacts.py's check, which enforces
+// the same invariants for checked-in artifacts.
+func (m RunManifest) validateWorktreeProvenance() []string {
+	var errs []string
+	if m.WorktreeDirty {
+		// Same policy as scripts/verify_artifacts.py: a run captured from
+		// modified sources is not reproducible evidence for this commit.
+		errs = append(errs, "worktree_dirty=true: artifact was captured from modified sources")
+	}
+	entries := countWorktreeEntries(m.TreeFingerprint)
+	if m.WorktreeDirty && entries == 0 {
+		errs = append(errs, "worktree_dirty=true but the worktree fingerprint is empty")
+	}
+	if !m.WorktreeDirty && entries > 0 {
+		errs = append(errs, fmt.Sprintf(
+			"worktree_dirty=false but the worktree fingerprint lists %d change(s)", entries))
+	}
+	if m.WorktreeEntries < 0 {
+		errs = append(errs, fmt.Sprintf("worktree_entries=%d is negative", m.WorktreeEntries))
+	} else if m.WorktreeEntries != entries {
+		errs = append(errs, fmt.Sprintf(
+			"worktree_entries=%d != %d porcelain entries in the fingerprint", m.WorktreeEntries, entries))
+	}
+	return errs
+}
+
 func worktreeDirty(fingerprint string) bool { return strings.TrimSpace(fingerprint) != "" }
 
 // RunArtifact is the top-level artifact file.
@@ -157,6 +187,9 @@ func (m RunManifest) Validate() []string {
 	if m.RunStatus == "completed" && m.ExpectedCases > 0 && m.Cases != m.ExpectedCases {
 		errs = append(errs, fmt.Sprintf("run_status=completed requires all %d cases, got %d", m.ExpectedCases, m.Cases))
 	}
+	// The worktree fields must describe one fact; a clean claim with a dirty
+	// fingerprint is a reproducibility claim the artifact does not support.
+	errs = append(errs, m.validateWorktreeProvenance()...)
 	return errs
 }
 
