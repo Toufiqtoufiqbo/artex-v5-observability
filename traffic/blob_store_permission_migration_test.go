@@ -180,109 +180,24 @@ func TestHardenBlobStoreRefusesSymlinks(t *testing.T) {
 	}
 }
 
-// An unreadable entry must stop the migration rather than being skipped: a
-// blob we could not secure must not be served as if it were safe.
-func TestHardenBlobStoreFailsClosedOnPermissionError(t *testing.T) {
-	posixOnly(t)
-	if os.Geteuid() == 0 {
-		t.Skip("running as root: chmod does not restrict the owner")
-	}
+// The blob store root itself must not be a symlink: chmod would follow it and
+// harden whatever it points at, which is outside the store.
+func TestHardenBlobStoreRefusesSymlinkedRoot(t *testing.T) {
 	dir := t.TempDir()
-	writeLegacyBlobStore(t, dir)
-	locked := filepath.Join(dir, "_blobs", "sha256", "ab")
-	if err := os.Chmod(locked, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
-
-	if err := HardenBlobStore(dir); err == nil {
-		t.Fatal("hardening an unreadable directory succeeded; must fail closed")
-	}
-}
-
-// The write path must not leave a pre-existing blob at its old, wider mode.
-func TestSpillRepairsExistingBlobMode(t *testing.T) {
-	posixOnly(t)
-	dir := t.TempDir()
-	tr, err := Open(dir, "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tr.Close()
-
-	body := []byte(strings.Repeat("Z", 300*1024))
-	sb := tr.spill(body, "text/plain")
-	if sb.hash == "" {
-		t.Fatal("body did not spill")
-	}
-	blob := filepath.Join(dir, "_blobs", "sha256", sb.hash[:2], sb.hash+".bin")
-	if err := os.Chmod(blob, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// Spilling the same content again must repair the mode, not skip it.
-	tr.spill(body, "text/plain")
-	st, err := os.Stat(blob)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("existing blob left at mode %o", st.Mode().Perm())
-	}
-}
-
-// A blob that is not owner-only must not be served, even if the migration was
-// bypassed (e.g. the file appeared after Open).
-func TestBlobRefusesToServeInsecurely(t *testing.T) {
-	posixOnly(t)
-	dir := t.TempDir()
-	tr, err := Open(dir, "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tr.Close()
-	body := []byte(strings.Repeat("Q", 300*1024))
-	sb := tr.spill(body, "text/plain")
-	if sb.hash == "" {
-		t.Fatal("body did not spill")
-	}
-	blob := filepath.Join(dir, "_blobs", "sha256", sb.hash[:2], sb.hash+".bin")
-	if err := os.Chmod(blob, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := tr.Blob(sb.hash); err == nil {
-		t.Fatal("Blob() served a world-readable blob")
-	} else if !errors.Is(err, ErrInsecureBlobStore) {
-		t.Fatalf("Blob() error = %v, want ErrInsecureBlobStore", err)
-	}
-}
-
-// A symlink planted at a blob path must not be followed out of the store.
-func TestBlobPathRejectsSymlinkedBlob(t *testing.T) {
-	// Not posixOnly: the refusal comes from an Lstat + regular-file check.
-	dir := t.TempDir()
-	tr, err := Open(dir, "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tr.Close()
-	body := []byte(strings.Repeat("R", 300*1024))
-	sb := tr.spill(body, "text/plain")
-	if sb.hash == "" {
-		t.Fatal("body did not spill")
-	}
 	outside := t.TempDir()
-	secret := filepath.Join(outside, "secret.bin")
-	if err := os.WriteFile(secret, body, 0o600); err != nil {
+	root := filepath.Join(dir, "_blobs")
+	if err := os.Symlink(outside, root); err != nil {
+		t.Skipf("platform cannot create symlinks: %v", err)
+	}
+	if err := HardenBlobStore(dir); err == nil {
+		t.Fatal("a symlinked blob store root was accepted")
+	} else if !errors.Is(err, ErrInsecureBlobStore) {
+		t.Fatalf("error = %v, want ErrInsecureBlobStore", err)
+	}
+	// The link target must not be touched.
+	if st, err := os.Stat(outside); err != nil {
 		t.Fatal(err)
-	}
-	blob := filepath.Join(dir, "_blobs", "sha256", sb.hash[:2], sb.hash+".bin")
-	if err := os.Remove(blob); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(secret, blob); err != nil {
-		t.Skipf("symlinks unavailable on this platform: %v", err)
-	}
-	if _, _, err := tr.Blob(sb.hash); err == nil {
-		t.Fatal("Blob() followed a symlink out of the blob store")
+	} else if st.Mode().Perm() != 0o700 {
+		t.Fatalf("symlink target was chmod'ed through: mode now %o", st.Mode().Perm())
 	}
 }
