@@ -68,7 +68,7 @@ func TestSetEgressAllowlistMalformedEntriesNeverAuthorize(t *testing.T) {
 func TestSealedEmptyAllowlistDeniesAll(t *testing.T) {
 	tr := newBareTraffic(t)
 	tr.SetEgressAllowlist(nil, true)
-	if !tr.egressSealed.Load() {
+	if !tr.EgressPolicySnapshot().Sealed() {
 		t.Fatal("policy must be sealed")
 	}
 	if tr.EgressAllowed(reqFor(t, "http://fixture.example:19004/")) {

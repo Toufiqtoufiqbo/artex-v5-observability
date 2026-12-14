@@ -155,7 +155,7 @@ func TestTrafficProxyEgressDefaultSealed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.Close()
-	if !tr.egressSealed.Load() {
+	if !tr.EgressPolicySnapshot().Sealed() {
 		t.Fatalf("production Open() must default to sealed (VIII.4.4.1)")
 	}
 	if tr.EgressAllowed(reqTo("http://127.0.0.1:3004/")) {
@@ -165,9 +165,9 @@ func TestTrafficProxyEgressDefaultSealed(t *testing.T) {
 
 func TestTrafficProxyAuditSink(t *testing.T) {
 	type rec struct {
-		host     string
-		allowed  bool
-		reason   string
+		host    string
+		allowed bool
+		reason  string
 	}
 	var mu sync.Mutex
 	var got []rec
