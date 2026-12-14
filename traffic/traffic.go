@@ -824,11 +824,16 @@ func HardenBlobStore(dir string) error {
 		// ACL model; nothing safe to do with mode bits. Documented above.
 		return nil
 	}
-	if _, err := os.Lstat(root); err != nil {
+	if st, err := os.Lstat(root); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // nothing to migrate (fresh install)
 		}
 		return fmt.Errorf("%w: %v", ErrInsecureBlobStore, err)
+	} else if st.Mode()&fs.ModeSymlink != 0 {
+		// chmod would follow the link and harden whatever it points at.
+		return fmt.Errorf("%w: blob store root %s is a symlink", ErrInsecureBlobStore, root)
+	} else if !st.IsDir() {
+		return fmt.Errorf("%w: blob store root %s is not a directory", ErrInsecureBlobStore, root)
 	}
 	if err := os.Chmod(root, 0o700); err != nil {
 		return fmt.Errorf("%w: root %s: %v", ErrInsecureBlobStore, root, err)
