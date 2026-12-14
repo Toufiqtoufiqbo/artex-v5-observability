@@ -78,7 +78,7 @@ jobs:
           fails=$(grep -c '^--- FAIL' "$log" || true)
           cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
           echo "::notice title=${{ matrix.package }} summary on ubuntu-latest::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
-          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+          { grep -E -A6 '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 90 \
             | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
               [ -n "$line" ] && echo "::error title=${{ matrix.package }} ubuntu-latest::$line"
             done
@@ -178,7 +178,7 @@ jobs:
           fails=$(grep -c '^--- FAIL' "$log" || true)
           cleanups=$(grep -c 'TempDir RemoveAll cleanup' "$log" || true)
           echo "::notice title=${{ matrix.package }} summary on windows-latest::exit=${code} failing_tests=${fails} tempdir_cleanup_failures=${cleanups}"
-          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+          { grep -E -A6 '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 90 \
             | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
               [ -n "$line" ] && echo "::error title=${{ matrix.package }} windows-latest::$line"
             done
@@ -264,9 +264,9 @@ jobs:
           races=$(grep -c 'WARNING: DATA RACE' "$log" || true)
           fails=$(grep -c '^--- FAIL' "$log" || true)
           echo "::notice title=race ${{ matrix.package }} summary::exit=${code} races=${races} failing_tests=${fails}"
-          { grep -E '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 30 \
+          { grep -E -A6 '^--- FAIL|^WARNING: DATA RACE|^panic:' "$log" || true; } | head -n 90 \
             | sed -E 's#://[^@ ]+@#://[redacted]@#g' | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error title=race ${{ matrix.package }}::$line"
+              [ -n "$line" ] && echo "::error title=${{ matrix.package }} race::$line"
             done
           exit 0
       - name: Preserve log
