@@ -1,0 +1,72 @@
+# Product Roadmap
+
+Track: **self-hosted product for security teams** (option B). This document is
+the working plan for turning this repository into a shippable product; it is
+owned by the maintainer and updated as items land.
+
+## Positioning
+
+ARTEX v5 is an autonomous, LLM-driven pentest platform whose differentiator is
+**auditability**: every finding is bound to assets and HTTP evidence, duplicate
+intents/findings are collapsed instead of inflating results, execution is
+observable (telemetry, diagnostics CLI/API) and the detection/planning quality
+is measured by reproducible benchmark suites. The product pitch is therefore
+*"pentest results you can prove, not a black box"* - not raw offensive power,
+which is table stakes in this market.
+
+## Legal constraints (non-negotiable)
+
+- The codebase is a derivative of ARTEX under **AGPL-3.0**. Distributing it, or
+  offering it as a network service, requires keeping the notices and making the
+  modified source available. Run `LICENSE` and `NOTICE.md` reviews before every
+  public release.
+- Use a distinct product brand. "ARTEX" stays a descriptive reference to the
+  origin of the software.
+- Customer data goes to whatever LLM endpoint the operator configures. Ship a
+  clear data-flow document and make the provider explicit per task.
+
+## Level 1 - shippable self-hosted release (weeks)
+
+- [x] Merge the open feature PRs; keep `main` green (`go build`, `go vet`).
+- [x] Close reachable dependency vulnerabilities (`govulncheck`: 0).
+- [x] Fail-closed scope documented correctly in `README.md`/`QUICKSTART.md`.
+- [x] `Dockerfile`: non-root user, pinned Playwright toolchain, Node 22.
+- [x] `docker-compose.yml` builds this repository instead of an upstream image.
+- [ ] Tag `v0.1.0` and verify the `release` workflow end to end (binaries,
+      `SHA256SUMS`, GitHub Release, Docker push once registry secrets exist).
+- [ ] Web session hardening: move the JWT out of `localStorage` into an
+      `HttpOnly` cookie and stop sending `?token=` on SSE URLs.
+- [ ] `errcheck` policy: ignore `Close`/`Rollback` noise, gate the rest in CI.
+- [ ] Remove dead code reported by `staticcheck` (`U1000`).
+- [ ] Upgrade guide: how an upstream ARTEX deployment (or an older tag of this
+      fork) moves to a new release, including database migrations.
+
+## Level 2 - multi-user product (months)
+
+The current platform has a **single admin account** (`server/auth.go` accepts the
+fixed user `ARTEX` with one password) - the largest product gap.
+
+- [ ] Users table + roles (admin / operator / viewer) + per-user sessions.
+- [ ] Per-user task isolation and an audit trail for every state-changing
+      action (who ran what against which target).
+- [ ] Central LLM key management with a documented data-retention policy per
+      provider.
+- [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and
+      evidence blobs.
+- [ ] SSO (OIDC) for teams.
+- [ ] Licensing: decide open-core split (AGPL core + commercially licensed
+      additions that are cleanly separable).
+
+## Level 3 - commercial differentiation (later)
+
+- [ ] Client-ready report export from findings + evidence (the auditable story).
+- [ ] Integrations: Jira, Slack/Teams, CI gates.
+- [ ] Benchmark results published per release as reproducible proof of quality.
+- [ ] Managed/hosted offering (only after the AGPL and data-protection review).
+
+## Operating rules
+
+- Every change lands through a PR with `go build ./...`, `go vet ./...` and the
+  relevant `go test` packages green.
+- Security fixes never wait for a release train.
+- `reports/` describes research phases; this file describes the product.
