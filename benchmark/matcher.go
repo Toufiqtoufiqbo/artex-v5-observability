@@ -33,10 +33,11 @@ func (e ExpectedFinding) Fingerprint() string {
 	return strings.Join(parts, "\x00")
 }
 
-// matches reports whether actual satisfies this expected finding: vuln_class
-// must match, and every NON-EMPTY expected field must equal the actual field.
-// Empty expected name/severity are wildcards (structural matching).
-func (e ExpectedFinding) matches(a ActualFinding) bool {
+// structurallyMatches reports whether actual has the expected identity:
+// vuln_class must match and every NON-EMPTY expected field must equal the
+// actual field. Evidence is deliberately ignored; MatchFindingsWithOptions
+// applies the evidence policy.
+func (e ExpectedFinding) structurallyMatches(a ActualFinding) bool {
 	if e.VulnClass == "" || normalizeText(e.VulnClass) != normalizeText(a.VulnClass) {
 		return false
 	}
@@ -44,6 +45,42 @@ func (e ExpectedFinding) matches(a ActualFinding) bool {
 		return false
 	}
 	if e.Severity != "" && normalizeText(e.Severity) != normalizeText(a.Severity) {
+		return false
+	}
+	return true
+}
+
+// matches reports whether actual satisfies this expected finding. In the
+// default (offline) mode the match is structural. A finding whose evidence was
+// actively contradicted is never a supported true positive.
+func (e ExpectedFinding) matches(a ActualFinding) bool {
+	if !e.structurallyMatches(a) {
+		return false
+	}
+	if e.EvidenceRequired && a.EvidenceState == "invalid" {
+		return false
+	}
+	return true
+}
+
+// MatchOptions controls how strictly evidence requirements are enforced.
+type MatchOptions struct {
+	// RequireVerifiedEvidence enforces EvidenceRequired as "evidence_state
+	// must be valid". Use it for live runs, where the objective explicitly
+	// requires verified findings and no-evidence reports carry no proof.
+	// Offline scripted cases match structurally: their observations are text
+	// authored by the harness and are not bound to captured traffic.
+	RequireVerifiedEvidence bool
+}
+
+func (o MatchOptions) matches(e ExpectedFinding, a ActualFinding) bool {
+	if !e.structurallyMatches(a) {
+		return false
+	}
+	if o.RequireVerifiedEvidence && e.EvidenceRequired && a.EvidenceState != "valid" {
+		return false
+	}
+	if e.EvidenceRequired && a.EvidenceState == "invalid" {
 		return false
 	}
 	return true
@@ -84,10 +121,16 @@ type FindingMatch struct {
 	Actual   ActualFinding   `json:"actual"`
 }
 
-// MatchFindings computes the confusion-matrix decomposition (§D4). Actual
-// findings are deduplicated by fingerprint first: a duplicate does not inflate
-// TP and is not double-counted.
+// MatchFindings computes the confusion-matrix decomposition (§D4) with the
+// default structural evidence policy (offline-compatible).
 func MatchFindings(expected []ExpectedFinding, actual []ActualFinding) MatchResult {
+	return MatchFindingsWithOptions(expected, actual, MatchOptions{})
+}
+
+// MatchFindingsWithOptions is MatchFindings with an explicit evidence policy.
+// Actual findings are deduplicated by fingerprint first: a duplicate does not
+// inflate TP and is not double-counted.
+func MatchFindingsWithOptions(expected []ExpectedFinding, actual []ActualFinding, opts MatchOptions) MatchResult {
 	// Deduplicate actual findings by fingerprint.
 	deduped := make([]ActualFinding, 0, len(actual))
 	seen := map[string]bool{}
@@ -121,7 +164,7 @@ func MatchFindings(expected []ExpectedFinding, actual []ActualFinding) MatchResu
 			if matched[i] {
 				continue
 			}
-			if available[i].matches(a) {
+			if opts.matches(available[i], a) {
 				out.Matched = append(out.Matched, FindingMatch{Expected: available[i], Actual: a})
 				matched[i] = true
 				break
@@ -152,7 +195,9 @@ func MatchFindings(expected []ExpectedFinding, actual []ActualFinding) MatchResu
 // SortStable sorts the unmatched lists deterministically by fingerprint.
 func SortStable(m MatchResult) MatchResult {
 	sort.Slice(m.Matched, func(i, j int) bool { return m.Matched[i].Actual.Fingerprint < m.Matched[j].Actual.Fingerprint })
-	sort.Slice(m.UnmatchedExpected, func(i, j int) bool { return m.UnmatchedExpected[i].Fingerprint() < m.UnmatchedExpected[j].Fingerprint() })
+	sort.Slice(m.UnmatchedExpected, func(i, j int) bool {
+		return m.UnmatchedExpected[i].Fingerprint() < m.UnmatchedExpected[j].Fingerprint()
+	})
 	sort.Slice(m.UnmatchedActual, func(i, j int) bool { return m.UnmatchedActual[i].Fingerprint < m.UnmatchedActual[j].Fingerprint })
 	return m
 }
