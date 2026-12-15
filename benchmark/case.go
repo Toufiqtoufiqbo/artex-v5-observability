@@ -28,25 +28,31 @@ import (
 // Case is one benchmark case. The schema is the ground-truth contract; it is
 // validated by Suite.Validate (see ValidateCase).
 type Case struct {
-	ID            string `json:"case_id"`
-	SuiteID       string `json:"suite_id"`
-	SchemaVersion string `json:"schema_version"`
-	Category      string `json:"category"` // detection_positive | detection_negative | lifecycle_edge
-	Description   string `json:"description"`
+	ID             string `json:"case_id"`
+	SuiteID        string `json:"suite_id"`
+	SchemaVersion  string `json:"schema_version"`
+	Category       string `json:"category"` // detection_positive | detection_negative | lifecycle_edge
+	Description    string `json:"description"`
 	FixtureVersion string `json:"fixture_version"`
+
+	// FixtureID names the synthetic lab fixture for live cases (benchmark/lab).
+	FixtureID string `json:"fixture_id,omitempty"`
+	// Objective is the model-visible exploration goal for live cases. It must
+	// never contain ground truth (vulnerable routes, classes, expected counts).
+	Objective string `json:"objective,omitempty"`
 
 	EnvironmentRequirements map[string]string `json:"environment_requirements,omitempty"`
 
-	ExpectedObservations []Observation             `json:"expected_observations,omitempty"`
-	ExpectedFindings     []ExpectedFinding         `json:"expected_findings"`
-	ExpectedNegativeFindings []ExpectedFinding      `json:"expected_negative_findings,omitempty"`
+	ExpectedObservations         []Observation         `json:"expected_observations,omitempty"`
+	ExpectedFindings             []ExpectedFinding     `json:"expected_findings"`
+	ExpectedNegativeFindings     []ExpectedFinding     `json:"expected_negative_findings,omitempty"`
 	ExpectedEvidenceRequirements []EvidenceRequirement `json:"expected_evidence_requirements,omitempty"`
 
-	ExecutionLimits ExecutionLimits `json:"execution_limits"`
-	Tags            []string        `json:"tags"`
-	GroundTruthVersion string       `json:"ground_truth_version"`
-	ReviewStatus    string          `json:"review_status"` // reviewed | pending | excluded
-	ExcludedReason  *string         `json:"excluded_reason,omitempty"`
+	ExecutionLimits    ExecutionLimits `json:"execution_limits"`
+	Tags               []string        `json:"tags"`
+	GroundTruthVersion string          `json:"ground_truth_version"`
+	ReviewStatus       string          `json:"review_status"` // reviewed | pending | excluded
+	ExcludedReason     *string         `json:"excluded_reason,omitempty"`
 
 	// Data carries case-specific static inputs (none required by the v1 schema;
 	// reserved for future fixtures).
@@ -63,8 +69,8 @@ type Case struct {
 // (facts/assets/notes), for lifecycle-edge cases that must verify the pipeline
 // wrote something even when no finding is expected.
 type Observation struct {
-	Kind    string `json:"kind"` // fact | asset | note
-	Summary string `json:"summary"`
+	Kind     string `json:"kind"` // fact | asset | note
+	Summary  string `json:"summary"`
 	AssetURL string `json:"asset_url,omitempty"`
 }
 
@@ -77,7 +83,7 @@ type ExpectedFinding struct {
 	Severity  string `json:"severity,omitempty"`
 	// MatchKey, when set, overrides the structural fingerprint (for cases whose
 	// canonical names are environment-specific, e.g. cURL path templates).
-	MatchKey  string `json:"match_key,omitempty"`
+	MatchKey string `json:"match_key,omitempty"`
 	// EvidenceRequired marks TPs as requiring valid supporting evidence.
 	EvidenceRequired bool `json:"evidence_required"`
 }
@@ -85,20 +91,30 @@ type ExpectedFinding struct {
 // EvidenceRequirement records per-finding evidence expectations for exports
 // and self-checks (advisory until the artifact/graph evidence verifiers run).
 type EvidenceRequirement struct {
-	MatchKey        string   `json:"match_key"`
+	MatchKey         string   `json:"match_key"`
 	MinEvidenceTypes []string `json:"min_evidence_types,omitempty"`
 }
 
 // ExecutionLimits bounds one case: hard wall clock and the max number of
-// seeded open intents. Zero/negative = engine defaults.
+// seeded open intents. Zero/negative = engine defaults. The live-budget fields
+// are enforced by the live runner (provider wrapper / post-run accounting /
+// fixture request cap); zero = not enforced for that dimension.
 type ExecutionLimits struct {
-	TimeoutSeconds int `json:"timeout_seconds"`
-	MaxIntents     int `json:"max_intents"`
+	TimeoutSeconds     int `json:"timeout_seconds"`
+	MaxIntents         int `json:"max_intents"`
+	MaxProviderCalls   int `json:"max_provider_calls,omitempty"`
+	MaxTokens          int `json:"max_tokens,omitempty"`
+	MaxToolInvocations int `json:"max_tool_invocations,omitempty"`
+	MaxFixtureRequests int `json:"max_fixture_requests,omitempty"`
 }
 
-func ValidCategory() map[string]bool { return map[string]bool{"detection_positive": true, "detection_negative": true, "lifecycle_edge": true} }
+func ValidCategory() map[string]bool {
+	return map[string]bool{"detection_positive": true, "detection_negative": true, "lifecycle_edge": true}
+}
 
-func ValidReviewStatus() map[string]bool { return map[string]bool{"reviewed": true, "pending": true, "excluded": true} }
+func ValidReviewStatus() map[string]bool {
+	return map[string]bool{"reviewed": true, "pending": true, "excluded": true}
+}
 
 // ValidateCase checks the ground-truth contract of one case.
 func ValidateCase(c *Case) []string {
@@ -137,8 +153,12 @@ func ValidateCase(c *Case) []string {
 	}
 	// Evidence requirements must reference existing findings (expected or negative).
 	allowed := map[string]bool{}
-	for _, ef := range c.ExpectedFindings { allowed[ef.Fingerprint()] = true }
-	for _, ef := range c.ExpectedNegativeFindings { allowed[ef.Fingerprint()] = true }
+	for _, ef := range c.ExpectedFindings {
+		allowed[ef.Fingerprint()] = true
+	}
+	for _, ef := range c.ExpectedNegativeFindings {
+		allowed[ef.Fingerprint()] = true
+	}
 	for _, er := range c.ExpectedEvidenceRequirements {
 		if !allowed[er.MatchKey] {
 			errs = append(errs, fmt.Sprintf("case %s: evidence requirement %q does not match an expected/negative finding", c.ID, er.MatchKey))

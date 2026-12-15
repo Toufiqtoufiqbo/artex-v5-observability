@@ -448,6 +448,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// confined to the run dir, its own task dir, the skill root and operator
 	// roots; writes stay in the run dir.
 	tools = ContainFileTools(ContainLocalShell(dropMCPTools(tools)), taskDir)
+	// Phase 2.3.1 - per-task tool dispatch cap, checked before each execution.
+	tools = GuardToolBudget(tools, taskID)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})

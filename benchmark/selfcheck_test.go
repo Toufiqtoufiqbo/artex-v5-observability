@@ -125,8 +125,8 @@ func TestEvidenceNoneVsValid_v91(t *testing.T) {
 	if m.FindingsWithoutEvidence != 1 || m.EvidenceValidFindings != 1 || m.EvidenceInvalidFindings != 1 {
 		t.Fatalf("evidence accounting wrong: none=%d valid=%d invalid=%d", m.FindingsWithoutEvidence, m.EvidenceValidFindings, m.EvidenceInvalidFindings)
 	}
-	if m.EvidenceValidityRate != 0.5 {
-		t.Fatalf("evidence validity=%.3f want 0.5 (none excluded)", m.EvidenceValidityRate)
+	if m.EvidenceValidityRate != 1.0/3.0 {
+		t.Fatalf("evidence validity=%.3f want %.3f (all findings in the denominator)", m.EvidenceValidityRate, 1.0/3.0)
 	}
 }
 
@@ -206,7 +206,7 @@ func TestArtifactRoundTripValidate_v91(t *testing.T) {
 	}
 	dir := t.TempDir()
 	art := &RunArtifact{
-		Manifest: RunManifest{RunID: NewRunID("offline"), BenchmarkSuite: suite.SuiteID, SuiteVersion: suite.SuiteVersion, Mode: "offline", StartedAt: time.Now(), FinishedAt: time.Now(), ConfigFingerprint: "abc"},
+		Manifest: RunManifest{RunID: NewRunID("offline"), BenchmarkSuite: suite.SuiteID, SuiteVersion: suite.SuiteVersion, Cases: 1, Mode: "offline", StartedAt: time.Now(), FinishedAt: time.Now(), ConfigFingerprint: "abc"},
 		Metrics:  ComputeSuiteMetrics(suite, nil, "offline"),
 		Cases:    []CaseMetrics{{CaseID: "x", Status: "completed", CM: ConfusionMatrix{TP: 1}, Metrics: Metrics{TP: 1, ActualFindings: 1}, ActualFindings: []ActualFinding{af("SQLi", "A", "high", "valid")}, MatchResult: MatchResult{Matched: []FindingMatch{{Expected: ef("SQLi", "A", "high", false), Actual: af("SQLi", "A", "high", "valid")}}}}},
 	}
