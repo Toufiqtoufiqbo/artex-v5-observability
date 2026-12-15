@@ -74,7 +74,7 @@ Open <http://localhost:8787>. Add `-proxy :8788` if you also want the HTTP traff
 
 On Linux/macOS, create the database and roles yourself, apply `db/schema.sql` with a migration role, grant DML to the runtime role, then use the same `ARTEX_PG_DSN` and run command.
 
-> The scope checker permits an empty scope by default (documented gap in [QUICKSTART.md](QUICKSTART.md), section 7). Always set an explicit scope before running a task.
+> Scope enforcement is fail-closed: a task with no scope (or an explicitly empty scope) cannot send any network traffic. Always set an explicit scope before running a task.
 
 ## Benchmarks
 
@@ -116,17 +116,19 @@ Telemetry is disabled unless `ARTEX_TELEMETRY_DIR` is set. See [docs/CONFIG_AND_
 
 This builds the frontend, embeds it into the Go binary, and writes platform archives under `dist/`. See `./build.sh --help` and the script for target selection.
 
-## Docker (read this first)
+## Docker
 
-`docker-compose.yml` currently pulls the **upstream image** `autumn27/artex`, not the code in this repository. To run this fork in Docker, build the binary at the path the Dockerfile expects, then build the image locally:
+`docker-compose.yml` builds and runs **this repository's** image (service `artex`), together with PostgreSQL. The image only packages a prebuilt Linux binary, so build one first, then start the stack:
 
 ```bash
 cd web && npm run build:static && cd ..
 cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/artex ./cmd/artex
-docker build -t autumn27/artex:local .
-ARTEX_TAG=local docker compose up -d
+printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
+docker compose up -d --build
 ```
+
+Open <http://localhost:8787>. The API port is published on all interfaces (the app binds `:8787` inside the container with `ARTEX_ALLOW_NONLOOPBACK_BIND=1`), while the traffic proxy stays on `127.0.0.1:8788`. `./data` and `./skills` are bind-mounted; the container runs as a non-root user (uid 10001), so make sure `./data` is writable by it (on Linux: `sudo chown -R 10001 data`).
 
 Use `GOARCH=arm64` and `dist/arm64/artex` on ARM hosts. For multi-architecture release builds, see `build.sh --release`; the Dockerfile only consumes a prebuilt binary under `dist/<arch>/`.
 
@@ -156,7 +158,7 @@ Use `GOARCH=arm64` and `dist/arm64/artex` on ARM hosts. For multi-architecture r
 ## Security and legal use
 
 - Use ARTEX only against systems you own or have **written authorization** to test.
-- Set an explicit scope for every task; an empty scope is default-allow in the current code (known gap).
+- Set an explicit scope for every task; scope enforcement is fail-closed (unseeded or empty scope denies every request).
 - Do not record or publish third-party secrets, tokens, cookies or personal data obtained during testing.
 - This software is provided **without warranty**, under the GNU Affero General Public License v3.0.
 
