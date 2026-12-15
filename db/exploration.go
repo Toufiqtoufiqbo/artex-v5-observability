@@ -731,6 +731,7 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 }
 
 func scanNodes(rows *sql.Rows) ([]*Node, error) {
+	defer rows.Close()
 	var out []*Node
 	for rows.Next() {
 		n, err := scanNode(rows)

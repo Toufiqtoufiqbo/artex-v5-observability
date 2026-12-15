@@ -449,6 +449,13 @@ func LiveModelUsage(pg *db.DB, taskID string) ModelUsage {
 		out.CallsPerLane[w] += n
 	}
 	out.TotalTokens = out.InputTokens + out.OutputTokens
+	// A mid-stream error would otherwise truncate the ledger silently and
+	// under-report usage: keep what was read, but do not advertise the
+	// metadata as trustworthy.
+	if err := rows.Err(); err != nil {
+		out.UsageMetadataAvailable = false
+		return out
+	}
 	// The ledger stores only counters, with no per-row "reported" flag; zero
 	// tokens cannot be distinguished from an omitted usage block. Advertise
 	// metadata only when a nonzero counter was actually recorded.

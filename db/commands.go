@@ -85,6 +85,7 @@ ORDER BY total DESC, tool ASC`, args...)
 // just Bash; q matches the tool name or its input.
 func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandRecord, int, error) {
 	page, size, offset := clampCommandPaging(page, size)
+	_ = page // only the clamped offset drives the query; page itself is not used below
 
 	where, args, argN := commandFilter(expID, q)
 
