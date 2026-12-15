@@ -147,24 +147,82 @@ func verifyJWT(tokenStr string, key []byte) bool {
 	return err == nil && t.Valid
 }
 
-// extractToken reads the JWT from Authorization: Bearer. The artex_token cookie
-// and ?token= query forms are accepted only on safe methods: EventSource cannot
-// set a header, so SSE (a GET) needs the query form, but no state-changing
-// request may authenticate from ambient cookie/URL credentials. This removes the
-// CSRF surface a cookie fallback would otherwise create on POST/PATCH/DELETE
-// (VIII.6.3 F-E2/N1 hardening).
+// extractToken reads the JWT from Authorization: Bearer (API clients), from the
+// HttpOnly session cookie, or from ?token= on safe methods. EventSource cannot
+// set a header, so SSE (a GET) may use the query form; no state-changing request
+// may authenticate from ambient cookie/URL credentials unless the browser
+// proves it is same-origin (VIII.6.3 F-E2/N1 hardening, extended for the
+// HttpOnly cookie login).
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
-	switch r.Method {
-	case http.MethodGet, http.MethodHead:
-		if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-			return c.Value
-		}
+	safe := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if c, err := r.Cookie(authCookieName); err == nil && c.Value != "" && (safe || cookieUseAllowed(r)) {
+		return c.Value
+	}
+	if safe {
 		return r.URL.Query().Get("token")
 	}
 	return ""
+}
+
+// authCookieName is the HttpOnly session cookie; authMarkerCookie is its
+// non-sensitive, JS-readable companion ("1" = a session exists) used by the
+// statically exported UI to route between /login and the app shell without
+// ever seeing the token.
+const (
+	authCookieName   = "artex_token"
+	authMarkerCookie = "artex_auth"
+)
+
+// cookieUseAllowed reports whether an unsafe (state-changing) request may
+// authenticate from the ambient cookie. SameSite=Lax already stops browsers
+// from attaching it to cross-site POSTs; this rejects anything that still
+// declares itself cross-site and pins a present Origin to this host.
+func cookieUseAllowed(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		return originAllowedForHost(origin, r.Host)
+	}
+	return true
+}
+
+// requestIsHTTPS reports whether the effective scheme is https, including
+// behind a TLS-terminating reverse proxy.
+func requestIsHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+// setAuthCookies stores the session as HttpOnly + SameSite=Lax (plus the
+// readable marker). Secure is only set for https so plain-HTTP lab installs
+// keep working.
+func setAuthCookies(w http.ResponseWriter, r *http.Request, token string) {
+	secure := requestIsHTTPS(r)
+	maxAge := int(jwtTTL.Seconds())
+	http.SetCookie(w, &http.Cookie{
+		Name: authCookieName, Value: token, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name: authMarkerCookie, Value: "1", Path: "/", MaxAge: maxAge,
+		SameSite: http.SameSiteLaxMode, Secure: secure,
+	})
+}
+
+// clearAuthCookies expires both session cookies.
+func clearAuthCookies(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: authCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{Name: authMarkerCookie, Value: "", Path: "/", MaxAge: -1})
+}
+
+// authLogout clears the session cookies. It is exempt from the JWT check (an
+// expired session must still be able to log out cleanly).
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	clearAuthCookies(w)
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // requireAuth wraps h with JWT validation.
@@ -260,6 +318,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
+	setAuthCookies(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
@@ -361,6 +420,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
+	setAuthCookies(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 

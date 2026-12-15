@@ -9,15 +9,19 @@ export function proxy(request: NextRequest) {
 
   const { pathname } = request.nextUrl;
   const token = request.cookies.get("artex_token")?.value;
+  // The marker cookie is set/cleared alongside the HttpOnly token. Requiring
+  // both prevents a redirect loop when the token cookie outlives an invalid
+  // session (the client cleared only the readable marker).
+  const authed = !!token && !!request.cookies.get("artex_auth")?.value;
   const isAuthPage = AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 
   // 未登录 → 跳转登录页
-  if (!token && !isAuthPage) {
+  if (!authed && !isAuthPage) {
     return NextResponse.redirect(new URL("/login", request.url));
   }
 
   // 已登录时访问登录/初始化页 → 跳转主界面
-  if (token && isAuthPage) {
+  if (authed && isAuthPage) {
     return NextResponse.redirect(new URL("/function/tasks", request.url));
   }
 
