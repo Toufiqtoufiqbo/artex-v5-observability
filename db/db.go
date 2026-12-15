@@ -131,7 +131,11 @@ func ensureDatabase(dsn string) error {
 	var exists bool
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
+		// Quote the identifier instead of interpolating it raw: a database name
+		// containing a double quote or SQL keyword would otherwise change the
+		// statement. Doubling embedded quotes is the standard identifier escape.
+		quoted := `"` + strings.ReplaceAll(dbName, `"`, `""`) + `"`
+		if _, err := admin.Exec(`CREATE DATABASE ` + quoted); err != nil {
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}

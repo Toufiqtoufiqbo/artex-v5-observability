@@ -422,6 +422,22 @@ func loginClientKey(r *http.Request) string {
 	if err != nil || host == "" {
 		return r.RemoteAddr
 	}
+	// Behind a reverse proxy on this same machine every request shares the
+	// loopback peer address, which would turn the per-key lockout into a
+	// platform-wide DoS (one attacker locks everyone out). When - and only
+	// when - the direct peer is loopback, account the lockout to the closest
+	// X-Forwarded-For hop: the rightmost entry is the one the local proxy
+	// appended, so a client cannot forge it. A direct remote client never has
+	// a loopback peer and therefore cannot spoof its key through the header.
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			last := strings.TrimSpace(parts[len(parts)-1])
+			if net.ParseIP(last) != nil {
+				return last
+			}
+		}
+	}
 	return host
 }
 

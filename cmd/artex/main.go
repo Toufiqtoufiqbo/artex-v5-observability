@@ -161,6 +161,11 @@ func run() int {
 		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// No ReadTimeout/WriteTimeout: SSE streams and multi-hundred-MB uploads
+		// are legitimate long-lived requests, and a blanket deadline would cut
+		// them. Idle and header size are still bounded.
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 1 << 20, // 1 MiB of request headers
 	}
 
 	go func() {
