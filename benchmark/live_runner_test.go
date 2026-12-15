@@ -85,9 +85,7 @@ func TestLiveRunnerScriptedPipelineIntegration(t *testing.T) {
 }
 
 func TestLiveScopeDeniesExternalBeforeDial(t *testing.T) {
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		// Scope store is in-memory; still meaningful without a DB.
-	}
+	// Scope store is in-memory; the test is meaningful without a DB.
 	agent.ClearTaskScopeForTask(424242)
 	agent.SetTaskScopeForTask(424242, nil) // explicitly empty
 	defer agent.ClearTaskScopeForTask(424242)

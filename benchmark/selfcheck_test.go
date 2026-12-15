@@ -158,8 +158,8 @@ func TestComputeMetricsZeroDenominators_v91(t *testing.T) {
 		t.Fatalf("all-zero metrics=%+v", m)
 	}
 	for _, want := range []string{"recall", "precision"} {
-		if !contains(m.UndefinedMetrics, want) && m.TP == 0 && want == "precision" {
-			// precision has zero denominator; note it (documented semantics)
+		if !contains(m.UndefinedMetrics, want) {
+			t.Fatalf("undefined metrics %v missing %q (zero denominator is documented)", m.UndefinedMetrics, want)
 		}
 	}
 }

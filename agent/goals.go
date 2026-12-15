@@ -153,7 +153,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		}
 	}
 	decomposeStart := telemetry.StampStartedAt() // IX.2.3.3
-	captureRun(ctx, agentcore.Options{
+	_, _, runErr := captureRun(ctx, agentcore.Options{
 		Provider:               prov,
 		SystemPrompt:           []string{sys},
 		Tools:                  tools,
@@ -165,7 +165,14 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		MaxTokens:    maxTokens,    // 0 = 不发上限,由服务端默认值决定
 	}, userMsg, captureEmit)
 	decomposeMs := uint64(time.Since(decomposeStart).Milliseconds())
-	telemetry.Emit(telemetry.NewEvent(telemetry.PlannerGoalDecomposed, "planner", fmt.Sprint(taskID)).End(telemetry.OutcomeOK, ""))
+	// The goals themselves are persisted by set_goals and read back below, but the
+	// run error must not be swallowed: reporting OK for a failed run hides provider
+	// failures from the diagnostics.
+	outcome, errClass := telemetry.OutcomeOK, ""
+	if runErr != nil {
+		outcome, errClass = telemetry.OutcomeFailed, telemetry.ErrClassProvider
+	}
+	telemetry.Emit(telemetry.NewEvent(telemetry.PlannerGoalDecomposed, "planner", fmt.Sprint(taskID)).End(outcome, errClass))
 	telemetry.DefaultRegistry().Observe("planner.goal_decompose_ms", decomposeMs)
 	// set_goals persisted the goals directly; read them back so the caller sees what
 	// was written (empty slice ⇒ the LLM produced nothing ⇒ caller falls back).

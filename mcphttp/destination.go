@@ -85,19 +85,6 @@ func mcpIPForbidden(ip netip.Addr) bool {
 	return false
 }
 
-func mcpHostForbidden(host string) bool {
-	name := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
-	switch name {
-	case "", "localhost", "localhost.localdomain", "metadata", "metadata.google.internal",
-		"instance-data", "metadata.goog", "metadata.azure.com":
-		return true
-	}
-	if ip, err := netip.ParseAddr(name); err == nil {
-		return mcpIPForbidden(ip)
-	}
-	return false
-}
-
 func mcpURLParts(raw string) (host, port, scheme string, err error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {

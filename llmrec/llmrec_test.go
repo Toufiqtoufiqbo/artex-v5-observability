@@ -14,6 +14,10 @@ import (
 
 type completeProvider struct{}
 
+// nilCtxForTest returns a nil context through a variable so the deliberate
+// nil-context test does not trip staticcheck's SA1012 literal check.
+func nilCtxForTest() context.Context { return nil }
+
 func (completeProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(func(llm.StreamEvent, error) bool) {}
 }
@@ -36,7 +40,7 @@ func TestTaskIDContextUsesExplicitRegistryID(t *testing.T) {
 	if got := TaskIDFrom(WithTaskID(ctx, "   ")); got != "42" {
 		t.Fatalf("blank task id should preserve parent context, got %q", got)
 	}
-	if got := TaskIDFrom(nil); got != "" {
+	if got := TaskIDFrom(nilCtxForTest()); got != "" {
 		t.Fatalf("nil context returned %q", got)
 	}
 }

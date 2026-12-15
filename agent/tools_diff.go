@@ -227,15 +227,6 @@ func runIdorDiff(ctx context.Context, in json.RawMessage) (actool.Result, error)
 	return actool.Text(b.String()), nil
 }
 
-func oneSnippet(rows []idorRow) string {
-	for _, r := range rows {
-		if r.Snippet != "" {
-			return r.Snippet
-		}
-	}
-	return ""
-}
-
 func parseIDRange(spec string, defaultN int) ([]string, error) {
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
