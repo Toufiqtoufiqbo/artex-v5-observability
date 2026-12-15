@@ -6,39 +6,50 @@ import (
 	"testing"
 )
 
-// TestExtractTokenMethodScope_v863 pins the N1/F-E2 hardening: ambient cookie
-// and URL credentials are accepted only on safe methods (SSE is a GET), never on
-// a state-changing request.
+// TestExtractTokenMethodScope_v863 pins the session-credential policy after the
+// HttpOnly cookie migration: the cookie is accepted on safe methods and on
+// same-origin unsafe methods; URL credentials only on safe methods (SSE is a
+// GET); a request declaring itself cross-site is rejected even with a cookie.
+// Bearer always works for API clients.
 func TestExtractTokenMethodScope_v863(t *testing.T) {
 	const tok = "synthetic.jwt.value"
 	cases := []struct {
-		name, method, header, cookie, query, want string
+		name, method, header, cookie, query, origin, fetchSite, want string
 	}{
-		{"post bearer", http.MethodPost, "Bearer " + tok, "", "", tok},
-		{"post cookie", http.MethodPost, "", tok, "", ""},
-		{"post query", http.MethodPost, "", "", tok, ""},
-		{"patch cookie", http.MethodPatch, "", tok, "", ""},
-		{"delete query", http.MethodDelete, "", "", tok, ""},
-		{"put cookie", http.MethodPut, "", tok, "", ""},
-		{"get cookie", http.MethodGet, "", tok, "", tok},
-		{"get query", http.MethodGet, "", "", tok, tok},
-		{"head query", http.MethodHead, "", "", tok, tok},
-		{"get bearer", http.MethodGet, "Bearer " + tok, "", "", tok},
-		{"get none", http.MethodGet, "", "", "", ""},
+		{"post bearer", http.MethodPost, "Bearer " + tok, "", "", "", "", tok},
+		{"post cookie same-origin", http.MethodPost, "", tok, "", "http://artex.local", "", tok},
+		{"post cookie no origin", http.MethodPost, "", tok, "", "", "", tok},
+		{"post cookie cross-origin", http.MethodPost, "", tok, "", "http://evil.example", "", ""},
+		{"post cookie cross-site metadata", http.MethodPost, "", tok, "", "", "cross-site", ""},
+		{"post query", http.MethodPost, "", "", tok, "", "", ""},
+		{"patch cookie", http.MethodPatch, "", tok, "", "", "", tok},
+		{"delete query", http.MethodDelete, "", "", tok, "", "", ""},
+		{"put cookie", http.MethodPut, "", tok, "", "", "", tok},
+		{"get cookie", http.MethodGet, "", tok, "", "", "", tok},
+		{"get query", http.MethodGet, "", "", tok, "", "", tok},
+		{"head query", http.MethodHead, "", "", tok, "", "", tok},
+		{"get bearer", http.MethodGet, "Bearer " + tok, "", "", "", "", tok},
+		{"get none", http.MethodGet, "", "", "", "", "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest(tc.method, "/api/exploration/findings/1", nil)
+			r := httptest.NewRequest(tc.method, "http://artex.local/api/exploration/findings/1", nil)
 			if tc.header != "" {
 				r.Header.Set("Authorization", tc.header)
 			}
 			if tc.cookie != "" {
-				r.AddCookie(&http.Cookie{Name: "artex_token", Value: tc.cookie})
+				r.AddCookie(&http.Cookie{Name: authCookieName, Value: tc.cookie})
 			}
 			if tc.query != "" {
 				q := r.URL.Query()
 				q.Set("token", tc.query)
 				r.URL.RawQuery = q.Encode()
+			}
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				r.Header.Set("Sec-Fetch-Site", tc.fetchSite)
 			}
 			if got := extractToken(r); got != tc.want {
 				t.Fatalf("got %q want %q", got, tc.want)
@@ -47,10 +58,11 @@ func TestExtractTokenMethodScope_v863(t *testing.T) {
 	}
 }
 
-// TestRequireAuthRejectsCookieStateChange_v863 proves the middleware, not only
-// extractToken, rejects a cookie/query-authenticated mutation before the handler
-// runs, while still accepting Bearer mutations and cookie GETs.
-func TestRequireAuthRejectsCookieStateChange_v863(t *testing.T) {
+// TestRequireAuthCookieStateChangePolicy_v863 proves the middleware follows the
+// cookie policy: a same-origin cookie mutation runs, a cross-site one is
+// rejected before the handler, query credentials never authenticate mutations,
+// and cookie GETs (SSE) keep working.
+func TestRequireAuthCookieStateChangePolicy_v863(t *testing.T) {
 	key := []byte("synthetic-test-key-0123456789abcdef")
 	s := &Server{jwtKey: key}
 	token, err := signJWT(key)
@@ -63,16 +75,29 @@ func TestRequireAuthRejectsCookieStateChange_v863(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	// Cookie-authenticated POST is rejected before the handler runs.
-	r := httptest.NewRequest(http.MethodPost, "/api/exploration/findings/1", nil)
-	r.AddCookie(&http.Cookie{Name: "artex_token", Value: token})
+	// Same-origin cookie POST is accepted.
+	r := httptest.NewRequest(http.MethodPost, "http://artex.local/api/exploration/findings/1", nil)
+	r.AddCookie(&http.Cookie{Name: authCookieName, Value: token})
+	r.Header.Set("Origin", "http://artex.local")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent || !called {
+		t.Fatalf("same-origin cookie POST code=%d called=%v", w.Code, called)
+	}
+
+	// Cross-site cookie POST is rejected before the handler runs.
+	called = false
+	r = httptest.NewRequest(http.MethodPost, "http://artex.local/api/exploration/findings/1", nil)
+	r.AddCookie(&http.Cookie{Name: authCookieName, Value: token})
+	r.Header.Set("Origin", "http://evil.example")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized || called {
-		t.Fatalf("cookie POST code=%d called=%v", w.Code, called)
+		t.Fatalf("cross-site cookie POST code=%d called=%v", w.Code, called)
 	}
 
 	// Query-authenticated DELETE is likewise rejected.
+	called = false
 	r = httptest.NewRequest(http.MethodDelete, "/api/exploration/findings/1?token="+token, nil)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -81,6 +106,7 @@ func TestRequireAuthRejectsCookieStateChange_v863(t *testing.T) {
 	}
 
 	// Bearer POST works.
+	called = false
 	r = httptest.NewRequest(http.MethodPost, "/api/exploration/findings/1", nil)
 	r.Header.Set("Authorization", "Bearer "+token)
 	w = httptest.NewRecorder()
@@ -92,7 +118,7 @@ func TestRequireAuthRejectsCookieStateChange_v863(t *testing.T) {
 	// Cookie GET still works for SSE.
 	called = false
 	r = httptest.NewRequest(http.MethodGet, "/api/exploration/findings/1", nil)
-	r.AddCookie(&http.Cookie{Name: "artex_token", Value: token})
+	r.AddCookie(&http.Cookie{Name: authCookieName, Value: token})
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusNoContent || !called {

@@ -34,8 +34,9 @@ which is table stakes in this market.
 - [x] `docker-compose.yml` builds this repository instead of an upstream image.
 - [ ] Tag `v0.1.0` and verify the `release` workflow end to end (binaries,
       `SHA256SUMS`, GitHub Release, Docker push once registry secrets exist).
-- [ ] Web session hardening: move the JWT out of `localStorage` into an
-      `HttpOnly` cookie and stop sending `?token=` on SSE URLs.
+- [x] Web session hardening: the JWT lives in an `HttpOnly` cookie
+      (`SameSite=Lax`, marker cookie for client routing), no `?token=` on SSE
+      URLs, no token in `localStorage`.
 - [ ] `errcheck` policy: ignore `Close`/`Rollback` noise, gate the rest in CI.
 - [ ] Remove dead code reported by `staticcheck` (`U1000`).
 - [ ] Upgrade guide: how an upstream ARTEX deployment (or an older tag of this

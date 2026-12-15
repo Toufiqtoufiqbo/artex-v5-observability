@@ -1,5 +1,5 @@
-const TOKEN_KEY = "artex_token";
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 天（秒）
+const AUTH_MARKER = "artex_auth";
+const MOCK = process.env.NEXT_PUBLIC_MOCK === "1";
 
 export interface CurrentUser {
   id: string;
@@ -10,37 +10,27 @@ export interface CurrentUser {
   role: string;
 }
 
+const DEFAULT_USER: CurrentUser = { id: "1", name: "ARTEX", username: "artex", email: "", avatar: "", role: "operator" };
+
+// The session token lives in an HttpOnly cookie set by the backend, so JS can
+// never read or steal it. A non-sensitive marker cookie mirrors "logged in" so
+// the statically exported UI can route between /login and the app shell
+// without ever seeing the token.
 export const auth = {
-  getToken(): string | null {
-    if (typeof window === "undefined") return null;
-    // Mock demo：无真实登录，返回一个假 token 让路由守卫放行、直接进主界面。
-    return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
+  hasSession(): boolean {
+    if (MOCK) return true;
+    if (typeof document === "undefined") return false;
+    return document.cookie.split("; ").some((c) => c.startsWith(`${AUTH_MARKER}=`));
   },
 
-  setToken(token: string): void {
-    localStorage.setItem(TOKEN_KEY, token);
-    // 同步写 cookie，供 Next.js middleware 服务端读取
-    document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax`;
+  clearSession(): void {
+    if (typeof document === "undefined") return;
+    document.cookie = `${AUTH_MARKER}=; path=/; max-age=0`;
   },
 
-  clearToken(): void {
-    localStorage.removeItem(TOKEN_KEY);
-    document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
-  },
-
-  // 从 JWT payload 的 sub 字段解析当前用户，仅用于展示，不做签名验证。
+  // Display-only; there is no client-readable credential to parse anymore.
   getCurrentUser(): CurrentUser | null {
-    const token = this.getToken();
-    if (!token) return null;
-    try {
-      const parts = token.split(".");
-      if (parts.length !== 3) return null;
-      // base64url → base64
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      const username: string = payload.sub ?? "ARTEX";
-      return { id: "1", name: username, username, email: "", avatar: "", role: "operator" };
-    } catch {
-      return null;
-    }
+    if (!auth.hasSession()) return null;
+    return DEFAULT_USER;
   },
 };

@@ -12,6 +12,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { cn, getInitials } from "@/lib/utils";
 
@@ -32,8 +33,11 @@ export function AccountSwitcher({
   const [pwOpen, setPwOpen] = useState(false);
 
   function handleLogout() {
-    auth.clearToken();
-    window.location.href = "/login";
+    // The token is HttpOnly: only the backend can expire it.
+    void api.logout().finally(() => {
+      auth.clearSession();
+      window.location.href = "/login";
+    });
   }
 
   if (!activeUser) {
