@@ -1,4 +1,4 @@
-# PHASE8_4_3 â€” SOURCE PRESERVATION
+# PHASE8_4_3 — SOURCE PRESERVATION
 
 Date: 2026-11-21
 Repo: `<REPO_ROOT>`
@@ -19,7 +19,7 @@ Untracked list â†’ `backups\phase8_4_3\untracked.txt`.
 
 ## 2. Hashes
 
-`backups\phase8_4_3\hashes.txt` â€” PRE hashes (tree state at Phase H start, i.e., after the VIII.4.3 implementation was in place), POST appended (post-build, same tree â€” no edits during Phase H).
+`backups\phase8_4_3\hashes.txt` — PRE hashes (tree state at Phase H start, i.e., after the VIII.4.3 implementation was in place), POST appended (post-build, same tree — no edits during Phase H).
 
 ```
 PRE 5F4DD8638CD2888BEF7856E8A312528AAF2C78B1E89ABB5AFDD3FF083DA7F0ED  agent\scopecheck.go

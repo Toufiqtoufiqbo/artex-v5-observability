@@ -1,4 +1,4 @@
-# PHASE8_3_5 â€” PREFLIGHT
+# PHASE8_3_5 — PREFLIGHT
 
 Date: 2026-11-21 (local, WAT/UTC+1)
 Scope: local-only. No external targets. Secrets redacted.
@@ -94,8 +94,8 @@ For the pilot, modified v5 was initialised explicitly via `POST /api/auth/init` 
 | | Baseline | Modified |
 |---|---|---|
 | Source | `artex-global-main.zip` â†’ extracted tree | `artex-original` git tree |
-| Archive SHA-256 | `93AFBEC089A9D8AB00AE1DA4918DFCAF3A99AF636C1303DAE514F4EBE7CD11E2` | â€” |
-| Archive size | 8,944,269 bytes | â€” |
+| Archive SHA-256 | `93AFBEC089A9D8AB00AE1DA4918DFCAF3A99AF636C1303DAE514F4EBE7CD11E2` | — |
+| Archive size | 8,944,269 bytes | — |
 | Commit | **unverified** (no git metadata in archive) | `e6ec56999175509551a1e43a3ee3b053d0941bd9` (detached HEAD) |
 | Working tree | clean | modified + untracked (documented) |
 | Files / manifest SHA-256 | 794 / `1D7969A0D8487129613233175F03498E79F1840D65F220AEA6042FC86D5748DD` | 2120 / `4BF9796F7F773505FCFC17614021F4F8CF5E6302828C8ACC92348B8EA2EF204D` |

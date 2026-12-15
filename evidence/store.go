@@ -183,7 +183,7 @@ func (s *Store) ValidateFindingEvidence(ctx context.Context, findingID int64) (o
 		ev.DurationMS = msPtr64(uint64(time.Since(validationStart).Milliseconds()))
 		telemetry.Emit(ev)
 		reg := telemetry.DefaultRegistry()
-		reg.Inc("evidence.validations", nil, 1)
+		reg.Inc("evidence.validations", map[string]string{"state": string(out.State)}, 1)
 		if out.State == EvidenceInvalid {
 			reg.Inc("evidence.failures", map[string]string{"reason": "invalid_bindings"}, 1)
 		}

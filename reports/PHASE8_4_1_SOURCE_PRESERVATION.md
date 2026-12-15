@@ -1,4 +1,4 @@
-# PHASE8_4_1 â€” SOURCE PRESERVATION
+# PHASE8_4_1 — SOURCE PRESERVATION
 
 Date: 2026-11-21 (local, WAT/UTC+1)
 Repo: `<REPO_ROOT>`
@@ -78,7 +78,7 @@ Both remain modified as before. No `git reset --hard`, `git clean`, `git checkou
 
 ## 5. Baseline archive untouched
 
-The published baseline tree was **not** modified in this phase (the phase's mission is "only the modified ARTEX v5 source tree is in scope"). Baseline SHA-256 `93AFBEC0â€¦CD11E2` re-verified after the phase.
+The published baseline tree was **not** modified in this phase (the phase's mission is "only the modified ARTEX v5 source tree is in scope"). Baseline SHA-256 `93AFBEC0…CD11E2` re-verified after the phase.
 
 ## 6. Result
 
