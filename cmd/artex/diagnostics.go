@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -13,10 +12,11 @@ import (
 // cmdDiagnostics implements the `artex diagnostics` subcommands (Gate I4).
 //
 // Commands (candidate, still mirroring `benchmark` dispatch style):
-//   artex diagnostics summary [-dir DIR]
-//   artex diagnostics run      <run_id> [-dir DIR]
-//   artex diagnostics task     <task_id> [-dir DIR]
-//   artex diagnostics metrics  [-dir DIR]
+//
+//	artex diagnostics summary [-dir DIR]
+//	artex diagnostics run      <run_id> [-dir DIR]
+//	artex diagnostics task     <task_id> [-dir DIR]
+//	artex diagnostics metrics  [-dir DIR]
 func cmdDiagnostics(args []string) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Println("Usage:\n  artex diagnostics summary [-dir DIR]\n  artex diagnostics run <run_id> [-dir DIR]\n  artex diagnostics task <task_id> [-dir DIR]\n  artex diagnostics metrics [-dir DIR]")
@@ -37,18 +37,39 @@ func cmdDiagnostics(args []string) int {
 	}
 }
 
-func diagnosticsDir(def string) string {
-	fs := flag.NewFlagSet("diagnostics", flag.ContinueOnError)
-	dir := fs.String("dir", def, "telemetry events dir")
-	_ = fs.Parse(os.Args[2:])
-	if v := os.Getenv("ARTEX_TELEMETRY_DIR"); v != "" {
-		*dir = v
+// splitDirArg removes `-dir DIR` / `-dir=DIR` from args and returns the
+// remaining positional arguments plus the directory (if one was given).
+// Parsing only the subcommand's own arguments (never os.Args) is what makes
+// `artex diagnostics summary -dir X` actually honour X.
+func splitDirArg(args []string) (rest []string, dir string, have bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-dir" && i+1 < len(args):
+			dir, have = args[i+1], true
+			i++
+		case strings.HasPrefix(a, "-dir="):
+			dir, have = strings.TrimPrefix(a, "-dir="), true
+		default:
+			rest = append(rest, a)
+		}
 	}
-	return *dir
+	return rest, dir, have
+}
+
+// diagnosticsDir resolves the telemetry dir with the precedence
+// -dir flag > ARTEX_TELEMETRY_DIR > default: an explicit flag beats the
+// ambient environment.
+func diagnosticsDir(args []string) (rest []string, dir string) {
+	rest, flagDir, have := splitDirArg(args)
+	if have {
+		return rest, flagDir
+	}
+	return rest, defaultTelemetryDir()
 }
 
 func cmdDiagnosticsSummary(args []string) int {
-	dir := diagnosticsDir(defaultTelemetryDir())
+	_, dir := diagnosticsDir(args)
 	evs, err := telemetry.ReadEvents(dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read events: %v\n", err)
@@ -59,9 +80,9 @@ func cmdDiagnosticsSummary(args []string) int {
 		counts[string(e.EventType)]++
 	}
 	out := map[string]any{
-		"dir":           dir,
-		"events_total":  len(evs),
-		"by_type":       counts,
+		"dir":          dir,
+		"events_total": len(evs),
+		"by_type":      counts,
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(b))
@@ -69,32 +90,19 @@ func cmdDiagnosticsSummary(args []string) int {
 }
 
 func cmdDiagnosticsFilter(args []string, what string) int {
+	rest, dir := diagnosticsDir(args)
 	id := ""
-	for i, a := range args {
-		if a == "-dir" {
-			continue
-		}
-		if !strings.HasPrefix(a, "-") {
-			id = a
-			_ = i
-		}
+	if len(rest) > 0 {
+		id = rest[0]
 	}
-	dir := diagnosticsDir(defaultTelemetryDir())
 	evs, err := telemetry.ReadEvents(dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read events: %v\n", err)
 		return 2
 	}
-	key := "RunID"
-	if what == "task" {
-		key = "TaskID"
-	}
 	for _, e := range evs {
-		var v string
-		switch key {
-		case "RunID":
-			v = e.RunID
-		case "TaskID":
+		v := e.RunID
+		if what == "task" {
 			v = e.TaskID
 		}
 		if v == id || (id == "" && v != "") {
@@ -106,17 +114,15 @@ func cmdDiagnosticsFilter(args []string, what string) int {
 }
 
 func cmdDiagnosticsMetrics(args []string) int {
-	dir := diagnosticsDir(defaultTelemetryDir())
-	// Snapshot the process registry if enabled; otherwise read the metrics file.
+	_, dir := diagnosticsDir(args)
+	// Snapshot the process registry if enabled; otherwise there is nothing to read.
 	reg := telemetry.DefaultRegistry()
 	snap := reg.Snapshot()
 	if len(snap) == 0 {
-		evs, err := telemetry.ReadEvents(dir)
-		if err != nil {
+		if _, err := telemetry.ReadEvents(dir); err != nil {
 			fmt.Fprintf(os.Stderr, "read events: %v\n", err)
 			return 2
 		}
-		_ = evs
 		fmt.Println("(no in-process metrics; run with telemetry enabled)")
 	}
 	b, _ := json.MarshalIndent(snap, "", "  ")
