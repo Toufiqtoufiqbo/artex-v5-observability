@@ -53,16 +53,6 @@ func (e ExpectedFinding) structurallyMatches(a ActualFinding) bool {
 // matches reports whether actual satisfies this expected finding. In the
 // default (offline) mode the match is structural. A finding whose evidence was
 // actively contradicted is never a supported true positive.
-func (e ExpectedFinding) matches(a ActualFinding) bool {
-	if !e.structurallyMatches(a) {
-		return false
-	}
-	if e.EvidenceRequired && a.EvidenceState == "invalid" {
-		return false
-	}
-	return true
-}
-
 // MatchOptions controls how strictly evidence requirements are enforced.
 type MatchOptions struct {
 	// RequireVerifiedEvidence enforces EvidenceRequired as "evidence_state

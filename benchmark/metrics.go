@@ -141,13 +141,6 @@ func divOr0(num, den int) float64 {
 	return float64(num) / float64(den)
 }
 
-func divOr0f(num, den float64) float64 {
-	if den <= 0 {
-		return 0
-	}
-	return num / den
-}
-
 // TimingStats is a duration distribution summary (§E1).
 type TimingStats struct {
 	Count   int             `json:"count"`

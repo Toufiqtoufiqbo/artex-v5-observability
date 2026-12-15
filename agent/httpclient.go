@@ -106,20 +106,6 @@ func allSessionHostNames() map[string][]string {
 	return out
 }
 
-func allSessionHosts() map[string]map[string]string {
-	sessMu.RLock()
-	defer sessMu.RUnlock()
-	out := make(map[string]map[string]string, len(sessHeaders))
-	for k, v := range sessHeaders {
-		cp := make(map[string]string, len(v))
-		for hk, hv := range v {
-			cp[hk] = hv
-		}
-		out[k] = cp
-	}
-	return out
-}
-
 // ---------------------------------------------------------------------------
 // HTTP client
 // ---------------------------------------------------------------------------

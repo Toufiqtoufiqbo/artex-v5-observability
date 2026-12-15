@@ -192,8 +192,6 @@ func looksFailed(resp string) bool {
 func loginFormEncode(up, username, pp, password string) string {
 	v := strings.Builder{}
 	v.WriteString(loginEscape(up) + "=" + loginEscape(username))
-	if v.Len() > 0 {
-	}
 	v.WriteString("&" + loginEscape(pp) + "=" + loginEscape(password))
 	return v.String()
 }

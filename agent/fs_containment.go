@@ -29,8 +29,6 @@ import (
 // contained. Read/LS/Glob/Grep stay permissive (reading broader roots is the
 // norm in sessions where WorkingDir is the session subdir, and read-only
 // access to the user account is a lower-severity boundary than writes).
-var fsContainToolNames = map[string]struct{}{"Write": {}, "Edit": {}, "MultiEdit": {}}
-
 // fsContainFields are the input fields interpreted as filesystem paths.
 var fsContainFields = []string{"file_path", "path", "dir", "root"}
 

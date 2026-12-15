@@ -506,10 +506,6 @@ func (t *Traffic) ProxyAuthAddr() string {
 // proxyTokenRequired reports whether unauthenticated clients are rejected. It is
 // true only for a live gate, so a Traffic that was opened without a public port
 // (or in a unit test constructed directly) keeps working without credentials.
-func (t *Traffic) proxyTokenRequired() bool {
-	return t.guard != nil && t.proxyToken != ""
-}
-
 // SetUpstreamProxy points every captured request at a global egress proxy
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next

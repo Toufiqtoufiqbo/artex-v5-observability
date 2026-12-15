@@ -862,7 +862,7 @@ func oracleXXECanary(ctx context.Context, t probeTarget) (actool.Result, error) 
 			}
 			buf := make([]byte, 2048)
 			n, _ := conn.Read(buf)
-			conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 			conn.Close()
 			select {
 			case hit <- string(buf[:n]):
@@ -919,7 +919,7 @@ func oracleSSRFCanary(ctx context.Context, t probeTarget) (actool.Result, error)
 			}
 			buf := make([]byte, 2048)
 			n, _ := conn.Read(buf)
-			conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 			conn.Close()
 			select {
 			case hit <- string(buf[:n]):

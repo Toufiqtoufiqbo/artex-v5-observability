@@ -12,13 +12,6 @@ import (
 // over the IX.2.3.1 telemetry layer. All read-only aggregates (§G3):
 // no IDs, no prompts, no DSNs.
 
-type trendBucket struct {
-	Window string    `json:"window"`
-	Start  time.Time `json:"start"`
-	End    time.Time `json:"end"`
-	Metrics map[string]float64 `json:"metrics"`
-}
-
 // s.diagnosticsTrend — GET /api/diagnostics/trend?period=h|d|w|30d
 func (s *Server) diagnosticsTrend(w http.ResponseWriter, r *http.Request) {
 	period := r.URL.Query().Get("period")

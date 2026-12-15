@@ -1,0 +1,50 @@
+name: quality
+
+# Static quality gates for every PR and for main.
+#
+# These are the checks the project treats as blocking:
+#   - go vet (compiler-level correctness)
+#   - staticcheck SA checks (semantic bugs; style checks are informational only)
+#   - errcheck with the repository's exclusion policy (see the step)
+#   - govulncheck (known vulnerabilities reachable from this code)
+#
+# Tools are pinned so a new upstream release cannot turn a green PR red.
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      - name: staticcheck (SA checks)
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          staticcheck -checks=SA* ./...
+      - name: errcheck (exclusion policy)
+        # Excluded and why:
+        #   Close / Rollback  - deferred cleanup whose error cannot be acted on
+        #   Fprintf / Fprint  - writes to http.ResponseWriter / strings.Builder
+        #   Remove            - best-effort cleanup of temp files
+        # Everything else must be checked.
+        run: |
+          go install github.com/kisielk/errcheck@v1.30.0
+          errcheck -ignoretests -ignore 'Close|Rollback|Fprintf|Fprint|Remove' ./...
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck ./...

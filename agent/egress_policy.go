@@ -212,7 +212,3 @@ func egressHTTPProxyPolicy(req *http.Request) (*url.URL, error) {
 // captureProxyURL is set on httpCall when the platform explicitly configured a
 // recording proxy; doHTTP uses it to authorize the dial address separately
 // from the logical target.
-func captureProxyURL() *url.URL {
-	proxy, _ := captureProxyConfig()
-	return proxy
-}

@@ -136,14 +136,6 @@ func cmdValidate(args []string) int {
 			continue
 		}
 		errs = append(errs, s.Validate()...)
-		for _, c := range s.Cases {
-			if fv(vals, "case") != "" && c.ID != fv(vals, "case") {
-				continue
-			}
-			if fv(vals, "case") == "" {
-				// already covered by suite.Validate
-			}
-		}
 	}
 	for _, s := range planningSuites {
 		if fv(vals, "suite") != "" && s.SuiteID != fv(vals, "suite") {
