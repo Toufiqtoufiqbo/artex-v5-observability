@@ -14,7 +14,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// live_suite_test.go Ã¢â‚¬â€ Phase 2.3 gate tests that need no database: suite
+// live_suite_test.go — Phase 2.3 gate tests that need no database: suite
 // ground-truth shape, model-visible objective hygiene, budget enforcement,
 // provenance separation, and network containment at the scope/egress layer.
 
@@ -489,7 +489,7 @@ func TestLiveExactOriginEgress(t *testing.T) {
 
 func TestLiveArtifactModeProvenance(t *testing.T) {
 	ra := &RunArtifact{
-		Manifest: RunManifest{RunID: "r1", BenchmarkSuite: LiveSuiteID, SuiteVersion: SchemaVersion, Mode: "live", FixtureVersion: lab.Version},
+		Manifest: RunManifest{RunID: "r1", BenchmarkSuite: LiveSuiteID, SuiteVersion: SchemaVersion, Cases: 1, Mode: "live", FixtureVersion: lab.Version},
 	}
 	ra.Cases = []CaseMetrics{{CaseID: "live_xss_reflected", Mode: "offline", Status: "completed"}}
 	if errs := ra.Validate(); len(errs) == 0 {

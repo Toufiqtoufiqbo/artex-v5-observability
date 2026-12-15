@@ -4,7 +4,7 @@ import (
 	"github.com/Autumn-27/artex/benchmark/lab"
 )
 
-// live_suite.go â€” Phase 2.3 live suite: independently authored ground truth
+// live_suite.go — Phase 2.3 live suite: independently authored ground truth
 // over the synthetic lab fixtures. The model-visible Objective is generic and
 // identical for every case; expected classes, fixtures and evidence rules
 // below are harness-only and never enter task data.
