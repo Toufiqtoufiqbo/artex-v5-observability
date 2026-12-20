@@ -52,7 +52,13 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
 	body := strings.NewReader(`{"password":"correct horse battery"}`)
-	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", body))
+	// The origin gate now runs before the data-source check, so this test must
+	// present same-origin evidence to actually reach the path it is about:
+	// a closed data source must fail closed with 503, never silently succeed.
+	req := httptest.NewRequest("POST", "/api/auth/init", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	s.authInit(w, req)
 
 	if w.Code != 503 {
 		t.Fatalf("status=%d want 503 (读失败时放行会让未认证请求覆盖已有密码); body=%s", w.Code, w.Body.String())

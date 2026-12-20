@@ -70,17 +70,23 @@ func withFreshPassword(t *testing.T) (*Server, *pgdb.DB, func()) {
 	if err != nil {
 		t.Skipf("disposable db unavailable: %v", err)
 	}
-	prev, _, err := pg.GetSetting(authPassKey)
+	prev, prevOK, err := pg.GetSetting(authPassKey)
 	if err != nil {
 		t.Skipf("settings unavailable: %v", err)
 	}
-	if err := pg.SetSetting(authPassKey, ""); err != nil {
+	// The row must be GONE, not merely empty: authInit commits through
+	// InsertSettingIfAbsent, whose ON CONFLICT DO NOTHING reports inserted=false
+	// for an existing row even when its value is "". Resetting to "" would
+	// therefore make every first-run test fail with 403.
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey); err != nil {
 		t.Skipf("cannot reset the synthetic password store: %v", err)
 	}
 	s := newTestServer(t)
 	s.m = &Manager{pg: pg}
 	cleanup := func() {
-		_ = pg.SetSetting(authPassKey, prev)
+		if prevOK {
+			_ = pg.SetSetting(authPassKey, prev)
+		}
 		pg.Close()
 	}
 	return s, pg, cleanup
