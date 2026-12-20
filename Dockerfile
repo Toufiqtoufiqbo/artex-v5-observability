@@ -51,4 +51,9 @@ VOLUME ["/app/data"]
 EXPOSE 8787 8788
 USER artex
 ENTRYPOINT ["/app/start.sh"]
-CMD ["-addr", ":8787", "-proxy", ":8788"]
+# The addresses must be spelled explicitly. ":8787" is an empty host, which
+# checkBindPolicy refuses *before* it consults ARTEX_ALLOW_NONLOOPBACK_BIND -
+# so the container would refuse to start no matter what docker-compose.yml
+# sets. 0.0.0.0 is the same effective bind and is the form the policy accepts
+# under the documented opt-in.
+CMD ["-addr", "0.0.0.0:8787", "-proxy", "0.0.0.0:8788"]

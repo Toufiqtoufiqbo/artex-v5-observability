@@ -29,6 +29,15 @@ jobs:
       - name: Write the synthetic .env
         run: printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
 
+      # docker compose bind-mounts ./data, and Docker creates a missing host
+      # directory as root - which the image's non-root user (uid 10001) cannot
+      # write to. This is exactly the operator step the README documents, so the
+      # smoke test performs it rather than working around it.
+      - name: Prepare the bind-mounted data and skills directories
+        run: |
+          mkdir -p data skills
+          sudo chown -R 10001:10001 data skills
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

@@ -18,6 +18,7 @@ func TestEgressPolicySnapshotIsAtomic(t *testing.T) {
 	tr.SetEgressAllowlist([]string{"fixture.example"}, true)
 
 	var inconsistent atomic.Int64
+	var observed atomic.Int64
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 
@@ -41,9 +42,12 @@ func TestEgressPolicySnapshotIsAtomic(t *testing.T) {
 		}(i)
 	}
 
-	// Readers: each evaluation must be judged by exactly one snapshot. A mixed
-	// state would show up as "unsealed" while the allowlist still names only
-	// fixture.example, or as sealed with a stale allowlist.
+	// Readers: every decision must be judged by exactly ONE snapshot. A policy
+	// may legitimately change under a reader, so comparing a decision taken
+	// against a later snapshot is not an inconsistency - it is simply a newer
+	// policy. What must never happen is a single snapshot whose sealed flag and
+	// allowlist came from different publications: that is the old two-atomic
+	// defect this test guards against.
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
@@ -55,26 +59,32 @@ func TestEgressPolicySnapshotIsAtomic(t *testing.T) {
 					return
 				default:
 				}
-				p := tr.egressPolicy.Load()
-				sealed := p.Sealed()
-				allowed := tr.EgressAllowed(req)
-				if !sealed && !tr.EgressPolicySnapshot().Sealed() {
-					inconsistent.Add(1)
-				}
-				// If the snapshot says sealed, the decision must come from the
-				// same snapshot's allowlist: other.example is never listed, so
-				// a sealed decision must deny.
-				if sealed && allowed {
+				p := tr.EgressPolicySnapshot()
+				observed.Add(1)
+				// other.example is never in any published allowlist, so a sealed
+				// snapshot must deny it. An unsealed snapshot is the legacy
+				// fail-open state and is allowed to permit it.
+				if p.Sealed() && p.allowsHost(egressDestHost(req)) {
 					inconsistent.Add(1)
 				}
 			}
 		}()
 	}
 
-	close(stop) // release the readers/writers, then wait for them to finish
+	// Run the churn for a bounded window, then stop. Closing `stop` immediately
+	// after spawning lets the loops exit before doing any work at all, which is
+	// how this test once passed while verifying nothing.
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
 	wg.Wait()
+
 	if n := inconsistent.Load(); n != 0 {
 		t.Fatalf("observed %d mixed or stale policy evaluations", n)
+	}
+	// Guard against the test going vacuous again: it must have actually read
+	// published policies many times over, not exited on the first check.
+	if got := observed.Load(); got < 50 {
+		t.Fatalf("only %d policy observations - the churn never ran", got)
 	}
 }
 
