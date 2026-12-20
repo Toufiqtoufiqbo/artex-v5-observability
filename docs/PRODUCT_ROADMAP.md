@@ -47,8 +47,25 @@ which is table stakes in this market.
       (`.github/workflows/quality.yml`).
 - [x] Remove dead code reported by `staticcheck` (`U1000`).
 - [x] Upgrade guide: `docs/UPGRADE.md` (binary / Docker / rollback, incl. DB).
-- [ ] Compose smoke test on a clean runner: `.github/workflows/compose-smoke.yml`
-      added here; not yet observed green in CI.
+- [x] Compose smoke test on a clean runner:
+      `.github/workflows/compose-smoke.yml` builds the frontend and the
+      embedded-UI binary, starts the stack with disposable volumes and a
+      synthetic password, and polls `/api/health`. Observed green in CI
+      (run 50661428215): the endpoint answered
+      `{"ok":true,"service":"artex","version":"dev"}` and the stack shut down
+      cleanly. Writing this test is what exposed the Docker bind-policy defect
+      below.
+- [x] Docker image boots. `cmd/artex/bind_policy.go` refuses an empty host
+      (`:8787`) *before* it consults `ARTEX_ALLOW_NONLOOPBACK_BIND`, so the
+      image's original `CMD -addr :8787` could never start even though
+      `docker-compose.yml` sets the opt-in. The CMD now spells the bind
+      explicitly (`0.0.0.0:8787` / `0.0.0.0:8788`) — the same effective bind,
+      and the form the policy already accepts under the opt-in. Guarded by
+      `TestDockerfileCmdAddressesAreAcceptable`.
+      **Open question for the maintainer:** should the opt-in also be honoured
+      for an empty host? The refusal message advertises an escape hatch that
+      does not apply to the most common Docker spelling. Left unchanged here
+      rather than relaxing a security control inside a security-closure PR.
 
 ## Level 2 - multi-user product (months)
 
