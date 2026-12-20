@@ -51,6 +51,9 @@ func TestAuthCookies(t *testing.T) {
 		rec := httptest.NewRecorder()
 		r := httptest.NewRequest("POST", "http://artex.local/api/auth/login", nil)
 		if https {
+			// A loopback peer represents the local reverse proxy that
+			// terminates TLS, i.e. an explicitly trusted forwarder.
+			r.RemoteAddr = "127.0.0.1:50000"
 			r.Header.Set("X-Forwarded-Proto", "https")
 		}
 		setAuthCookies(rec, r, "jwt")
@@ -76,6 +79,21 @@ func TestAuthCookies(t *testing.T) {
 		t.Fatal("plain http must not set Secure")
 	}
 	if token, _ := cookies(true); token == nil || !token.Secure {
-		t.Fatal("https (or forwarded proto) must set Secure")
+		t.Fatal("direct TLS must set Secure on the session cookie")
+	}
+}
+
+// TestRequestIsHTTPSIgnoresForgedForwardedProto pins that the Secure flag is
+// derived from the real connection, or from an explicitly trusted loopback
+// proxy - never from a header any remote peer can set.
+func TestRequestIsHTTPSIgnoresForgedForwardedProto(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "http://artex.local/api/auth/login", nil)
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if requestIsHTTPS(r) {
+		t.Fatal("a forged X-Forwarded-Proto from a non-proxy peer must not enable Secure")
+	}
+	r.RemoteAddr = "127.0.0.1:50000"
+	if !requestIsHTTPS(r) {
+		t.Fatal("a loopback proxy's X-Forwarded-Proto must enable Secure")
 	}
 }

@@ -18,13 +18,14 @@ func TestExtractTokenMethodScope_v863(t *testing.T) {
 	}{
 		{"post bearer", http.MethodPost, "Bearer " + tok, "", "", "", "", tok},
 		{"post cookie same-origin", http.MethodPost, "", tok, "", "http://artex.local", "", tok},
-		{"post cookie no origin", http.MethodPost, "", tok, "", "", "", tok},
+		// Fail-closed: a cookie with no browser evidence is not a credential.
+		{"post cookie no origin", http.MethodPost, "", tok, "", "", "", ""},
 		{"post cookie cross-origin", http.MethodPost, "", tok, "", "http://evil.example", "", ""},
 		{"post cookie cross-site metadata", http.MethodPost, "", tok, "", "", "cross-site", ""},
 		{"post query", http.MethodPost, "", "", tok, "", "", ""},
-		{"patch cookie", http.MethodPatch, "", tok, "", "", "", tok},
+		{"patch cookie", http.MethodPatch, "", tok, "", "", "", ""},
 		{"delete query", http.MethodDelete, "", "", tok, "", "", ""},
-		{"put cookie", http.MethodPut, "", tok, "", "", "", tok},
+		{"put cookie", http.MethodPut, "", tok, "", "", "", ""},
 		{"get cookie", http.MethodGet, "", tok, "", "", "", tok},
 		{"get query", http.MethodGet, "", "", tok, "", "", tok},
 		{"head query", http.MethodHead, "", "", tok, "", "", tok},

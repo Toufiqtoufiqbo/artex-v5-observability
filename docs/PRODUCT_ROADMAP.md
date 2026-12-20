@@ -28,19 +28,27 @@ which is table stakes in this market.
 ## Level 1 - shippable self-hosted release (weeks)
 
 - [x] Merge the open feature PRs; keep `main` green (`go build`, `go vet`).
-- [x] Close reachable dependency vulnerabilities (`govulncheck`: 0).
+- [x] Close reachable dependency vulnerabilities. NOTE: the earlier
+      `govulncheck: 0` claim was FALSE when made — the CI run on `main` failed
+      with 6 reachable **standard-library** CVEs (net/http, mime/multipart;
+      GO-2026-7049/7039/7037/6859/7051/7052, `go1.26.3`, fixed in `go1.26.12`).
+      Resolved by raising the toolchain; verified locally on Go 1.26.12.
 - [x] Fail-closed scope documented correctly in `README.md`/`QUICKSTART.md`.
 - [x] `Dockerfile`: non-root user, pinned Playwright toolchain, Node 22.
 - [x] `docker-compose.yml` builds this repository instead of an upstream image.
-- [ ] Tag `v0.1.0` and verify the `release` workflow end to end (binaries,
-      `SHA256SUMS`, GitHub Release, Docker push once registry secrets exist).
+- [x] Tag `v0.1.0` and verify the `release` workflow: 5 platform zips published,
+      all 5 `SHA256SUMS` re-verified against the downloaded assets, GitHub
+      Release created. (Docker Hub push stays disabled until registry
+      credentials are configured; the job now skips instead of failing.)
 - [x] Web session hardening: the JWT lives in an `HttpOnly` cookie
       (`SameSite=Lax`, marker cookie for client routing), no `?token=` on SSE
       URLs, no token in `localStorage`.
-- [ ] `errcheck` policy: ignore `Close`/`Rollback` noise, gate the rest in CI.
-- [ ] Remove dead code reported by `staticcheck` (`U1000`).
-- [ ] Upgrade guide: how an upstream ARTEX deployment (or an older tag of this
-      fork) moves to a new release, including database migrations.
+- [x] `errcheck` policy: ignore `Close`/`Rollback` noise, gate the rest in CI
+      (`.github/workflows/quality.yml`).
+- [x] Remove dead code reported by `staticcheck` (`U1000`).
+- [x] Upgrade guide: `docs/UPGRADE.md` (binary / Docker / rollback, incl. DB).
+- [ ] Compose smoke test on a clean runner: `.github/workflows/compose-smoke.yml`
+      added here; not yet observed green in CI.
 
 ## Level 2 - multi-user product (months)
 

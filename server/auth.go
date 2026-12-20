@@ -177,23 +177,192 @@ const (
 )
 
 // cookieUseAllowed reports whether an unsafe (state-changing) request may
-// authenticate from the ambient cookie. SameSite=Lax already stops browsers
-// from attaching it to cross-site POSTs; this rejects anything that still
-// declares itself cross-site and pins a present Origin to this host.
+// authenticate from the ambient session cookie. It fails closed:
+//
+//   - No Origin and no Fetch Metadata (a non-browser client, e.g. curl) → denied.
+//     Such clients must authenticate with Authorization: Bearer instead.
+//   - Sec-Fetch-Site present → it is authoritative: only "same-origin" passes.
+//     "same-site" (another port/scheme on the same site), "cross-site", "none"
+//     (user-initiated navigation) and any unexpected value are denied, because
+//     they are exactly how a browser's cookie can be driven from a page that is
+//     not this API.
+//   - Origin present without Fetch Metadata → the origin must match this
+//     request exactly on scheme, host and port, or be on the explicit operator
+//     allowlist.
+//   - Both present → they must not contradict each other.
+//
+// SameSite=Lax is defence in depth; this policy is the authoritative gate.
 func cookieUseAllowed(r *http.Request) bool {
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+
+	if fetchSite != "" {
+		switch fetchSite {
+		case "same-origin":
+			// Consistent Origin, when sent alongside, must still match.
+			if origin != "" {
+				return originAllowed(origin, r)
+			}
+			return true
+		default:
+			// same-site / cross-site / none / unknown → deny.
+			return false
+		}
+	}
+	if origin == "" {
+		// No browser evidence at all: never spend ambient credentials on it.
 		return false
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		return originAllowedForHost(origin, r.Host)
-	}
-	return true
+	return originAllowed(origin, r)
 }
 
-// requestIsHTTPS reports whether the effective scheme is https, including
-// behind a TLS-terminating reverse proxy.
+// authOriginAllowlist is the operator-configured list of browser origins
+// permitted to use cookie authentication on state-changing requests
+// (ARTEX_AUTH_ORIGINS, comma-separated absolute origins). The default is empty:
+// the API's own origin always works, nothing else does.
+var authOriginAllowlist = parseOriginAllowlist(os.Getenv("ARTEX_AUTH_ORIGINS"))
+
+func parseOriginAllowlist(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// originAllowed reports whether origin is this request's own origin or an
+// explicitly allowlisted deployment origin. Comparison is on the full origin
+// tuple (scheme + host + port): http://localhost:3000 and
+// http://localhost:8787 are different origins, and http://x and https://x are
+// different origins.
+func originAllowed(origin string, r *http.Request) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, effectiveScheme(r)) && strings.EqualFold(u.Host, effectiveHost(r)) {
+		return true
+	}
+	canon := canonicalOrigin(u)
+	if canon == "" {
+		return false
+	}
+	for _, allowed := range authOriginAllowlist {
+		if allowed == canon {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalOrigin renders u as the comparable "<scheme>://<host>" form used by
+// the allowlist (default port omitted).
+func canonicalOrigin(u *url.URL) string {
+	if u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	host := u.Hostname()
+	if port := u.Port(); port != "" {
+		if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+			return u.Scheme + "://" + host
+		}
+		return u.Scheme + "://" + net.JoinHostPort(host, port)
+	}
+	return u.Scheme + "://" + host
+}
+
+// trustedProxyPeers lists the reverse-proxy peers whose X-Forwarded-* headers
+// may be honoured (ARTEX_TRUSTED_PROXY_PEERS, comma-separated IPs or CIDRs).
+// Loopback is the default: a reverse proxy on the same host is the standard
+// self-hosted topology, and a remote peer's headers are then never trusted.
+// Empty means "trust no peer" (fail closed for forwarded headers).
+var trustedProxyPeers = parseProxyPeers(func() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_TRUSTED_PROXY_PEERS")); v != "" {
+		return v
+	}
+	return "127.0.0.1,::1"
+}())
+
+func parseProxyPeers(raw string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		if _, ipnet, err := net.ParseCIDR(s); err == nil {
+			out = append(out, ipnet)
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return out
+}
+
+// trustedProxyPeer reports whether r's direct peer is a configured trusted
+// proxy, i.e. whether its X-Forwarded-* headers may be honoured.
+func trustedProxyPeer(r *http.Request) bool {
+	if len(trustedProxyPeers) == 0 {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, n := range trustedProxyPeers {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveHost is the origin host to compare a browser Origin against. It is
+// r.Host unless a trusted proxy supplied X-Forwarded-Host; an untrusted peer's
+// header is ignored, so origin validation cannot be redirected by an attacker
+// who can reach the port directly.
+func effectiveHost(r *http.Request) string {
+	if trustedProxyPeer(r) {
+		if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" {
+			return fh
+		}
+	}
+	return strings.TrimSpace(r.Host)
+}
+
+// effectiveScheme is the request's scheme. X-Forwarded-Proto is honoured only
+// from a trusted proxy; direct (or untrusted) plain-HTTP requests stay http so
+// a forged header cannot upgrade a request to "https" for policy purposes.
+func effectiveScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if trustedProxyPeer(r) {
+		if p := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); p == "https" {
+			return "https"
+		}
+	}
+	return "http"
+}
+
+// requestIsHTTPS reports whether the session cookie should carry Secure. It
+// uses the same trusted-proxy rule as origin validation, so a client cannot
+// make us set Secure locally, and a TLS-terminating proxy still works when
+// configured in ARTEX_TRUSTED_PROXY_PEERS.
 func requestIsHTTPS(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	return r.TLS != nil || (trustedProxyPeer(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
 }
 
 // setAuthCookies stores the session as HttpOnly + SameSite=Lax (plus the
@@ -221,6 +390,11 @@ func clearAuthCookies(w http.ResponseWriter) {
 // authLogout clears the session cookies. It is exempt from the JWT check (an
 // expired session must still be able to log out cleanly).
 func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	// Logout CSRF: a third party must not be able to force a logged-out state.
+	// Bearer callers pass through (no ambient credential to abuse).
+	if !requireBrowserOrigin(w, r) {
+		return
+	}
 	clearAuthCookies(w)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -269,7 +443,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	// This route is unauthenticated by design (first-run setup). Without a
 	// same-origin/JSON check a malicious page could win the race and set the
 	// admin password before the operator does (login CSRF / pre-hijack).
-	if !requireSameOriginJSON(w, r) {
+	if !requireBrowserOrigin(w, r) {
 		return
 	}
 	pg := s.pg(w)
@@ -319,13 +493,18 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAuthCookies(w, r, tok)
-	writeJSON(w, 200, map[string]any{"token": tok})
+	// The token is delivered only as an HttpOnly cookie: it must never appear
+	// in a browser-readable body (see Phase 1 of the security closure).
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // POST /api/auth/change-password — changes the admin password. Requires a valid
 // token (this route is under /api/auth/* which requireAuth exempts, so the token
 // is validated here) AND the current password.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserOrigin(w, r) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -375,8 +554,14 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// POST /api/auth/login — validates username/password and returns a JWT.
+// POST /api/auth/login — validates username/password and sets the session
+// cookies. Login CSRF is a real attack (an attacker forcing the victim's
+// browser to log in as the attacker to capture subsequent actions), so this
+// route carries the same browser-origin gate as the rest of the auth surface.
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserOrigin(w, r) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -421,17 +606,31 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAuthCookies(w, r, tok)
-	writeJSON(w, 200, map[string]any{"token": tok})
+	// Browser response carries no token: the session is the HttpOnly cookie.
+	// (Non-browser clients must authenticate with Bearer; there is deliberately
+	// no second endpoint that hands out tokens over JSON.)
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// ---------- unauthenticated-route hardening ----------
+// ---------- unauthenticated / state-changing route hardening ----------
 
-// requireSameOriginJSON defends unauthenticated state-changing endpoints from
-// browser CSRF. HTML forms can only send urlencoded/multipart/text-plain bodies,
-// so requiring JSON blocks them outright; Origin and Sec-Fetch-Site catch the
-// fetch()-based variant. Non-browser clients that send no Content-Type stay
-// supported. Loopback origins are tolerated for local dev (different port).
-func requireSameOriginJSON(w http.ResponseWriter, r *http.Request) bool {
+// requireBrowserOrigin is the CSRF gate for state-changing routes that cannot
+// rely on the JWT middleware: /api/auth/init, /api/auth/login and
+// /api/auth/logout. Being exempt from the JWT check does not exempt a route
+// from origin protection — login CSRF and logout CSRF are real attacks.
+//
+// The policy is identical to cookieUseAllowed: fetch metadata is authoritative
+// when present (only "same-origin" passes), otherwise an Origin header must
+// match this API exactly on scheme+host+port, or be on the explicit
+// ARTEX_AUTH_ORIGINS allowlist. Missing evidence fails closed. Requests that
+// authenticate with Authorization: Bearer are not subject to this check,
+// because a bearer credential cannot be attached ambiently by a browser.
+//
+// It also enforces a JSON content type when one is sent: an HTML form can only
+// produce urlencoded/multipart/text-plain bodies, so this blocks the classic
+// form-POST variant outright. Non-browser clients that send no Content-Type
+// (and no Origin/forged metadata) are rejected too — they must use Bearer.
+func requireBrowserOrigin(w http.ResponseWriter, r *http.Request) bool {
 	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
 		mt := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
 		if mt != "application/json" {
@@ -439,32 +638,16 @@ func requireSameOriginJSON(w http.ResponseWriter, r *http.Request) bool {
 			return false
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+	// Bearer-authenticated callers are not browser requests: skip the browser
+	// evidence requirement for them.
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		return true
+	}
+	if !cookieUseAllowed(r) {
 		writeErr(w, 403, "跨站请求被拒绝")
 		return false
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if !originAllowedForHost(origin, r.Host) {
-			writeErr(w, 403, "跨站请求被拒绝")
-			return false
-		}
-	}
 	return true
-}
-
-func originAllowedForHost(origin, reqHost string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	if strings.EqualFold(u.Host, reqHost) {
-		return true
-	}
-	switch strings.ToLower(u.Hostname()) {
-	case "127.0.0.1", "localhost", "::1":
-		return true
-	}
-	return false
 }
 
 const (

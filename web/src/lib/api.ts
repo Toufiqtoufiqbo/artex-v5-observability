@@ -236,8 +236,10 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
-  login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
-  initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
+  // The session is an HttpOnly cookie set by the backend: no token is (or may
+  // be) returned in the response body.
+  login: (username: string, password: string) => post<{ ok: boolean }>("/auth/login", { username, password }),
+  initPassword: (password: string) => post<{ ok: boolean }>("/auth/init", { password }),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
   logout: () => post<{ ok: boolean }>("/auth/logout"),

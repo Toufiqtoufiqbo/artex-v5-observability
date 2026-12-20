@@ -1,6 +1,10 @@
 module github.com/Autumn-27/artex
 
-go 1.26.3
+// Go 1.26.12 is the minimum toolchain: it is the first release that patches
+// GO-2026-7049/7039/7037/6859/7051/7052 in net/http and mime/multipart, all of
+// which this codebase calls (HTTP client + server, multipart uploads).
+// Pinned via `go-version-file` in CI and enforced by the govulncheck gate.
+go 1.26.12
 
 require (
 	github.com/Autumn-27/norma v0.4.3
