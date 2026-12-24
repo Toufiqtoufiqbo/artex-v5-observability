@@ -69,10 +69,15 @@ which is table stakes in this market.
 
 ## Level 2 - multi-user product (months)
 
-The current platform has a **single admin account** (`server/auth.go` accepts the
-fixed user `ARTEX` with one password) - the largest product gap.
-
-- [ ] Users table + roles (admin / operator / viewer) + per-user sessions.
+- [x] Users table + roles (admin / operator / viewer) + per-user sessions.
+      `users` table + `db/users.go`; the legacy single-admin password is migrated
+      into an admin row (`ARTEX`) on first start. JWT carries username + role and
+      the account row is authoritative while any account exists (disabled/deleted
+      users lose access on the next request, role changes apply immediately).
+      `/api/auth/me`; admin-only `/api/users` CRUD + password reset; role policy
+      enforced in `requireAuth` (viewer read-only, operator cannot manage users,
+      admin everything). Login page takes any username. Migration, lifecycle and
+      role-enforcement tests added.
 - [ ] Per-user task isolation and an audit trail for every state-changing
       action (who ran what against which target).
 - [ ] Central LLM key management with a documented data-retention policy per

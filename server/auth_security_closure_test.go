@@ -58,8 +58,9 @@ func disposableDSN(t *testing.T) (string, bool) {
 	return dsn, false
 }
 
-// withFreshPassword installs an uninitialised password store and returns a
-// server plus a cleanup that restores the prior state.
+// withFreshPassword puts the auth store into the uninitialised state: no
+// accounts and no legacy password. The disposable test database is left empty
+// on cleanup, which is the neutral state other tests expect.
 func withFreshPassword(t *testing.T) (*Server, *pgdb.DB, func()) {
 	t.Helper()
 	dsn, skip := disposableDSN(t)
@@ -70,23 +71,20 @@ func withFreshPassword(t *testing.T) (*Server, *pgdb.DB, func()) {
 	if err != nil {
 		t.Skipf("disposable db unavailable: %v", err)
 	}
-	prev, prevOK, err := pg.GetSetting(authPassKey)
-	if err != nil {
-		t.Skipf("settings unavailable: %v", err)
+	reset := func() error {
+		if _, err := pg.Exec(`DELETE FROM users`); err != nil {
+			return err
+		}
+		_, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
+		return err
 	}
-	// The row must be GONE, not merely empty: authInit commits through
-	// InsertSettingIfAbsent, whose ON CONFLICT DO NOTHING reports inserted=false
-	// for an existing row even when its value is "". Resetting to "" would
-	// therefore make every first-run test fail with 403.
-	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey); err != nil {
-		t.Skipf("cannot reset the synthetic password store: %v", err)
+	if err := reset(); err != nil {
+		t.Skipf("cannot reset the synthetic auth store: %v", err)
 	}
 	s := newTestServer(t)
 	s.m = &Manager{pg: pg}
 	cleanup := func() {
-		if prevOK {
-			_ = pg.SetSetting(authPassKey, prev)
-		}
+		_ = reset()
 		pg.Close()
 	}
 	return s, pg, cleanup

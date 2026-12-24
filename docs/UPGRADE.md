@@ -91,6 +91,35 @@ What changed, and what it means for you:
 5. **Logout** (`POST /api/auth/logout`) expires both cookies and is included in
    the same origin protection.
 
+## Accounts and roles (Level 2, after v0.1.0)
+
+The single admin account (`ARTEX`, password in `settings['auth.password_hash']`)
+is now a row in the `users` table.
+
+- **Upgrade is automatic.** On first start after upgrading, the old password hash
+  is moved into an `ARTEX` row with role `admin` and the legacy settings key is
+  removed. The password does not change and existing sessions keep working
+  (their token's subject is `ARTEX`).
+- **Roles:**
+  - `admin` — everything, including user management (`/api/users`).
+  - `operator` — operational work; cannot manage users.
+  - `viewer` — read-only: only `GET`/`HEAD` requests are allowed.
+- **Account changes apply immediately:** the server checks the account row on
+  every request while any account exists, so disabling or deleting a user cuts
+  their session off on the next request, and a role change takes effect without
+  re-login.
+- **API:** `GET /api/auth/me` returns `{username, role, display_name}`.
+  `GET/POST /api/users`, `PATCH/DELETE /api/users/{id}`,
+  `POST /api/users/{id}/set-password` are admin-only. An admin cannot disable or
+  delete their own account, and the last active admin cannot be demoted,
+  disabled or deleted.
+- **First run:** `POST /api/auth/init` now creates the first admin in `users`
+  (optional `username`, default `ARTEX`) instead of writing the legacy setting.
+  `GET /api/auth/status` reports `initialized` from the `users` table.
+- **If you run with `ARTEX_DB_SKIP_MIGRATION=1`** the startup seed (including
+  the legacy→users migration) does not run; either set the accounts up before
+  enabling that flag or run without it once after upgrading.
+
 ## Rollback
 
 - Binary only: stop, restore `artex.old` (or the previous image tag), start.

@@ -301,6 +301,10 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
+	// Level 2: move the single-admin password into the first users row once.
+	if err := d.migrateLegacyAdmin(); err != nil {
+		return fmt.Errorf("migrate legacy admin: %w", err)
+	}
 	return nil
 }
 

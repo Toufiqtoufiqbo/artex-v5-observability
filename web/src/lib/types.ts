@@ -1610,3 +1610,18 @@ export interface InterceptExecution {
   seq: number;
   items: Activity[];
 }
+
+// Level 2 accounts. admin manages users; operator runs assessments; viewer is read-only.
+export type UserRole = "admin" | "operator" | "viewer";
+
+export interface UserAccount {
+  id: number;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  disabled: boolean;
+  created_at: string;
+  updated_at?: string;
+  last_login_at?: string;
+}
+

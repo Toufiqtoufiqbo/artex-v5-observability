@@ -39,7 +39,23 @@ func openCapturingTraffic(t *testing.T) *Traffic {
 		_ = tf.Close()
 	})
 	go func() { _ = tf.Start() }()
+	waitProxyReady(t, tf)
 	return tf
+}
+
+// waitProxyReady blocks until the recording proxy is accepting connections.
+// Start() runs in a goroutine (go-mitmproxy's Start blocks until shutdown), so
+// a request issued immediately can otherwise race the listener and fail with
+// "Service Unavailable" on a slow runner.
+func waitProxyReady(t *testing.T, tf *Traffic) {
+	t.Helper()
+	u, err := url.Parse(tf.ProxyAddr())
+	if err != nil || u.Host == "" {
+		t.Fatalf("proxy address not usable: %q (%v)", tf.ProxyAddr(), err)
+	}
+	if err := waitForListener(t, u.Host, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func taskCtx(taskID int64) context.Context {
@@ -198,6 +214,7 @@ func TestCaptureHttpsConnectAttributionAndRestart(t *testing.T) {
 		}
 	})
 	go func() { _ = tf.Start() }()
+	waitProxyReady(t, tf)
 	// Listen on all interfaces and reach it as "localhost": the MITM certificate
 	// names DNS hosts, not IP literals, and localhost may resolve to ::1.
 	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
