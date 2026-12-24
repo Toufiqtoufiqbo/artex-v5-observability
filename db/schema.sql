@@ -398,6 +398,20 @@ DROP TRIGGER IF EXISTS trg_users_upd ON users;
 CREATE TRIGGER trg_users_upd BEFORE UPDATE ON users
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+-- Level 2: append-only audit trail of state-changing API actions (who did what).
+-- Rows are written by the server (server/audit.go); there is no updated_at.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        BIGSERIAL PRIMARY KEY,
+    ts        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor     TEXT NOT NULL DEFAULT '',
+    role      TEXT NOT NULL DEFAULT '',
+    method    TEXT NOT NULL,
+    path      TEXT NOT NULL,
+    status    INTEGER NOT NULL,
+    remote_ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(lower(actor), id DESC);
+
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,

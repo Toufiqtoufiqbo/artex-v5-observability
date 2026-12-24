@@ -72,6 +72,9 @@ func withFreshPassword(t *testing.T) (*Server, *pgdb.DB, func()) {
 		t.Skipf("disposable db unavailable: %v", err)
 	}
 	reset := func() error {
+		if _, err := pg.Exec(`DELETE FROM audit_log`); err != nil {
+			return err
+		}
 		if _, err := pg.Exec(`DELETE FROM users`); err != nil {
 			return err
 		}

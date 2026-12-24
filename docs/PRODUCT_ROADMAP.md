@@ -78,8 +78,17 @@ which is table stakes in this market.
       enforced in `requireAuth` (viewer read-only, operator cannot manage users,
       admin everything). Login page takes any username. Migration, lifecycle and
       role-enforcement tests added.
-- [ ] Per-user task isolation and an audit trail for every state-changing
-      action (who ran what against which target).
+- [x] Audit trail for every state-changing action (who ran what against which
+      target). `audit_log` table (append-only) + middleware in `server/audit.go`
+      records every authenticated `POST/PUT/PATCH/DELETE` (actor, role, method,
+      path, status, client IP) and sign-in / logout / password-change events;
+      rejected 401/403 attempts with a valid signed token are recorded too.
+      Bodies, headers, query strings and secrets are never stored. Admin-only
+      `GET /api/audit` with filters + cursor pagination, admin UI at
+      `/system/audit`. Audit writes are best effort and never fail the request;
+      no retention/pruning policy yet.
+- [ ] Per-user task isolation (task ownership: admin sees all, operator/viewer
+      see their own tasks; ownership transfer before deleting a user).
 - [ ] Central LLM key management with a documented data-retention policy per
       provider.
 - [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and

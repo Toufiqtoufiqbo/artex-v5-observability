@@ -787,6 +787,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
 	mux.HandleFunc("GET /api/auth/me", s.authMe)
 
+	// Audit trail (admin-only; enforced by roleAllows on /api/audit and
+	// re-checked in the handler).
+	mux.HandleFunc("GET /api/audit", s.listAudit)
+
 	// Users (admin-only; enforced by roleAllows on the /api/users prefix and
 	// re-checked in each handler).
 	mux.HandleFunc("GET /api/users", s.listUsers)
@@ -1091,7 +1095,7 @@ func (s *Server) Handler() http.Handler {
 	// own (larger) limit for file uploads. Per-handler `decode()` calls already
 	// did this — this middleware covers the handlers that were missed, so a
 	// single multi-gigabyte JSON body can no longer OOM the process.
-	api := cors(s.requireAuth(limitBodyRoutes(mux)))
+	api := cors(s.requireAuth(s.auditMiddleware(limitBodyRoutes(mux))))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
