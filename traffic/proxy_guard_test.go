@@ -46,9 +46,9 @@ func openRecordingProxy(t *testing.T, allowTarget string) *Traffic {
 		tr.SetEgressAllowlist(nil, false)
 	}
 	go func() { _ = tr.Start() }()
-	// Give mproxy's listener a moment to come up; the gate is already listening,
-	// so a failure shows up as 503 rather than a connection error.
-	time.Sleep(200 * time.Millisecond)
+	// Wait for mproxy's listener instead of sleeping a fixed amount: a fixed
+	// sleep races a slow runner and shows up as 503 / connection reset.
+	waitProxyReady(t, tr)
 	t.Cleanup(func() { _ = tr.Close() })
 	return tr
 }
