@@ -14,6 +14,7 @@ export interface Task {
   description: string;
   goal: string;
   status: TaskStatus;
+  owner_username?: string; // owning account (Level 2 task isolation)
   created_at: string;
   created_unix?: number; // created_at as unix seconds (run-duration calc)
   completed_at?: string; // RFC3339 finish time (done/failed); "" if unfinished

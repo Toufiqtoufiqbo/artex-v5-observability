@@ -88,8 +88,21 @@ which is table stakes in this market.
       feed is unchanged) with filters + cursor pagination, admin UI at
       `/system/audit`. Audit writes are best effort and never fail the request;
       no retention/pruning policy yet.
-- [ ] Per-user task isolation (task ownership: admin sees all, operator/viewer
-      see their own tasks; ownership transfer before deleting a user).
+- [x] Per-user task ownership for the task lifecycle. `tasks.owner_username`
+      (case-insensitive; pre-existing rows are backfilled to the oldest active
+      admin by `migrateTaskOwnership`). API-created tasks are stamped with the
+      caller; orchestrator-spawned tasks inherit the parent/active task owner.
+      Admin sees every task; operator/viewer only their own (legacy unowned
+      rows are admin-only). Enforced on the task list, `/api/tasks/{id}...` and
+      `/api/task-archives/{id}...`, explicit `?task=`/`?task_id=` selectors,
+      source-task references, batch control/category/archive requests and the
+      archive list. Deleting a user who still owns tasks is refused (409);
+      admin-only `POST /api/users/{id}/transfer-tasks` moves them first (UI:
+      转移任务 dialog on /system/users).
+- [ ] Extend task ownership to data surfaces keyed by other ids or using the
+      process-wide active task (findings, LLM records, traffic, chat and
+      diagnostics defaults): currently role-gated (viewer read-only) but not
+      owner-filtered.
 - [ ] Central LLM key management with a documented data-retention policy per
       provider.
 - [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and

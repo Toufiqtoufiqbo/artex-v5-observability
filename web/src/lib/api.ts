@@ -256,6 +256,8 @@ export const api = {
     patch<UserAccount>(`/users/${id}`, patchBody),
   deleteUser: (id: number) => del<{ ok: boolean }>(`/users/${id}`),
   setUserPassword: (id: number, password: string) => post<{ ok: boolean }>(`/users/${id}/set-password`, { password }),
+  transferUserTasks: (id: number, to: string) =>
+    post<{ ok: boolean; moved: number; from: string; to: string }>(`/users/${id}/transfer-tasks`, { to }),
 
   // ---- audit trail (admin only) ----
   auditLog: (

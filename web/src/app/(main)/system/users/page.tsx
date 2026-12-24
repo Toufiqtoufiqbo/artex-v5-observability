@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { PlusIcon, Trash2Icon, KeyRound } from "lucide-react";
+import { PlusIcon, Trash2Icon, KeyRound, FolderSync } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -55,6 +55,8 @@ export default function UsersPage() {
 
   const [pwUser, setPwUser] = React.useState<UserAccount | null>(null);
   const [pwValue, setPwValue] = React.useState("");
+  const [transferUser, setTransferUser] = React.useState<UserAccount | null>(null);
+  const [transferTo, setTransferTo] = React.useState("");
   const [deleteUser, setDeleteUser] = React.useState<UserAccount | null>(null);
 
   const load = React.useCallback(async () => {
@@ -124,6 +126,26 @@ export default function UsersPage() {
       setPwValue("");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "重置失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function submitTransfer() {
+    if (!transferUser) return;
+    const to = transferTo.trim();
+    if (!to) {
+      toast.error("请输入目标用户名");
+      return;
+    }
+    setBusyId(transferUser.id);
+    try {
+      const res = await api.transferUserTasks(transferUser.id, to);
+      toast.success(`已将 ${res.moved} 个任务转移给 ${res.to}`);
+      setTransferUser(null);
+      setTransferTo("");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "转移失败");
     } finally {
       setBusyId(null);
     }
@@ -239,6 +261,10 @@ export default function UsersPage() {
                           <KeyRound className="size-4" />
                           重置密码
                         </Button>
+                        <Button variant="ghost" size="sm" onClick={() => { setTransferUser(u); setTransferTo(""); }}>
+                          <FolderSync className="size-4" />
+                          转移任务
+                        </Button>
                         <Button variant="ghost" size="sm" onClick={() => setDeleteUser(u)}>
                           <Trash2Icon className="size-4" />
                         </Button>
@@ -339,6 +365,39 @@ export default function UsersPage() {
               取消
             </Button>
             <Button onClick={() => void submitPassword()}>保存</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={transferUser !== null}
+        onOpenChange={(o) => {
+          if (!o) {
+            setTransferUser(null);
+            setTransferTo("");
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>转移任务</DialogTitle>
+            <DialogDescription>
+              将 {transferUser?.username} 名下的全部任务转移给另一个账户。删除用户前必须先转移或删除其任务。
+            </DialogDescription>
+          </DialogHeader>
+          <Input
+            value={transferTo}
+            onChange={(e) => setTransferTo(e.target.value)}
+            placeholder="目标用户名"
+            autoCapitalize="none"
+            spellCheck={false}
+            autoFocus
+          />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setTransferUser(null)}>
+              取消
+            </Button>
+            <Button onClick={() => void submitTransfer()}>转移</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

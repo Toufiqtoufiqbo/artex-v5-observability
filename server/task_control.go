@@ -262,6 +262,9 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("task_ids 数量必须为 1-%d", maxBatchControlIDs))
 		return
 	}
+	if !s.requireTaskIDsAccess(w, r, req.TaskIDs) {
+		return
+	}
 	items := make([]batchControlItem, 0, len(taskIDs))
 	for _, parsed := range taskIDs {
 		item := batchControlItem{ID: parsed.id}

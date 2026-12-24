@@ -202,6 +202,9 @@ func (s *Server) updateTasksCategoryBatch(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("task_ids 数量必须为 1-%d", db.MaxTaskCategoryBatchSize))
 		return
 	}
+	if !s.requireTaskIDsAccess(w, r, request.TaskIDs) {
+		return
+	}
 	items := make([]batchCategoryItem, 0, len(taskIDs))
 	pending := make([]string, 0, len(taskIDs))
 	for _, parsed := range taskIDs {

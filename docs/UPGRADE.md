@@ -143,6 +143,34 @@ is now a row in the `users` table.
 - No schema action is needed beyond the normal startup migration:
   `CREATE TABLE IF NOT EXISTS audit_log` runs on every start.
 
+### Task ownership (Level 2, after v0.1.0)
+
+Tasks now belong to an account (`tasks.owner_username`).
+
+- **Upgrade is automatic.** On startup `migrateTaskOwnership` assigns every
+  pre-existing task with an empty owner to the oldest active `admin` account
+  (or `ARTEX` when no account exists yet). Tasks that still have no owner are
+  visible to admins only. Nothing is deleted.
+- **Creation:** `POST /api/tasks` stamps the signed-in account as owner.
+  Orchestrator `spawn_task` children inherit the `parent_ref` task's owner (or
+  the active task's owner). Internal tasks created by benchmarks/CLI without an
+  owner are admin-only and get the oldest admin on the next restart.
+- **Visibility:** `admin` sees and manages every task. `operator` and `viewer`
+  see only tasks they own (case-insensitive). Enforced on `GET /api/tasks`,
+  project task fields (`owner_username`), every `/api/tasks/{id}...` and
+  `/api/task-archives/{id}...` route, explicit `?task=<id>` / `?task_id=<id>`
+  selectors, `source_task_ids` references, the batch control / category /
+  archive endpoints, and the `/api/task-archives` list. A foreign task answers
+  `403` (audited); a missing task still answers `404`.
+- **Deleting an account that still owns tasks is refused** with `409` and the
+  task count. Transfer them first with the admin-only
+  `POST /api/users/{id}/transfer-tasks` body `{"to": "<username>"}` (or the
+  转移任务 button on `/system/users`), then delete the account.
+- **Known limit:** read surfaces that are keyed by another id or default to the
+  shared active task (findings, LLM records, traffic, chat and diagnostics
+  defaults) remain role-gated (viewer read-only) but are not owner-filtered
+  yet; pass `?task=<your task id>` or use an admin account for those views.
+
 ## Rollback
 
 - Binary only: stop, restore `artex.old` (or the previous image tag), start.
