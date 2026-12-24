@@ -84,7 +84,8 @@ which is table stakes in this market.
       path, status, client IP) and sign-in / logout / password-change events;
       rejected 401/403 attempts with a valid signed token are recorded too.
       Bodies, headers, query strings and secrets are never stored. Admin-only
-      `GET /api/audit` with filters + cursor pagination, admin UI at
+      `GET /api/audit-log` (the pre-existing `GET /api/audit` agent tool-call
+      feed is unchanged) with filters + cursor pagination, admin UI at
       `/system/audit`. Audit writes are best effort and never fail the request;
       no retention/pruning policy yet.
 - [ ] Per-user task isolation (task ownership: admin sees all, operator/viewer

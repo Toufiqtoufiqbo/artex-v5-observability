@@ -11,6 +11,21 @@ import (
 	pgdb "github.com/Autumn-27/artex/db"
 )
 
+// TestHandlerRoutesRegisterWithoutConflict builds the full route table. The
+// mux panics on a duplicate method+pattern registration (which would also crash
+// the binary at startup), so this guards against adding a route that clobbers
+// an existing one - e.g. GET /api/audit is the pre-existing agent tool-call feed.
+func TestHandlerRoutesRegisterWithoutConflict(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Handler() panicked while registering routes: %v", r)
+		}
+	}()
+	if h := newTestServer(t).Handler(); h == nil {
+		t.Fatal("Handler() returned nil")
+	}
+}
+
 // TestAuditTrailRecordsMutationsAndDenials checks the middleware end to end:
 // authenticated mutations are recorded with their actor/role/outcome, denied
 // mutations are recorded by requireAuth, and reads plus unauthenticated
@@ -154,7 +169,7 @@ func TestAuditListEndpoint(t *testing.T) {
 
 	get := func(ctxRole, query string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, "http://artex.local/api/audit"+query, nil)
+		r := httptest.NewRequest(http.MethodGet, "http://artex.local/api/audit-log"+query, nil)
 		switch ctxRole {
 		case pgdb.RoleAdmin:
 			r = withAdminCtx(r, "root")

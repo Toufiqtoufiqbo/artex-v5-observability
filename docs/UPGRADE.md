@@ -130,10 +130,12 @@ is now a row in the `users` table.
 - Requests denied with a validly signed token (401 disabled/deleted account,
   403 role denial) are recorded; requests with an invalid or missing token are
   not.
-- `GET /api/audit` is admin-only (`admin` role): filters `actor` (exact,
+- `GET /api/audit-log` is admin-only (`admin` role): filters `actor` (exact,
   case-insensitive), `method`, `path` (prefix), `status`, `since`/`until`
   (RFC3339); cursor pagination with `limit` (1-200, default 50) and `before_id`
   (`next_before_id` from the previous response). The admin UI is `/system/audit`.
+  The pre-existing `GET /api/audit` route (agent tool-call audit feed) is
+  unchanged.
 - Auditing is best effort: if the insert fails the error is logged and the
   request is not failed (the row is missing, the action still happened). There
   is no retention/pruning policy yet - prune `audit_log` with your own

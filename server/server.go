@@ -787,9 +787,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
 	mux.HandleFunc("GET /api/auth/me", s.authMe)
 
-	// Audit trail (admin-only; enforced by roleAllows on /api/audit and
-	// re-checked in the handler).
-	mux.HandleFunc("GET /api/audit", s.listAudit)
+	// Audit trail (admin-only; enforced by roleAllows on /api/audit-log and
+	// re-checked in the handler). Note: GET /api/audit is the existing agent
+	// tool-call audit feed and is intentionally a different route.
+	mux.HandleFunc("GET /api/audit-log", s.listAudit)
 
 	// Users (admin-only; enforced by roleAllows on the /api/users prefix and
 	// re-checked in each handler).

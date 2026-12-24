@@ -266,7 +266,7 @@ export const api = {
       if (v !== undefined && v !== "") p.set(k, String(v));
     }
     const qs = p.toString();
-    return get<{ entries: AuditLogEntry[]; next_before_id?: number }>(`/audit${qs ? `?${qs}` : ""}`).then((r) => ({
+    return get<{ entries: AuditLogEntry[]; next_before_id?: number }>(`/audit-log${qs ? `?${qs}` : ""}`).then((r) => ({
       entries: arr(r.entries),
       next_before_id: r.next_before_id ?? 0,
     }));

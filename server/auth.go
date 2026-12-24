@@ -229,10 +229,10 @@ func roleAllows(role, method, path string) bool {
 }
 
 // isAdminOnlyPath reports whether path belongs to an admin-only surface:
-// user management (/api/users ...) and the audit trail (/api/audit ...).
+// user management (/api/users ...) and the audit trail (/api/audit-log ...).
 func isAdminOnlyPath(path string) bool {
 	return path == "/api/users" || strings.HasPrefix(path, "/api/users/") ||
-		path == "/api/audit" || strings.HasPrefix(path, "/api/audit/")
+		path == "/api/audit-log" || strings.HasPrefix(path, "/api/audit-log/")
 }
 
 // extractToken reads the JWT from Authorization: Bearer (API clients), from the

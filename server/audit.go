@@ -128,7 +128,7 @@ func (s *Server) writeAudit(r *http.Request, actor, role string, status int) {
 	}
 }
 
-// GET /api/audit — admin-only audit trail, newest first, cursor paginated.
+// GET /api/audit-log — admin-only audit trail, newest first, cursor paginated.
 //
 // Query parameters: actor (exact, case-insensitive), method, path (prefix),
 // status, since / until (RFC3339), before_id (cursor from next_before_id),
