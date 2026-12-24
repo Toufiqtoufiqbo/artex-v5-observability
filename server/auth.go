@@ -520,21 +520,16 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			}
 		}
 		if s.m != nil && s.m.pg != nil {
-			n, err := s.m.pg.CountUsers()
+			u, err := resolveAuthAccount(s.m.pg, username)
+			if errors.Is(err, errAccountBlocked) {
+				writeErr(w, 401, "用户不存在或已停用")
+				return
+			}
 			if err != nil {
 				writeErr(w, 503, errDataSourceUnavailable)
 				return
 			}
-			if n > 0 {
-				u, err := s.m.pg.GetUserByUsername(username)
-				if err != nil {
-					writeErr(w, 503, errDataSourceUnavailable)
-					return
-				}
-				if u == nil || u.Disabled {
-					writeErr(w, 401, "用户不存在或已停用")
-					return
-				}
+			if u != nil {
 				username, role = u.Username, u.Role
 			}
 		}
@@ -544,6 +539,41 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r.WithContext(withAuthUser(r.Context(), authUser{Username: username, Role: role})))
 	})
+}
+
+// errAccountBlocked means accounts exist and this principal's row is missing or
+// disabled; the caller must answer 401.
+var errAccountBlocked = errors.New("account missing or disabled")
+
+// resolveAuthAccount resolves the token's username against the users table.
+//
+//   - Accounts exist and the row is enabled → return that row (authoritative
+//     role/display name).
+//   - Accounts exist and the row is missing or disabled → errAccountBlocked.
+//   - No accounts exist at all → (nil, nil), so callers fall back to the token's
+//     own claims (legacy tokens, and tests whose database has no auth rows).
+//
+// It looks the row up first and only counts when that lookup misses, so the
+// common authenticated request costs one query instead of two.
+func resolveAuthAccount(pg *db.DB, username string) (*db.User, error) {
+	u, err := pg.GetUserByUsername(username)
+	if err != nil {
+		return nil, err
+	}
+	if u != nil {
+		if u.Disabled {
+			return nil, errAccountBlocked
+		}
+		return u, nil
+	}
+	n, err := pg.CountUsers()
+	if err != nil {
+		return nil, err
+	}
+	if n > 0 {
+		return nil, errAccountBlocked
+	}
+	return nil, nil
 }
 
 // GET /api/auth/status — reports whether the admin password has been initialised.
@@ -716,12 +746,16 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 	role := strings.TrimSpace(claims.Role)
 	display := ""
 	if s.m != nil && s.m.pg != nil {
-		u, err := s.m.pg.GetUserByUsername(username)
+		u, err := resolveAuthAccount(s.m.pg, username)
+		if errors.Is(err, errAccountBlocked) {
+			writeErr(w, 401, "用户不存在或已停用")
+			return
+		}
 		if err != nil {
 			writeErr(w, 503, errDataSourceUnavailable)
 			return
 		}
-		if u != nil && !u.Disabled {
+		if u != nil {
 			username, role, display = u.Username, u.Role, u.DisplayName
 		}
 	}

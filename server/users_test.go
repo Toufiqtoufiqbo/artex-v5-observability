@@ -371,3 +371,45 @@ func TestLoginByUsernameAndAuthMe(t *testing.T) {
 		t.Fatalf("anonymous authMe: %d", me2.Code)
 	}
 }
+
+// /api/auth/me must agree with requireAuth: once accounts exist, a disabled or
+// deleted account is rejected even though its token is still validly signed.
+func TestAuthMeRejectsDisabledOrDeletedAccount(t *testing.T) {
+	s, pg := withUsersDB(t)
+	if _, err := pg.CreateFirstAdmin("root", "Root", bcryptOrFatal(t, "rootpass123")); err != nil {
+		t.Fatal(err)
+	}
+	bob, err := pg.CreateUser("bob", "Bob", bcryptOrFatal(t, "bobpass123"), pgdb.RoleViewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := signJWTFor(s.jwtKey, "bob", pgdb.RoleViewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := func() int {
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "http://artex.local/api/auth/me", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		http.HandlerFunc(s.authMe).ServeHTTP(rec, r)
+		return rec.Code
+	}
+	if got := me(); got != http.StatusOK {
+		t.Fatalf("active account authMe: %d", got)
+	}
+	if _, err := pg.UpdateUser(bob.ID, pgdb.UserPatch{Disabled: boolPtr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := me(); got != http.StatusUnauthorized {
+		t.Fatalf("disabled account authMe: %d, want 401", got)
+	}
+	if _, err := pg.UpdateUser(bob.ID, pgdb.UserPatch{Disabled: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.DeleteUser(bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := me(); got != http.StatusUnauthorized {
+		t.Fatalf("deleted account authMe: %d, want 401", got)
+	}
+}
