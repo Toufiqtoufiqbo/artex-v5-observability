@@ -102,6 +102,7 @@ import type {
   TrafficResp,
   UpdateCheck,
   UsageStats,
+  AuditLogEntry,
   UserAccount,
   UserRole,
   WorkspaceFile,
@@ -255,6 +256,21 @@ export const api = {
     patch<UserAccount>(`/users/${id}`, patchBody),
   deleteUser: (id: number) => del<{ ok: boolean }>(`/users/${id}`),
   setUserPassword: (id: number, password: string) => post<{ ok: boolean }>(`/users/${id}/set-password`, { password }),
+
+  // ---- audit trail (admin only) ----
+  auditLog: (
+    q: { actor?: string; method?: string; path?: string; status?: string; before_id?: number; limit?: number } = {},
+  ) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(q)) {
+      if (v !== undefined && v !== "") p.set(k, String(v));
+    }
+    const qs = p.toString();
+    return get<{ entries: AuditLogEntry[]; next_before_id?: number }>(`/audit-log${qs ? `?${qs}` : ""}`).then((r) => ({
+      entries: arr(r.entries),
+      next_before_id: r.next_before_id ?? 0,
+    }));
+  },
 
   // ---- tasks ----
   tasks: () =>

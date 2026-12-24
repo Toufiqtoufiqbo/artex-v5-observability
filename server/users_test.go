@@ -26,6 +26,7 @@ func withUsersDB(t *testing.T) (*Server, *pgdb.DB) {
 		t.Skipf("disposable db unavailable: %v", err)
 	}
 	reset := func() {
+		_, _ = pg.Exec(`DELETE FROM audit_log`)
 		_, _ = pg.Exec(`DELETE FROM users`)
 		_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
 	}
@@ -55,15 +56,20 @@ func TestRolePolicyUnit(t *testing.T) {
 	}{
 		{pgdb.RoleAdmin, http.MethodPost, "/api/users", true},
 		{pgdb.RoleAdmin, http.MethodDelete, "/api/tasks/1", true},
+		{pgdb.RoleAdmin, http.MethodGet, "/api/audit-log", true},
 		{pgdb.RoleOperator, http.MethodPost, "/api/tasks", true},
 		{pgdb.RoleOperator, http.MethodGet, "/api/users", false},
 		{pgdb.RoleOperator, http.MethodPost, "/api/users", false},
 		{pgdb.RoleOperator, http.MethodPatch, "/api/users/1", false},
+		{pgdb.RoleOperator, http.MethodGet, "/api/audit-log", false},
+		{pgdb.RoleOperator, http.MethodDelete, "/api/audit-log/1", false},
 		{pgdb.RoleViewer, http.MethodGet, "/api/tasks", true},
 		{pgdb.RoleViewer, http.MethodHead, "/api/tasks", true},
 		{pgdb.RoleViewer, http.MethodPost, "/api/tasks", false},
 		{pgdb.RoleViewer, http.MethodDelete, "/api/tasks/1", false},
 		{pgdb.RoleViewer, http.MethodGet, "/api/users", false},
+		{pgdb.RoleViewer, http.MethodGet, "/api/audit-log", false},
+		{pgdb.RoleViewer, http.MethodGet, "/api/audit-log/1", false},
 		{"", http.MethodGet, "/api/tasks", false},
 		{"superuser", http.MethodGet, "/api/tasks", false},
 	}

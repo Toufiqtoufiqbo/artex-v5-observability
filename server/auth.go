@@ -218,9 +218,9 @@ func roleAllows(role, method, path string) bool {
 	case db.RoleAdmin:
 		return true
 	case db.RoleOperator:
-		return !isUserAdminPath(path)
+		return !isAdminOnlyPath(path)
 	case db.RoleViewer:
-		if isUserAdminPath(path) {
+		if isAdminOnlyPath(path) {
 			return false
 		}
 		return method == http.MethodGet || method == http.MethodHead
@@ -228,10 +228,11 @@ func roleAllows(role, method, path string) bool {
 	return false
 }
 
-// isUserAdminPath reports whether path belongs to the admin-only user
-// management surface (/api/users ...).
-func isUserAdminPath(path string) bool {
-	return path == "/api/users" || strings.HasPrefix(path, "/api/users/")
+// isAdminOnlyPath reports whether path belongs to an admin-only surface:
+// user management (/api/users ...) and the audit trail (/api/audit-log ...).
+func isAdminOnlyPath(path string) bool {
+	return path == "/api/users" || strings.HasPrefix(path, "/api/users/") ||
+		path == "/api/audit-log" || strings.HasPrefix(path, "/api/audit-log/")
 }
 
 // extractToken reads the JWT from Authorization: Bearer (API clients), from the
@@ -482,8 +483,15 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	if !requireBrowserOrigin(w, r) {
 		return
 	}
+	// Best effort: attribute the logout to the session that was present.
+	actor, role := "", ""
+	if claims, ok := parseJWT(extractToken(r), s.jwtKey); ok {
+		actor = strings.TrimSpace(claims.Subject)
+		role = strings.TrimSpace(claims.Role)
+	}
 	clearAuthCookies(w)
 	writeJSON(w, 200, map[string]any{"ok": true})
+	s.writeAudit(r, actor, role, http.StatusOK)
 }
 
 // requireAuth wraps h with JWT validation, resolves the principal and enforces
@@ -522,6 +530,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 		if s.m != nil && s.m.pg != nil {
 			u, err := resolveAuthAccount(s.m.pg, username)
 			if errors.Is(err, errAccountBlocked) {
+				s.writeAudit(r, username, role, http.StatusUnauthorized)
 				writeErr(w, 401, "用户不存在或已停用")
 				return
 			}
@@ -534,6 +543,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			}
 		}
 		if !roleAllows(role, r.Method, p) {
+			s.writeAudit(r, username, role, http.StatusForbidden)
 			writeErr(w, 403, "权限不足")
 			return
 		}
@@ -660,6 +670,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	// The token is delivered only as an HttpOnly cookie: it must never appear
 	// in a browser-readable body (see Phase 1 of the security closure).
 	writeJSON(w, 200, map[string]any{"ok": true})
+	s.writeAudit(r, u.Username, u.Role, http.StatusOK)
 }
 
 // POST /api/auth/change-password — changes the admin password. Requires a valid
@@ -708,6 +719,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.OldPassword)); err != nil {
+		s.writeAudit(r, u.Username, u.Role, http.StatusUnauthorized)
 		writeErr(w, 401, "当前密码错误")
 		return
 	}
@@ -724,10 +736,12 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !swapped {
+		s.writeAudit(r, u.Username, u.Role, http.StatusConflict)
 		writeErr(w, 409, "密码已被并发修改，请重新登录")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+	s.writeAudit(r, u.Username, u.Role, http.StatusOK)
 }
 
 // GET /api/auth/me — the authenticated principal. /api/auth/* is exempt from
@@ -809,15 +823,18 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		// time as a wrong password and does not confirm which accounts exist.
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
 		s.recordLoginFailure(key)
+		s.writeAudit(r, username, "", http.StatusUnauthorized)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
 	if u.Disabled {
+		s.writeAudit(r, u.Username, u.Role, http.StatusForbidden)
 		writeErr(w, 403, "账户已停用")
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
 		s.recordLoginFailure(key)
+		s.writeAudit(r, u.Username, u.Role, http.StatusUnauthorized)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
@@ -833,6 +850,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	// (Non-browser clients must authenticate with Bearer; there is deliberately
 	// no second endpoint that hands out tokens over JSON.)
 	writeJSON(w, 200, map[string]any{"ok": true})
+	s.writeAudit(r, u.Username, u.Role, http.StatusOK)
 }
 
 // ---------- unauthenticated / state-changing route hardening ----------

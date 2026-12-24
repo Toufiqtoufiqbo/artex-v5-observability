@@ -120,6 +120,29 @@ is now a row in the `users` table.
   the legacy→users migration) does not run; either set the accounts up before
   enabling that flag or run without it once after upgrading.
 
+### Audit trail (Level 2, after v0.1.0)
+
+- Every authenticated state-changing API request (`POST/PUT/PATCH/DELETE` under
+  `/api/`) and every sign-in, logout and password-change event is appended to
+  the `audit_log` table: timestamp, actor, role, method, path, outcome status and
+  client IP. Request bodies, headers, query strings, passwords and tokens are
+  never stored; `GET`/`HEAD` reads are not recorded.
+- Requests denied with a validly signed token (401 disabled/deleted account,
+  403 role denial) are recorded; requests with an invalid or missing token are
+  not.
+- `GET /api/audit-log` is admin-only (`admin` role): filters `actor` (exact,
+  case-insensitive), `method`, `path` (prefix), `status`, `since`/`until`
+  (RFC3339); cursor pagination with `limit` (1-200, default 50) and `before_id`
+  (`next_before_id` from the previous response). The admin UI is `/system/audit`.
+  The pre-existing `GET /api/audit` route (agent tool-call audit feed) is
+  unchanged.
+- Auditing is best effort: if the insert fails the error is logged and the
+  request is not failed (the row is missing, the action still happened). There
+  is no retention/pruning policy yet - prune `audit_log` with your own
+  maintenance job until the backup/retention tooling lands.
+- No schema action is needed beyond the normal startup migration:
+  `CREATE TABLE IF NOT EXISTS audit_log` runs on every start.
+
 ## Rollback
 
 - Binary only: stop, restore `artex.old` (or the previous image tag), start.

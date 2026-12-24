@@ -1625,3 +1625,16 @@ export interface UserAccount {
   last_login_at?: string;
 }
 
+
+// Level 2 audit trail row (state-changing API actions).
+export interface AuditLogEntry {
+  id: number;
+  ts: string;
+  actor: string;
+  role: string;
+  method: string;
+  path: string;
+  status: number;
+  remote_ip: string;
+}
+
