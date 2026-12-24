@@ -71,7 +71,7 @@ go run ./cmd/artex -addr :8787 -data ./data
 
 على Linux/macOS: أنشئ القاعدة والدورين يدوياً، طبّق `db/schema.sql` بدور الترحيل، وامنح دور التشغيل صلاحيات DML، ثم استخدم نفس `ARTEX_PG_DSN`.
 
-> فاحص النطاق (scope) يسمح بنطاق فارغ افتراضياً (ثغرة معروفة موثقة في [QUICKSTART.md](QUICKSTART.md) القسم 7). **حدّد نطاقاً صريحاً دائماً** قبل تشغيل أي مهمة.
+> فرض النطاق (scope) يعمل بأسلوب الفشل المغلق: المهمة بلا نطاق (أو بنطاق فارغ صراحةً) لا يمكنها إرسال أي حركة الشبكة. **حدّد نطاقاً صريحاً دائماً** قبل تشغيل أي مهمة.
 
 ## القياس
 
@@ -113,17 +113,19 @@ GET /api/diagnostics/tools
 
 يبني الواجهة ويدمجها في ملف Go ثم ينتج أرشيفات المنصات في `dist/`.
 
-## Docker (تنبيه مهم)
+## Docker
 
-ملف `docker-compose.yml` الحالي يسحب **صورة المشروع الأصلي** `autumn27/artex` وليس شيفرة هذا المستودع. لتشغيل هذا الفرع في Docker، ابنِ الملف التنفيذي في المسار الذي يتوقعه Dockerfile ثم ابنِ الصورة محلياً:
+يقوم `docker-compose.yml` ببناء وتشغيل **صورة هذا المستودع** (خدمة `artex`) مع PostgreSQL. تحتوي الصورة على ملف Linux تنفيذي مسبق البناء فقط، لذا ابنِ واحداً أولاً ثم شغّل الحزمة:
 
 ```bash
 cd web && npm run build:static && cd ..
 cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/artex ./cmd/artex
-docker build -t autumn27/artex:local .
-ARTEX_TAG=local docker compose up -d
+printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
+docker compose up -d --build
 ```
+
+افتح <http://localhost:8787>. يُنشر منفذ API على جميع الواجهات (التطبيق يرتبط بـ `:8787` داخل الحاوية عبر `ARTEX_ALLOW_NONLOOPBACK_BIND=1`) بينما يبقى وكيل حركة المرور على `127.0.0.1:8788`. يتم ربط `./data` و`./skills`؛ تعمل الحاوية كمستخدم غير جذري (uid 10001)، لذا تأكد من أن `./data` قابل للكتابة من قِبله (على Linux: `sudo chown -R 10001 data`).
 
 استخدم `GOARCH=arm64` و`dist/arm64/artex` على أجهزة ARM. لبناء إصدارات متعددة المعماريات راجع `build.sh --release`؛ ملف Dockerfile يستهلك فقط ملفاً تنفيذياً مسبق البناء تحت `dist/<arch>/`.
 

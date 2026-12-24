@@ -1,4 +1,4 @@
-package server
+﻿package server
 
 import (
 	"net/http"
@@ -7,27 +7,34 @@ import (
 	"testing"
 )
 
-func TestRequireSameOriginJSON(t *testing.T) {
+func TestRequireBrowserOriginPolicy(t *testing.T) {
 	cases := []struct {
 		name       string
 		ct, origin string
 		fetchSite  string
+		bearer     bool
 		want       int
 	}{
-		{"json no origin", "application/json", "", "", http.StatusOK},
-		{"no content-type (cli)", "", "", "", http.StatusOK},
-		{"form urlencoded", "application/x-www-form-urlencoded", "", "", http.StatusUnsupportedMediaType},
-		{"text plain fetch", "text/plain;charset=UTF-8", "", "", http.StatusUnsupportedMediaType},
-		{"cross origin", "application/json", "http://evil.example", "", http.StatusForbidden},
-		{"null origin", "application/json", "null", "", http.StatusForbidden},
-		{"sec-fetch cross-site", "application/json", "", "cross-site", http.StatusForbidden},
-		{"same origin", "application/json", "http://127.0.0.1:8787", "", http.StatusOK},
+		{"json no origin fails closed", "application/json", "", "", false, http.StatusForbidden},
+		{"no evidence at all", "", "", "", false, http.StatusForbidden},
+		{"form urlencoded", "application/x-www-form-urlencoded", "http://127.0.0.1:8787", "", false, http.StatusUnsupportedMediaType},
+	{"text plain fetch", "text/plain;charset=UTF-8", "http://127.0.0.1:8787", "", false, http.StatusUnsupportedMediaType},
+		{"cross origin", "application/json", "http://evil.example", "", false, http.StatusForbidden},
+		{"null origin", "application/json", "null", "", false, http.StatusForbidden},
+		{"sec-fetch cross-site", "application/json", "", "cross-site", false, http.StatusForbidden},
+		{"sec-fetch same-site other port", "application/json", "", "same-site", false, http.StatusForbidden},
+		{"bearer client", "", "", "", true, http.StatusOK},
+		{"same origin", "application/json", "http://127.0.0.1:8787", "", false, http.StatusOK},
+		{"sec-fetch same-origin", "application/json", "", "same-origin", false, http.StatusOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest("POST", "http://127.0.0.1:8787/api/auth/init", strings.NewReader(`{"password":"x"}`))
 			if tc.ct != "" {
 				r.Header.Set("Content-Type", tc.ct)
+			}
+			if tc.bearer {
+				r.Header.Set("Authorization", "Bearer api-client")
 			}
 			if tc.origin != "" {
 				r.Header.Set("Origin", tc.origin)
@@ -36,7 +43,7 @@ func TestRequireSameOriginJSON(t *testing.T) {
 				r.Header.Set("Sec-Fetch-Site", tc.fetchSite)
 			}
 			w := httptest.NewRecorder()
-			if got := requireSameOriginJSON(w, r); got != (tc.want == http.StatusOK) {
+			if got := requireBrowserOrigin(w, r); got != (tc.want == http.StatusOK) {
 				t.Fatalf("allowed=%v want=%v (status %d)", got, tc.want == http.StatusOK, w.Code)
 			}
 			if w.Code != 0 && w.Code != tc.want {

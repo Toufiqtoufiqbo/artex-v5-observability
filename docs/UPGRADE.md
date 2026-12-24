@@ -48,6 +48,49 @@ writable by that uid (`sudo chown -R 10001 data`).
   binary after a migration is unsupported. Restore the PostgreSQL dump and the
   data backup instead.
 
+## Authentication changes (v0.1.1 and later)
+
+The security closure changed how a browser session is obtained and protected.
+**Existing sessions keep working**: the cookie name, lifetime and signing key
+are unchanged, so an install that is already logged in does not have to log in
+again after upgrading.
+
+What changed, and what it means for you:
+
+1. **The login/init response no longer contains the JWT.** It is
+   `{"ok": true}`; the credential is the `HttpOnly` cookie the backend sets.
+   Any script that used to read `token` from the JSON body must be updated to
+   rely on the cookie (or on `Authorization: Bearer`, which still works).
+2. **`/api/auth/login` and `/api/auth/init` now require same-origin evidence.**
+   A browser sends it automatically, so the web UI is unaffected. A command
+   line client must send it explicitly:
+
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8787/api/auth/login \
+     -H 'Content-Type: application/json' \
+     -H 'Sec-Fetch-Site: same-origin' \
+     -d '{"username":"ARTEX","password":"<your password>"}'
+   ```
+
+   The header is only honoured together with the correct `Origin`/host, so a
+   forged value cannot be replayed from a cross-site page. Without it the
+   endpoint answers `403` instead of `200` — this is the intended fail-closed
+   behaviour, and it is what stops login/logout CSRF.
+3. **Headless first-run setup.** The `ARTEX_ADMIN_PASSWORD` env bootstrap was
+   already removed from this fork before this change, so `POST /api/auth/init`
+   is the only way to set the initial password. Automation must therefore add
+   the same `Sec-Fetch-Site: same-origin` header (see above). If you need
+   unattended provisioning, restoring the env bootstrap is the cleaner option;
+   it is tracked in `docs/PRODUCT_ROADMAP.md`.
+4. **Proxy deployments.** `X-Forwarded-Proto`/`X-Forwarded-Host` are honoured
+   only from peers listed in `ARTEX_TRUSTED_PROXY_PEERS` (default: `127.0.0.1,::1`,
+   i.e. a reverse proxy on the same host). If your proxy runs elsewhere, set
+   that variable to its IP/CIDR, otherwise the API will treat the request as
+   plain HTTP and reject an `https:` Origin. For a genuinely cross-origin
+   frontend, list its origin in `ARTEX_AUTH_ORIGINS`.
+5. **Logout** (`POST /api/auth/logout`) expires both cookies and is included in
+   the same origin protection.
+
 ## Rollback
 
 - Binary only: stop, restore `artex.old` (or the previous image tag), start.

@@ -6,6 +6,8 @@
 | `ARTEX_PG_DSN` | PostgreSQL DSN for app runtime (restricted role) | yes for server/benchmarks |
 | `ARTEX_DB_SKIP_MIGRATION` | `1` = skip auto schema application (use when migration already ran) | optional |
 | `ARTEX_TELEMETRY_DIR` | Enables execution telemetry and sets JSONL/events dir | optional |
+| `ARTEX_TRUSTED_PROXY_PEERS` | Reverse-proxy peers (IPs/CIDRs) whose `X-Forwarded-Proto` / `X-Forwarded-Host` are honoured for browser-origin validation. Default `127.0.0.1,::1`; empty trusts none. | optional |
+| `ARTEX_AUTH_ORIGINS` | Extra browser origins allowed to use cookie auth on state-changing API requests (comma-separated absolute origins). Default empty. | optional |
 
 ## Least privilege
 - Migration role: applies `db/schema.sql` (DDL), used only at setup.
@@ -20,6 +22,16 @@
 
 ## Diagnostics API auth
 Routes `/api/diagnostics/*` are registered on the same authenticated mux as the rest of the API (`server/server.go`). They expose aggregates/metadata only.
+
+## Session and origin policy
+- The session token is an `HttpOnly` cookie (`artex_token`, `SameSite=Lax`,
+  `Secure` on https). It is never returned in a JSON body and never held by
+  browser JavaScript; `artex_auth` is a readable non-sensitive marker only.
+- State-changing auth routes (`/api/auth/login`, `/api/auth/init`,
+  `/api/auth/change-password`, `/api/auth/logout`) fail closed: missing
+  `Origin`+`Sec-Fetch-Site` evidence, `same-site`, `cross-site`, `none`, and
+  mismatched ports/schemes are all rejected. Non-browser clients use
+  `Authorization: Bearer`. `?token=` authenticates safe methods only.
 
 ## Known gaps (do not misread metrics)
 - IX.2.1.1 finding-name fallback is now FIXED (see `GLOBAL_REAUDIT_FIXES_RESULTS.md`), but older benchmark artifacts reflect pre-fix behavior.
