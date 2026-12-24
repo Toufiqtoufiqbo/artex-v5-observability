@@ -102,6 +102,8 @@ import type {
   TrafficResp,
   UpdateCheck,
   UsageStats,
+  UserAccount,
+  UserRole,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -243,6 +245,16 @@ export const api = {
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
   logout: () => post<{ ok: boolean }>("/auth/logout"),
+
+  // ---- current principal + user management (Level 2) ----
+  me: () => get<{ username: string; role: UserRole; display_name?: string }>("/auth/me"),
+  users: () => get<{ users: UserAccount[] }>("/users").then((r) => arr(r.users)),
+  createUser: (input: { username: string; display_name?: string; password: string; role: UserRole }) =>
+    post<UserAccount>("/users", input),
+  updateUser: (id: number, patchBody: { display_name?: string; role?: UserRole; disabled?: boolean }) =>
+    patch<UserAccount>(`/users/${id}`, patchBody),
+  deleteUser: (id: number) => del<{ ok: boolean }>(`/users/${id}`),
+  setUserPassword: (id: number, password: string) => post<{ ok: boolean }>(`/users/${id}/set-password`, { password }),
 
   // ---- tasks ----
   tasks: () =>

@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -16,15 +18,19 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
 const (
 	jwtKeyFilename = "jwt.key"
-	authPassKey    = "auth.password_hash"
-	jwtTTL         = 7 * 24 * time.Hour
-	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	// authPassKey is the legacy single-admin settings key. It is no longer
+	// written; it is kept for the migration marker and for tests that reset
+	// the legacy state.
+	authPassKey = "auth.password_hash"
+	jwtTTL      = 7 * 24 * time.Hour
+	keyChars    = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -127,24 +133,105 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX.
+// authClaims is the JWT payload. Subject is the username; Role is one of
+// admin / operator / viewer. The role is resolved from the users table on each
+// request while accounts exist (see requireAuth), so this claim is only the
+// fallback for deployments and tests without an account row.
+type authClaims struct {
+	Role string `json:"role,omitempty"`
+	jwt.RegisteredClaims
+}
+
+// signJWT issues the legacy admin token (username ARTEX, role admin). Kept for
+// the many existing callers and tests; new code should use signJWTFor.
 func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	return signJWTFor(key, "ARTEX", db.RoleAdmin)
+}
+
+// signJWTFor issues a 7-day HS256 token for one named user with a role.
+func signJWTFor(key []byte, username, role string) (string, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		username = "ARTEX"
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+		Role: role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   username,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
 	}).SignedString(key)
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+// parseJWT validates the signature, algorithm and expiry and returns the claims.
+func parseJWT(tokenStr string, key []byte) (*authClaims, bool) {
+	if strings.TrimSpace(tokenStr) == "" {
+		return nil, false
+	}
+	c := &authClaims{}
+	t, err := jwt.ParseWithClaims(tokenStr, c, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	}, jwt.WithValidMethods([]string{"HS256"})) // pin HS256; reject alg confusion / none
-	return err == nil && t.Valid
+	if err != nil || !t.Valid {
+		return nil, false
+	}
+	return c, true
+}
+
+// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
+func verifyJWT(tokenStr string, key []byte) bool {
+	_, ok := parseJWT(tokenStr, key)
+	return ok
+}
+
+// authUser is the authenticated principal carried through request context.
+type authUser struct {
+	Username string
+	Role     string
+}
+
+type authUserKey struct{}
+
+func withAuthUser(ctx context.Context, u authUser) context.Context {
+	return context.WithValue(ctx, authUserKey{}, u)
+}
+
+// authUserFrom returns the authenticated user placed on the context by
+// requireAuth. ok=false means the request did not go through requireAuth.
+func authUserFrom(r *http.Request) (authUser, bool) {
+	u, ok := r.Context().Value(authUserKey{}).(authUser)
+	return u, ok
+}
+
+// roleAllows enforces the role policy on a non-exempt API path:
+//   - viewer   is read-only: only GET/HEAD.
+//   - operator may do everything except user management.
+//   - admin    may do everything.
+//
+// An unknown role is denied outright.
+func roleAllows(role, method, path string) bool {
+	switch role {
+	case db.RoleAdmin:
+		return true
+	case db.RoleOperator:
+		return !isUserAdminPath(path)
+	case db.RoleViewer:
+		if isUserAdminPath(path) {
+			return false
+		}
+		return method == http.MethodGet || method == http.MethodHead
+	}
+	return false
+}
+
+// isUserAdminPath reports whether path belongs to the admin-only user
+// management surface (/api/users ...).
+func isUserAdminPath(path string) bool {
+	return path == "/api/users" || strings.HasPrefix(path, "/api/users/")
 }
 
 // extractToken reads the JWT from Authorization: Bearer (API clients), from the
@@ -399,8 +486,14 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
+// requireAuth wraps h with JWT validation, resolves the principal and enforces
+// the role policy (see roleAllows). /api/auth/* and /api/health are exempt.
+//
+// While the users table has at least one account, the account row is
+// authoritative: a disabled or deleted user is rejected immediately and a role
+// change takes effect on the next request. With no accounts (a test database
+// with no auth rows, or before first-run setup) the token's own claims are
+// used, which keeps legacy tokens and callers working.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -408,16 +501,48 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
-		tok := extractToken(r)
-		if tok == "" {
-			writeErr(w, 401, "未授权")
+		claims, ok := parseJWT(extractToken(r), s.jwtKey)
+		if !ok {
+			writeErr(w, 401, "未授权或 token 无效")
 			return
 		}
-		if !verifyJWT(tok, s.jwtKey) {
-			writeErr(w, 401, "token 无效或已过期")
+		username := strings.TrimSpace(claims.Subject)
+		if username == "" {
+			username = "ARTEX"
+		}
+		role := strings.TrimSpace(claims.Role)
+		if role == "" {
+			// Tokens issued before roles existed carry no role claim.
+			if strings.EqualFold(username, "ARTEX") {
+				role = db.RoleAdmin
+			} else {
+				role = db.RoleViewer
+			}
+		}
+		if s.m != nil && s.m.pg != nil {
+			n, err := s.m.pg.CountUsers()
+			if err != nil {
+				writeErr(w, 503, errDataSourceUnavailable)
+				return
+			}
+			if n > 0 {
+				u, err := s.m.pg.GetUserByUsername(username)
+				if err != nil {
+					writeErr(w, 503, errDataSourceUnavailable)
+					return
+				}
+				if u == nil || u.Disabled {
+					writeErr(w, 401, "用户不存在或已停用")
+					return
+				}
+				username, role = u.Username, u.Role
+			}
+		}
+		if !roleAllows(role, r.Method, p) {
+			writeErr(w, 403, "权限不足")
 			return
 		}
-		h.ServeHTTP(w, r)
+		h.ServeHTTP(w, r.WithContext(withAuthUser(r.Context(), authUser{Username: username, Role: role})))
 	})
 }
 
@@ -430,12 +555,12 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	hash, _, err := pg.GetSetting(authPassKey)
+	n, err := pg.CountUsers()
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
+	writeJSON(w, 200, map[string]any{"initialized": n > 0})
 }
 
 // POST /api/auth/init — sets the password for the first time; rejected if already set.
@@ -450,16 +575,17 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	existing, _, err := pg.GetSetting(authPassKey)
+	n, err := pg.CountUsers()
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if existing != "" {
+	if n > 0 {
 		writeErr(w, 403, "密码已设置")
 		return
 	}
 	var req struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := decode(r, &req); err != nil || req.Password == "" {
@@ -470,24 +596,32 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
+	username := strings.TrimSpace(req.Username)
+	if username == "" {
+		username = "ARTEX"
+	}
+	if !validUsername(username) {
+		writeErr(w, 400, "用户名格式无效")
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	// 用 INSERT ... ON CONFLICT DO NOTHING 而不是 upsert：上面那次 GetSetting 只是
-	// 快速失败路径，真正"仅首次可设"的保证落在主键约束上。bcrypt 要跑几十毫秒，
-	// 这期间别的请求完全可能先把密码设好，而读检查本身也可能因故障而失效。
-	inserted, err := pg.InsertSettingIfAbsent(authPassKey, string(hash))
+	// Only-first guarantee: the insert runs under a table lock and re-checks
+	// the count inside the transaction (bcrypt above takes long enough that a
+	// concurrent init could otherwise win the race).
+	u, err := pg.CreateFirstAdmin(username, "Administrator", string(hash))
+	if errors.Is(err, db.ErrAlreadyInitialized) {
+		writeErr(w, 403, "密码已设置")
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	if !inserted {
-		writeErr(w, 403, "密码已设置")
-		return
-	}
-	tok, err := signJWT(s.jwtKey)
+	tok, err := signJWTFor(s.jwtKey, u.Username, u.Role)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
@@ -509,8 +643,22 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	if !verifyJWT(extractToken(r), s.jwtKey) {
+	claims, ok := parseJWT(extractToken(r), s.jwtKey)
+	if !ok {
 		writeErr(w, 401, "未授权")
+		return
+	}
+	username := strings.TrimSpace(claims.Subject)
+	if username == "" {
+		username = "ARTEX"
+	}
+	u, err := pg.GetUserByUsername(username)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if u == nil || u.Disabled {
+		writeErr(w, 401, "用户不存在或已停用")
 		return
 	}
 	var req struct {
@@ -529,16 +677,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
-	hash, ok, err := pg.GetSetting(authPassKey)
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
-		return
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.OldPassword)); err != nil {
 		writeErr(w, 401, "当前密码错误")
 		return
 	}
@@ -547,11 +686,53 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
+	// Compare-and-swap so a concurrent password change cannot be silently
+	// overwritten by a check-then-write race.
+	swapped, err := pg.SetUserOwnPassword(u.ID, u.PasswordHash, string(newHash))
+	if err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
+	if !swapped {
+		writeErr(w, 409, "密码已被并发修改，请重新登录")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// GET /api/auth/me — the authenticated principal. /api/auth/* is exempt from
+// requireAuth, so this validates the token itself (read-only, no CSRF gate
+// needed for a GET).
+func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
+	claims, ok := parseJWT(extractToken(r), s.jwtKey)
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	username := strings.TrimSpace(claims.Subject)
+	if username == "" {
+		username = "ARTEX"
+	}
+	role := strings.TrimSpace(claims.Role)
+	display := ""
+	if s.m != nil && s.m.pg != nil {
+		u, err := s.m.pg.GetUserByUsername(username)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if u != nil && !u.Disabled {
+			username, role, display = u.Username, u.Role, u.DisplayName
+		}
+	}
+	if role == "" {
+		role = db.RoleViewer
+	}
+	writeJSON(w, 200, map[string]any{
+		"username":     username,
+		"role":         role,
+		"display_name": display,
+	})
 }
 
 // POST /api/auth/login — validates username/password and sets the session
@@ -580,27 +761,35 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	if req.Username != "ARTEX" {
-		s.recordLoginFailure(key)
-		writeErr(w, 401, "用户名或密码错误")
-		return
+	username := strings.TrimSpace(req.Username)
+	if username == "" {
+		username = "ARTEX"
 	}
-	hash, ok, err := pg.GetSetting(authPassKey)
+	u, err := pg.GetUserByUsername(username)
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
+	if u == nil {
+		// Compare against a dummy hash so an unknown username takes the same
+		// time as a wrong password and does not confirm which accounts exist.
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
+		s.recordLoginFailure(key)
+		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+	if u.Disabled {
+		writeErr(w, 403, "账户已停用")
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
 		s.recordLoginFailure(key)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
 	s.clearLoginFailures(key)
-	tok, err := signJWT(s.jwtKey)
+	_ = pg.TouchUserLogin(u.ID)
+	tok, err := signJWTFor(s.jwtKey, u.Username, u.Role)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return

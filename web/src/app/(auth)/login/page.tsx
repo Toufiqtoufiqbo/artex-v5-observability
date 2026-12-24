@@ -16,6 +16,7 @@ import { auth } from "@/lib/auth";
 
 export default function LoginPage() {
   const router = useRouter();
+  const [username, setUsername] = useState("ARTEX");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -65,8 +66,8 @@ export default function LoginPage() {
     setError("");
     try {
       // The backend sets the HttpOnly session cookie on this response; the
-      // token itself never reaches JS.
-      await api.login("ARTEX", password);
+      // token itself never reaches JS. Any named account may sign in.
+      await api.login(username.trim() || "ARTEX", password);
       window.location.replace("/function/tasks");
     } catch {
       setError("用户名或密码错误");
@@ -106,7 +107,14 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="username">用户名</Label>
-              <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
+              <Input
+                id="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
+              />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="password">密码</Label>
