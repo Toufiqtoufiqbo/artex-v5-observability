@@ -773,10 +773,23 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 // ArchivedAggregateStats returns compact summaries used by global dashboards so
 // cold data does not disappear from historical totals.
 func (d *DB) ArchivedAggregateStats() ([]json.RawMessage, error) {
-	rows, err := d.Query(`SELECT archive.aggregate_stats
+	return d.ArchivedAggregateStatsScoped("")
+}
+
+// ArchivedAggregateStatsScoped is ArchivedAggregateStats restricted to archived
+// tasks owned by owner (case-insensitive). Empty owner means all archives.
+func (d *DB) ArchivedAggregateStatsScoped(owner string) ([]json.RawMessage, error) {
+	owner = strings.TrimSpace(owner)
+	q := `SELECT archive.aggregate_stats
 FROM task_archives archive
 JOIN tasks task ON task.id=archive.task_id
-WHERE task.archived_at IS NOT NULL`)
+WHERE task.archived_at IS NOT NULL`
+	var args []any
+	if owner != "" {
+		q += ` AND lower(COALESCE(task.owner_username,''))=lower($1)`
+		args = append(args, owner)
+	}
+	rows, err := d.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}

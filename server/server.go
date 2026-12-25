@@ -1137,7 +1137,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	// resolve the task: explicit ?task=<id> binds to that task (so a detail view
 	// never silently follows a globally-changed active task); empty = active.
 	taskParam := r.URL.Query().Get("task")
-	t := s.m.ResolveTask(taskParam)
+	t := s.resolveVisibleTask(r, taskParam)
 	if t == nil {
 		if taskParam != "" && taskParam != "active" {
 			writeErr(w, 404, "task not found")
@@ -2013,7 +2013,7 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	cov, err := as.TaskCoverageWithSources(taskID)
+	cov, err := as.TaskCoverageWithOwnerSources(taskID, findingOwnerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2036,7 +2036,7 @@ func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	g, err := as.BuildCoverageGraph(taskID, t.ExpID)
+	g, err := as.BuildCoverageGraphWithOwnerSources(taskID, findingOwnerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2066,6 +2066,11 @@ func (s *Server) taskAssetRefs(w http.ResponseWriter, r *http.Request) {
 	facts := []CoverageAssetRefDTO{}
 	findings := []CoverageAssetRefDTO{}
 	for _, ref := range refs {
+		// Inherited refs come from direct source tasks; hide those whose source
+		// task now belongs to another account (e.g. after a transfer).
+		if ref.Inherited && !s.taskOwnerVisible(r, ref.SourceTaskID) {
+			continue
+		}
 		dto := coverageAssetRefDTO(ref)
 		switch ref.Kind {
 		case "intent":
@@ -2092,7 +2097,7 @@ func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	rows, err := as.ListTaskScopeWithSources(taskID)
+	rows, err := as.ListTaskScopeWithOwnerSources(taskID, findingOwnerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2165,7 +2170,7 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -2180,17 +2185,26 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	taskParam := q.Get("task")
 	dedup := strings.EqualFold(strings.TrimSpace(q.Get("dedup")), "global")
+	ownerScope := findingOwnerScope(r)
 	if taskParam == "" {
 		// 带 page/limit → 服务端分页 {items,total,...}；不带 → 裸数组（dashboard 汇总用，
 		// 与 intents 端点的兼容策略一致）。筛选/排序统一下推到 SQL。
+		filter := findingFilterFromQuery(q)
+		filter.DedupGlobal = dedup
+		filter.OwnerUsername = ownerScope
 		if q.Get("page") == "" && q.Get("limit") == "" {
-			var fs []*db.DBFinding
+			var (
+				fs  []*db.DBFinding
+				err error
+			)
 			if dedup {
-				filter := findingFilterFromQuery(q)
-				filter.DedupGlobal = true
-				fs, _, _ = s.m.pg.ListFindingsPage(filter, 1, 500)
+				fs, _, err = s.m.pg.ListFindingsPage(filter, 1, 500)
 			} else {
-				fs, _ = s.m.pg.ListFindings(500)
+				fs, err = s.m.pg.ListFindings(500, ownerScope)
+			}
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
 			}
 			assets := s.resolveFindingAssets(fs)
 			out := make([]FindingDTO, 0, len(fs))
@@ -2202,8 +2216,6 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		}
 		page := findingPaginationParam(q.Get("page"), 1, 0)
 		limit := findingPaginationParam(q.Get("limit"), 20, 200)
-		filter := findingFilterFromQuery(q)
-		filter.DedupGlobal = dedup
 		fs, total, err := s.m.pg.ListFindingsPage(filter, page, limit)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -2217,7 +2229,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
 		return
 	}
-	t := s.m.ResolveTask(taskParam)
+	t := s.resolveVisibleTask(r, taskParam)
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -2246,7 +2258,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	for _, source := range sources {
+	for _, source := range s.visibleSources(r, sources) {
 		nodes, listErr := source.Store.ListByKind(db.KindFinding, 200)
 		if listErr != nil {
 			writeErr(w, 500, listErr.Error())
@@ -2321,7 +2333,7 @@ func (s *Server) resolveAssetIDs(ids []int64) map[int64]*db.Asset {
 // findingStats serves the whole-table aggregates (stat cards + vuln-class filter)
 // for the paginated 发现 page.
 func (s *Server) findingStats(w http.ResponseWriter, r *http.Request) {
-	st, err := s.m.pg.FindingStats()
+	st, err := s.m.pg.FindingStatsScoped(findingOwnerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2346,6 +2358,9 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
+	if !s.authorizeFindingAccess(w, r, f) {
+		return
+	}
 	assets := s.resolveAssetIDs(f.AssetIDs)
 	dto := findingFromDB(f, assets)
 	s.applyEvidenceValidity(r.Context(), f, &dto)
@@ -2353,6 +2368,9 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 		contextTask := s.m.ResolveTask(contextTaskID)
 		if contextTask == nil {
 			writeErr(w, 404, "context task not found")
+			return
+		}
+		if !s.authorizeTaskAccess(w, r, contextTask.ID) {
 			return
 		}
 		sourceTaskID, inherited, allowed := findingProvenanceInTask(contextTask, f.TaskID)
@@ -2407,6 +2425,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	filter.OwnerUsername = findingOwnerScope(r)
 	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2508,12 +2527,15 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
+	if !s.authorizeFindingAccess(w, r, f) {
+		return
+	}
 	empty := map[string]any{"nodes": []any{}, "edges": []any{}}
 	if f.NodeID == nil || f.TaskID == nil {
 		writeJSON(w, 200, empty)
 		return
 	}
-	t := s.m.ResolveTask(i64s(*f.TaskID))
+	t := s.resolveVisibleTask(r, i64s(*f.TaskID))
 	if t == nil {
 		writeJSON(w, 200, empty)
 		return
@@ -2534,6 +2556,18 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	if id <= 0 {
 		writeErr(w, 400, "bad finding id")
+		return
+	}
+	existing, err := s.m.pg.GetFinding(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if existing == nil {
+		writeErr(w, 404, "finding not found")
+		return
+	}
+	if !s.authorizeFindingAccess(w, r, existing) {
 		return
 	}
 	var body struct {
@@ -2628,6 +2662,18 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad finding id")
 		return
 	}
+	existing, err := s.m.pg.GetFinding(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if existing == nil {
+		writeErr(w, 404, "finding not found")
+		return
+	}
+	if !s.authorizeFindingAccess(w, r, existing) {
+		return
+	}
 	n, err := s.m.pg.DeleteFinding(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2641,7 +2687,7 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		// Back-compat: bare list shape when the task can't be resolved.
 		writeJSON(w, 200, []any{})
@@ -2677,7 +2723,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	for _, source := range sources {
+	for _, source := range s.visibleSources(r, sources) {
 		items, sourceMore, sourceErr := taskIntentHistoryPage(source.Store, before, limit, true, source.Task.TaskID)
 		if sourceErr != nil {
 			writeErr(w, 500, sourceErr.Error())
@@ -2765,7 +2811,7 @@ func taskIntentHistoryPage(store *db.ExplorationStore, before int64, limit int, 
 }
 
 func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.PathValue("id"))
+	t := s.resolveVisibleTask(r, r.PathValue("id"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -2784,7 +2830,7 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) taskIntents(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.PathValue("id"))
+	t := s.resolveVisibleTask(r, r.PathValue("id"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -2804,7 +2850,7 @@ func (s *Server) taskIntents(w http.ResponseWriter, r *http.Request) {
 
 // explorationGraph returns the whole exploration chain (task graph) as nodes+edges.
 func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"nodes": []any{}, "edges": []any{}})
 		return
@@ -2824,7 +2870,7 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	for _, source := range sources {
+	for _, source := range s.visibleSources(r, sources) {
 		sourceNodes, nodeErr := source.Store.Nodes(2000)
 		if nodeErr != nil {
 			writeErr(w, 500, nodeErr.Error())
@@ -2853,7 +2899,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 1)
 	size := atoiDefault(q.Get("size"), 20)
-	t := s.m.ResolveTask(q.Get("task"))
+	t := s.resolveVisibleTask(r, q.Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{
 			"items": []any{}, "total": 0, "page": page, "size": size,
@@ -2953,7 +2999,7 @@ func csvValues(s string) []string {
 
 // activity returns the worker execution step log (incremental via ?since=seq).
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"items": []any{}, "cursor": 0})
 		return
@@ -2973,6 +3019,19 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 	)
 	if intentPtr != nil {
 		items, cursor, err = t.Store.ActivityListWithSources(*intentPtr, since, limit)
+		if err == nil {
+			visible := items[:0]
+			for _, item := range items {
+				if item.Inherited && !s.taskOwnerVisible(r, item.SourceTaskID) {
+					continue
+				}
+				visible = append(visible, item)
+			}
+			if len(visible) == 0 {
+				cursor = 0
+			}
+			items = visible
+		}
 	} else {
 		items, cursor, err = t.Store.ActivityList(nil, since, limit)
 	}
@@ -3013,7 +3072,7 @@ func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 // activitySessionStore resolves a worker session against the current task and
 // its direct sources. Planner/main always stay local; inherited intent sessions
 // are immutable history and use the source exploration only for reads.
-func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.ExplorationStore, int64, error) {
+func (s *Server) activitySessionStore(r *http.Request, t *Task, filter db.ActivitySessionFilter) (*db.ExplorationStore, int64, error) {
 	if filter.NodeID == nil {
 		return t.Store, 0, nil
 	}
@@ -3034,7 +3093,7 @@ func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.Explora
 	if err != nil {
 		return nil, 0, err
 	}
-	for _, source := range sources {
+	for _, source := range s.visibleSources(r, sources) {
 		if source.Task.TaskID == node.SourceTaskID {
 			return source.Store, source.Task.TaskID, nil
 		}
@@ -3048,7 +3107,7 @@ func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.Explora
 // it to open the single task SSE at since=snapshot_cursor so history (id<=cursor) and
 // the live tail (id>cursor) meet with no gap and no overlap.
 func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
 		return
@@ -3070,7 +3129,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	before := int64(atoiDefault(q.Get("before"), 0))
 	limit := min(atoiDefault(q.Get("limit"), 200), 500) // cap so one request can't pull an unbounded slice
-	store, sourceTaskID, err := activitySessionStore(t, filter)
+	store, sourceTaskID, err := s.activitySessionStore(r, t, filter)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -3122,7 +3181,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 // tokenStats returns per-worker token usage (input/output/cache read/write) for a
 // task — main agent, planner, and each work#N.
 func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{
 			"workers":  []db.TokenUsage{},
@@ -3290,7 +3349,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
 		return
@@ -3406,13 +3465,13 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 // activityDetail lazily returns the full detail blob for one step.
 func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no task")
 		return
 	}
 	seq, _ := strconv.ParseInt(r.PathValue("seq"), 10, 64)
-	d, err := taskActivityDetail(t, seq)
+	d, err := s.taskActivityDetail(r, t, seq)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -3421,11 +3480,26 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 // taskActivityDetail keeps the legacy local-task behavior (including thinking
-// rows), while inherited details are restricted to terminal worker intents.
-// This prevents a guessed global activity id from exposing source planner/main
-// or in-flight transcripts.
-func taskActivityDetail(t *Task, seq int64) (string, error) {
-	return t.Store.ActivityDetailWithSources(seq)
+// rows), while inherited details are restricted to terminal worker intents of
+// source tasks the caller may still see. This prevents a guessed global activity
+// id from exposing source planner/main, in-flight or post-transfer foreign
+// transcripts.
+func (s *Server) taskActivityDetail(r *http.Request, t *Task, seq int64) (string, error) {
+	detail, err := t.Store.ActivityDetail(seq)
+	if err != nil || detail != "" {
+		return detail, err
+	}
+	acts, err := t.Store.ActivityByIDsWithSources([]int64{seq})
+	if err != nil || len(acts) == 0 {
+		return "", err
+	}
+	for _, act := range acts {
+		if act.Inherited && !s.taskOwnerVisible(r, act.SourceTaskID) {
+			continue
+		}
+		return act.Detail, nil
+	}
+	return "", nil
 }
 
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
@@ -3969,7 +4043,7 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 // mainSessions lists the task's main-agent conversation segments (newest-first) and
 // the current one. The frontend renders these as switchable sessions under 主 Agent.
 func (s *Server) mainSessions(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
 		return
@@ -3990,7 +4064,7 @@ func (s *Server) mainSessions(w http.ResponseWriter, r *http.Request) {
 // counter advances — the task's exploration graph, assets and goal are untouched, so
 // the main agent continues over the same task with a clean transcript/context.
 func (s *Server) newMainSession(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
 		return
@@ -4008,7 +4082,7 @@ func (s *Server) newMainSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
@@ -4137,7 +4211,7 @@ func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {
 // Activity timestamps are not a reliable proxy because a tool or LLM call may run
 // for minutes without emitting an intermediate frame.
 func (s *Server) taskChatStatus(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.PathValue("id"))
+	t := s.resolveVisibleTask(r, r.PathValue("id"))
 	if t == nil {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
@@ -4152,7 +4226,7 @@ func (s *Server) taskChatStatus(w http.ResponseWriter, r *http.Request) {
 // Mirrors pgStopConversation: cancels only the current turn; planner/workers are
 // unaffected and continue running. The user can send a new message immediately.
 func (s *Server) stopChat(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.PathValue("id"))
+	t := s.resolveVisibleTask(r, r.PathValue("id"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
 		return
@@ -4190,7 +4264,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
@@ -4213,7 +4287,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	t := s.resolveVisibleTask(r, r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return

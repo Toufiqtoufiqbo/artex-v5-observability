@@ -24,7 +24,7 @@ func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request
 	if pg == nil {
 		return
 	}
-	items, err := pg.ListActiveFindingRetests(r.Context())
+	items, err := pg.ListActiveFindingRetests(r.Context(), findingOwnerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -49,6 +49,9 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
 	}
 	if f == nil {
 		writeErr(w, 404, "finding not found")
+		return
+	}
+	if !s.authorizeFindingAccess(w, r, f) {
 		return
 	}
 	items, err := pg.ListFindingRetests(id)
@@ -87,6 +90,9 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	}
 	if f == nil {
 		writeErr(w, 404, "finding not found")
+		return
+	}
+	if !s.authorizeFindingAccess(w, r, f) {
 		return
 	}
 	// F-B3: a retest must not treat invalid original evidence as valid. Verify

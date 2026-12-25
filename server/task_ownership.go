@@ -27,9 +27,10 @@ func taskVisibleTo(u authUser, owner string) bool {
 	return owner != "" && strings.EqualFold(owner, strings.TrimSpace(u.Username))
 }
 
-// taskPathID extracts the numeric id from /api/tasks/{id}[/...] or
-// /api/task-archives/{id}[/...]. ok=false for collection routes and batch
-// routes (non-numeric segments), which are left to the handler.
+// taskPathID extracts the numeric id from /api/tasks/{id}[/...],
+// /api/task-archives/{id}[/...] or /api/exploration/findings/{id}[/...].
+// ok=false for collection routes and batch routes (non-numeric segments),
+// which are left to the handler.
 //
 // The segment is parsed with strconv.ParseInt exactly like the handlers do
 // (pathInt / canonicalTaskID / strconv.ParseInt all accept a leading '+'):
@@ -43,6 +44,8 @@ func taskPathID(path string) (kind string, id int64, ok bool) {
 		kind, rest = "task", strings.TrimPrefix(path, "/api/tasks/")
 	case strings.HasPrefix(path, "/api/task-archives/"):
 		kind, rest = "archive", strings.TrimPrefix(path, "/api/task-archives/")
+	case strings.HasPrefix(path, "/api/exploration/findings/"):
+		kind, rest = "finding", strings.TrimPrefix(path, "/api/exploration/findings/")
 	default:
 		return "", 0, false
 	}
@@ -88,9 +91,20 @@ func (s *Server) taskOwnershipMiddleware(next http.Handler) http.Handler {
 			if raw == "" {
 				continue
 			}
+			if key == "task" && strings.EqualFold(raw, "active") {
+				// ?task=active resolves to the process-wide active task, which
+				// may belong to another account; refuse before the handler runs.
+				if at := s.m.ActiveTask(); at != nil {
+					id, err := strconv.ParseInt(at.ID, 10, 64)
+					if err == nil && id > 0 && !s.checkPathOwner(w, u, "task", id) {
+						return
+					}
+				}
+				continue
+			}
 			id, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil || id <= 0 {
-				continue // "active" / non-numeric selectors are resolved by the handler
+				continue // non-numeric selectors are resolved by the handler
 			}
 			if !s.checkPathOwner(w, u, "task", id) {
 				return
@@ -109,9 +123,12 @@ func (s *Server) checkPathOwner(w http.ResponseWriter, u authUser, kind string, 
 		found bool
 		err   error
 	)
-	if kind == "archive" {
+	switch kind {
+	case "archive":
 		owner, found, err = s.m.pg.GetTaskArchiveOwner(id)
-	} else {
+	case "finding":
+		owner, found, err = s.m.pg.GetFindingOwner(id)
+	default:
 		owner, found, err = s.m.pg.GetTaskOwner(id)
 	}
 	if err != nil {
@@ -119,10 +136,110 @@ func (s *Server) checkPathOwner(w http.ResponseWriter, u authUser, kind string, 
 		return false
 	}
 	if found && !taskVisibleTo(u, owner) {
-		writeErr(w, http.StatusForbidden, "无权访问该任务")
+		msg := "无权访问该任务"
+		if kind == "finding" {
+			msg = "无权访问该漏洞"
+		}
+		writeErr(w, http.StatusForbidden, msg)
 		return false
 	}
 	return true
+}
+
+// findingOwnerScope returns the owner filter a findings query must apply for
+// the request's actor: empty for admins and actor-less (test) requests, the
+// caller's username for operators/viewers.
+func findingOwnerScope(r *http.Request) string {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return ""
+	}
+	return strings.TrimSpace(u.Username)
+}
+
+// authorizeFindingAccess enforces ownership of the task behind a finding. It
+// writes 403/503 and returns false when the caller may not act on the finding.
+// Findings with no task (legacy/unassigned) are admin-only.
+func (s *Server) authorizeFindingAccess(w http.ResponseWriter, r *http.Request, f *db.DBFinding) bool {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return true
+	}
+	if f == nil {
+		return true
+	}
+	if f.TaskID == nil {
+		writeErr(w, http.StatusForbidden, "无权访问该漏洞")
+		return false
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	owner, found, err := s.m.pg.GetTaskOwner(*f.TaskID)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	if !found || !taskVisibleTo(u, owner) {
+		writeErr(w, http.StatusForbidden, "无权访问该漏洞")
+		return false
+	}
+	return true
+}
+
+// taskOwnerVisible reports whether the request actor may see taskID. Admins and
+// actor-less (test) requests pass; database errors hide the task.
+func (s *Server) taskOwnerVisible(r *http.Request, taskID int64) bool {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return true
+	}
+	if s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return false
+	}
+	owner, found, err := s.m.pg.GetTaskOwner(taskID)
+	if err != nil || !found {
+		return false
+	}
+	return taskVisibleTo(u, owner)
+}
+
+// resolveVisibleTask resolves a task selector for an HTTP handler and hides
+// tasks the caller may not see. Empty and "active" resolve to the process-wide
+// active task, so a foreign active task never leaks into a non-admin's default
+// view.
+func (s *Server) resolveVisibleTask(r *http.Request, selector string) *Task {
+	t := s.m.ResolveTask(selector)
+	if t == nil {
+		return nil
+	}
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return t
+	}
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || id <= 0 || !s.taskOwnerVisible(r, id) {
+		return nil
+	}
+	return t
+}
+
+// visibleSources filters inherited source stores for the request actor. A task
+// relation to a source task that now belongs to another account (for example
+// after a task transfer) must not leak that source's inherited data.
+func (s *Server) visibleSources(r *http.Request, sources []db.DirectSourceStore) []db.DirectSourceStore {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return sources
+	}
+	out := make([]db.DirectSourceStore, 0, len(sources))
+	for _, source := range sources {
+		if s.taskOwnerVisible(r, source.Task.TaskID) {
+			out = append(out, source)
+		}
+	}
+	return out
 }
 
 // authorizeTaskAccess enforces ownership for a task already resolved by a

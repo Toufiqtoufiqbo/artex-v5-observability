@@ -21,7 +21,24 @@ context_tasks AS (
   WHERE relation.task_id=$1
 )`
 
-const contextCoverageCTE = directTaskContextCTE + `,
+// directOwnerTaskContextCTE is directTaskContextCTE with direct source tasks
+// restricted to those owned by $2 (case-insensitive). HTTP read surfaces use it
+// so a source task transferred to another account stops contributing inherited
+// scope, tested anchors and coverage to the previous owner's task.
+const directOwnerTaskContextCTE = `
+context_tasks AS (
+  SELECT t.id AS task_id, t.exploration_id
+  FROM tasks t
+  WHERE t.id=$1 AND t.deleted_at IS NULL
+  UNION ALL
+  SELECT source.id, source.exploration_id
+  FROM task_relations relation
+  JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
+  WHERE relation.task_id=$1
+    AND lower(COALESCE(source.owner_username,''))=lower($2)
+)`
+
+const contextCoverageTail = `,
 target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -51,6 +68,9 @@ tested AS (
   JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 )`
+
+const contextCoverageCTE = directTaskContextCTE + contextCoverageTail
+const ownerContextCoverageCTE = directOwnerTaskContextCTE + contextCoverageTail
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its
 // direct source tasks') declared scope — membership, not literal value: a
@@ -91,13 +111,30 @@ target AS (
 // ListTaskScopeWithSources returns the current task's scope followed by the
 // scopes of its direct source tasks. TaskScope.TaskID preserves provenance.
 func (s *AssetStore) ListTaskScopeWithSources(taskID int64) ([]TaskScope, error) {
-	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
+	return s.listTaskScopeWithSources(taskID, "")
+}
+
+// ListTaskScopeWithOwnerSources is ListTaskScopeWithSources restricted to
+// direct source tasks owned by owner (case-insensitive). Empty owner means all
+// sources; the current task's own rows are always included.
+func (s *AssetStore) ListTaskScopeWithOwnerSources(taskID int64, owner string) ([]TaskScope, error) {
+	return s.listTaskScopeWithSources(taskID, strings.TrimSpace(owner))
+}
+
+func (s *AssetStore) listTaskScopeWithSources(taskID int64, owner string) ([]TaskScope, error) {
+	cte := directTaskContextCTE
+	args := []any{taskID}
+	if owner != "" {
+		cte = directOwnerTaskContextCTE
+		args = append(args, owner)
+	}
+	rows, err := s.db.Query(`WITH `+cte+`
 SELECT ts.id, ts.task_id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
        COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
 FROM task_scope ts
 JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 LEFT JOIN companies c ON c.id=ts.company_id
-ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
+ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -121,13 +158,29 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 // current task and its direct sources: source scopes and anchored assets extend
 // the denominator, while fact anchors count as tested. No row is copied.
 func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
+	return s.taskCoverageWithSources(taskID, "")
+}
+
+// TaskCoverageWithOwnerSources is TaskCoverageWithSources restricted to direct
+// source tasks owned by owner (case-insensitive). Empty owner means all sources.
+func (s *AssetStore) TaskCoverageWithOwnerSources(taskID int64, owner string) (*Coverage, error) {
+	return s.taskCoverageWithSources(taskID, strings.TrimSpace(owner))
+}
+
+func (s *AssetStore) taskCoverageWithSources(taskID int64, owner string) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
-	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`
-SELECT count(*) FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id`, taskID).Scan(&cov.ScopeRows)
-	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
+	directCTE, coverageCTE := directTaskContextCTE, contextCoverageCTE
+	args := []any{taskID}
+	if owner != "" {
+		directCTE, coverageCTE = directOwnerTaskContextCTE, ownerContextCoverageCTE
+		args = append(args, owner)
+	}
+	_ = s.db.QueryRow(`WITH `+directCTE+`
+SELECT count(*) FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id`, args...).Scan(&cov.ScopeRows)
+	rows, err := s.db.Query(`WITH `+coverageCTE+`
 SELECT target.type, count(*) AS total,
        count(*) FILTER (WHERE target.id IN (SELECT asset_id FROM tested)) AS tested
-FROM target GROUP BY target.type ORDER BY target.type`, taskID)
+FROM target GROUP BY target.type ORDER BY target.type`, args...)
 	if err != nil {
 		return nil, err
 	}

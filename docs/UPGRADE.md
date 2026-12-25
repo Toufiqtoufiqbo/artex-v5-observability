@@ -169,10 +169,25 @@ Tasks now belong to an account (`tasks.owner_username`).
   moves them as well. Transfer first with the admin-only
   `POST /api/users/{id}/transfer-tasks` body `{"to": "<username>"}` (or the
   转移任务 button on `/system/users`), then delete the account.
-- **Known limit:** read surfaces that are keyed by another id or default to the
-  shared active task (findings, LLM records, traffic, chat and diagnostics
-  defaults) remain role-gated (viewer read-only) but are not owner-filtered
-  yet; pass `?task=<your task id>` or use an admin account for those views.
+- **Findings follow their task's owner.** Every findings read surface is
+  owner-scoped through the finding's task: the global list (bare, paginated and
+  global-dedup), the task-group and per-asset views, exports (filtered and
+  selected ids), the stats cards (including archived cold aggregates) and the
+  active-retest list only ever return findings whose task belongs to the
+  caller. Per-finding routes (`GET/PATCH/DELETE /api/exploration/findings/{id}...`
+  plus `/deepen`, `/retests...`, `/traffic...`, `/lineage`) are checked in the
+  ownership middleware and re-checked in the handlers (a foreign finding
+  answers `403 无权访问该漏洞`, a task-less legacy finding is admin-only);
+  `?task=` / `?context_task=` selectors are ownership-checked too. Task-scoped
+  views (activity feed / history / detail, intents, exploration graph, coverage,
+  scope list, asset refs) additionally hide inherited data from direct source
+  tasks that now belong to another account, and the shared active task never
+  resolves for a foreign owner. Transferring a task (see above) immediately
+  moves its findings and inherited history to the new owner.
+- **Known limit:** the remaining read surfaces keyed by another id or defaulting
+  to the shared active task (LLM records, traffic, chat and diagnostics
+  defaults) stay role-gated (viewer read-only) but are not owner-filtered yet;
+  pass `?task=<your task id>` or use an admin account for those views.
 
 ## Rollback
 

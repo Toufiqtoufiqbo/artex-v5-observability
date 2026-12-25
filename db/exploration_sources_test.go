@@ -315,7 +315,10 @@ func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	// Close inside the cleanup below, not via defer: test-function defers run
+	// BEFORE t.Cleanup callbacks, so a deferred Close would make every
+	// cleanup statement fail against a closed database and leak these tasks
+	// (and their owners) into later tests.
 
 	grand, err := d.CreateTask("grand assets", "grand goal", nil, 0, 0)
 	if err != nil {
@@ -355,6 +358,7 @@ func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 		_ = d.DeleteTask(source.ID)
 		_ = d.DeleteTask(grand.ID)
 		_, _ = assets.DeleteByIDs([]int64{sourceTestedID, sourceUntestedID, sourceAnchoredOnlyID, grandID})
+		d.Close()
 	})
 	if _, err := assets.AddAgentScope(source.ID, "root_domain", sourceTestedDomain, "test", "agent"); err != nil {
 		t.Fatal(err)
@@ -427,5 +431,48 @@ func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 	}
 	if !seenAnchoredOnly {
 		t.Fatalf("anchored-only source asset missing from coverage graph: %+v", graph.Nodes)
+	}
+
+	// HTTP read surfaces pass the caller's username so a direct source task that
+	// now belongs to another account no longer contributes inherited scope,
+	// assets or graph nodes to the previous owner's task.
+	if _, err := d.Exec(`UPDATE tasks SET owner_username='alice' WHERE id=$1`, current.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE tasks SET owner_username='bob' WHERE id=$1`, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	scopedScopes, err := assets.ListTaskScopeWithOwnerSources(current.ID, "ALICE")
+	if err != nil || len(scopedScopes) != 0 {
+		t.Fatalf("owner-scoped scopes = %+v,%v, want none", scopedScopes, err)
+	}
+	if bobScopes, err := assets.ListTaskScopeWithOwnerSources(current.ID, "BOB"); err != nil || len(bobScopes) != 2 {
+		t.Fatalf("source-owner scopes = %d,%v, want 2", len(bobScopes), err)
+	}
+	if allScopes, err := assets.ListTaskScopeWithSources(current.ID); err != nil || len(allScopes) != 2 {
+		t.Fatalf("unscoped scopes = %d,%v, want 2", len(allScopes), err)
+	}
+	if cov, err := assets.TaskCoverageWithOwnerSources(current.ID, "alice"); err != nil || cov.Denominator != 0 || cov.Tested != 0 {
+		t.Fatalf("owner-scoped coverage = %+v,%v, want empty", cov, err)
+	}
+	if cov, err := assets.TaskCoverageWithOwnerSources(current.ID, "bob"); err != nil || cov.Denominator != 3 || cov.Tested != 2 {
+		t.Fatalf("source-owner coverage = %+v,%v, want 3/2", cov, err)
+	}
+	scopedGraph, err := assets.BuildCoverageGraphWithOwnerSources(current.ID, "alice")
+	if err != nil || len(scopedGraph.Nodes) != 0 {
+		t.Fatalf("owner-scoped coverage graph leaked nodes: %+v,%v", scopedGraph.Nodes, err)
+	}
+	bobGraph, err := assets.BuildCoverageGraphWithOwnerSources(current.ID, "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenBobAnchored := false
+	for _, node := range bobGraph.Nodes {
+		if node.AssetID == sourceAnchoredOnlyID {
+			seenBobAnchored = node.Tested && node.InScope
+		}
+	}
+	if !seenBobAnchored {
+		t.Fatalf("source-owner coverage graph missing source asset: %+v", bobGraph.Nodes)
 	}
 }
