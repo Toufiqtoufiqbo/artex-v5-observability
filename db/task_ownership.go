@@ -81,7 +81,7 @@ func (d *DB) ReassignTaskOwnership(fromUsername, toUsername string) (int64, erro
 	if strings.EqualFold(from, to) {
 		return 0, nil
 	}
-	res, err := d.Exec(`UPDATE tasks SET owner_username=$2 WHERE lower(COALESCE(owner_username,''))=lower($1)`, to, from)
+	res, err := d.Exec(`UPDATE tasks SET owner_username=$2 WHERE lower(COALESCE(owner_username,''))=lower($1)`, from, to)
 	if err != nil {
 		return 0, err
 	}
