@@ -305,6 +305,11 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.migrateLegacyAdmin(); err != nil {
 		return fmt.Errorf("migrate legacy admin: %w", err)
 	}
+	// Level 2: pre-existing tasks get an owner (the first active admin) so they
+	// stay visible after per-user task isolation turns on.
+	if err := d.migrateTaskOwnership(); err != nil {
+		return fmt.Errorf("migrate task ownership: %w", err)
+	}
 	return nil
 }
 

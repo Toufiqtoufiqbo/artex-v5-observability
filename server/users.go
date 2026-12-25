@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -198,8 +199,29 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "无效的 id")
 		return
 	}
-	if target, err := pg.GetUserByID(id); err == nil && target != nil && strings.EqualFold(target.Username, me.Username) {
+	target, err := pg.GetUserByID(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取失败: "+err.Error())
+		return
+	}
+	if target == nil {
+		writeErr(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if strings.EqualFold(target.Username, me.Username) {
 		writeErr(w, http.StatusBadRequest, "不能删除当前登录的账户")
+		return
+	}
+	// Per-user task isolation: deleting an account must not orphan its tasks.
+	// The admin transfers them first (POST /api/users/{id}/transfer-tasks) or
+	// deletes the tasks themselves.
+	owned, err := pg.CountTasksOwnedBy(target.Username)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取失败: "+err.Error())
+		return
+	}
+	if owned > 0 {
+		writeErr(w, http.StatusConflict, fmt.Sprintf("该用户名下仍有 %d 个任务，请先转移或删除这些任务", owned))
 		return
 	}
 	if err := pg.DeleteUser(id); err != nil {
@@ -207,6 +229,70 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// POST /api/users/{id}/transfer-tasks — move every task owned by this account
+// to another account ({to: username}). Admin only; the way to preserve a
+// leaving user's tasks before their account is deleted.
+func (s *Server) transferUserTasks(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireAdmin(w, r); !ok {
+		return
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "无效的 id")
+		return
+	}
+	var req struct {
+		To string `json:"to"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	toName := strings.TrimSpace(req.To)
+	if !validUsername(toName) {
+		writeErr(w, http.StatusBadRequest, "目标用户名无效")
+		return
+	}
+	from, err := pg.GetUserByID(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取失败: "+err.Error())
+		return
+	}
+	if from == nil {
+		writeErr(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	to, err := pg.GetUserByUsername(toName)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取失败: "+err.Error())
+		return
+	}
+	if to == nil {
+		writeErr(w, http.StatusNotFound, "目标用户不存在")
+		return
+	}
+	if to.Disabled {
+		writeErr(w, http.StatusBadRequest, "目标用户已停用")
+		return
+	}
+	if strings.EqualFold(from.Username, to.Username) {
+		writeErr(w, http.StatusBadRequest, "不能将任务转移给该用户本身")
+		return
+	}
+	moved, err := pg.ReassignTaskOwnership(from.Username, to.Username)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "转移失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "moved": moved, "from": from.Username, "to": to.Username,
+	})
 }
 
 // POST /api/users/{id}/set-password — admin resets another account's password.

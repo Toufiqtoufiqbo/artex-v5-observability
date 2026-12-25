@@ -476,7 +476,11 @@ func queryIntDefault(raw string, def, max int) int {
 func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
 	page := queryIntDefault(r.URL.Query().Get("page"), 1, 1_000_000)
 	size := queryIntDefault(r.URL.Query().Get("size"), 50, 200)
-	result, err := s.m.pg.ListTaskArchives(r.URL.Query().Get("q"), r.URL.Query().Get("state"), page, size)
+	owner := ""
+	if u, ok := authUserFrom(r); ok && u.Role != pgdb.RoleAdmin {
+		owner = u.Username
+	}
+	result, err := s.m.pg.ListTaskArchivesVisible(r.URL.Query().Get("q"), r.URL.Query().Get("state"), owner, page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -563,6 +567,9 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "一次最多处理 100 个任务")
 		return
 	}
+	if !s.requireTaskIDsAccess(w, r, request.TaskIDs) {
+		return
+	}
 	ids := make([]string, 0, len(parsed))
 	items := make([]archiveBatchItem, 0, len(parsed))
 	for _, item := range parsed {
@@ -597,6 +604,9 @@ func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Requ
 	ids, err := normalizeArchiveIDs(request.ArchiveIDs)
 	if err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if !s.requireArchiveIDsAccess(w, r, ids) {
 		return
 	}
 	ids = s.orderColdTaskArchiveBatch(ids, action == "restore")

@@ -799,6 +799,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/users/{id}", s.updateUser)
 	mux.HandleFunc("DELETE /api/users/{id}", s.deleteUser)
 	mux.HandleFunc("POST /api/users/{id}/set-password", s.setUserPassword)
+	mux.HandleFunc("POST /api/users/{id}/transfer-tasks", s.transferUserTasks)
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/stats", s.stats)
@@ -1096,7 +1097,7 @@ func (s *Server) Handler() http.Handler {
 	// own (larger) limit for file uploads. Per-handler `decode()` calls already
 	// did this — this middleware covers the handlers that were missed, so a
 	// single multi-gigabyte JSON body can no longer OOM the process.
-	api := cors(s.requireAuth(s.auditMiddleware(limitBodyRoutes(mux))))
+	api := cors(s.requireAuth(s.auditMiddleware(s.taskOwnershipMiddleware(limitBodyRoutes(mux)))))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
@@ -1210,11 +1211,35 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
+	owners, err := s.m.PG().TaskOwners()
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	u, hasUser := authUserFrom(r)
+	visible := func(taskID string) (string, bool) {
+		id, err := strconv.ParseInt(taskID, 10, 64)
+		if err != nil {
+			return "", !hasUser
+		}
+		owner := owners[id]
+		return owner, !hasUser || taskVisibleTo(u, owner)
+	}
+	if active != "" {
+		if _, ok := visible(active); !ok {
+			active = ""
+		}
+	}
 	metrics, _ := s.m.PG().TaskListMetricsAll()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
+		owner, ok := visible(t.ID)
+		if !ok {
+			continue
+		}
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		dto.OwnerUsername = owner
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric := metrics[t.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
@@ -1269,16 +1294,26 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if !s.m.SetActive(req.ID) {
+	t, ok := s.m.Task(req.ID)
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	// The body-carried id is not visible to taskOwnershipMiddleware, so the
+	// ownership check lives here.
+	if !s.authorizeTaskAccess(w, r, t.ID) {
+		return
+	}
+	if !s.m.SetActive(t.ID) {
 		writeErr(w, 404, "task not found")
 		return
 	}
 	// resume the engine for the opened task (idempotent — no-op if already running).
 	// 排队中的任务:仅设为活跃可查看,不启动引擎(维持并发上限,由 reconcile 补位)。
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
+	if !t.lifecycleSnapshot().Queued {
 		s.engine.Run(s.ctx, t)
 	}
-	writeJSON(w, 200, map[string]any{"active": req.ID})
+	writeJSON(w, 200, map[string]any{"active": t.ID})
 }
 
 // control pauses/resumes a task's autonomous execution (planner + workers).
@@ -1677,6 +1712,24 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		seenSources[id] = true
 		sourceIDs = append(sourceIDs, id)
 	}
+	// Per-user task isolation: a non-admin may only inherit from tasks they own.
+	if u, ok := authUserFrom(r); ok && u.Role != db.RoleAdmin {
+		for _, id := range sourceIDs {
+			owner, found, err := s.m.PG().GetTaskOwner(id)
+			if err != nil {
+				writeErr(w, 503, errDataSourceUnavailable)
+				return
+			}
+			if found && !taskVisibleTo(u, owner) {
+				writeErr(w, 403, fmt.Sprintf("无权引用任务 #%d 作为来源", id))
+				return
+			}
+		}
+	}
+	ownerUsername := ""
+	if u, ok := authUserFrom(r); ok {
+		ownerUsername = u.Username
+	}
 	companyIDs, err := db.NormalizeTaskCompanyIDs(req.CompanyIDs)
 	if err != nil {
 		writeErr(w, 400, fmt.Sprintf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount))
@@ -1689,7 +1742,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
-		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
+		Name: strings.TrimSpace(req.Name), OwnerUsername: ownerUsername, CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
@@ -1711,7 +1764,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	created := taskDTO(t, s.resolvedTaskStatus(t))
+	created.OwnerUsername = ownerUsername
+	writeJSON(w, 201, created)
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -1912,6 +1967,11 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		if owner, found, err := s.m.PG().GetTaskOwner(tid); err == nil && found {
+			dto.OwnerUsername = owner
+		}
+	}
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	if metrics, err := s.m.PG().TaskListMetricsAll(); err == nil {
