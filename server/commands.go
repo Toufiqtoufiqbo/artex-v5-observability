@@ -15,7 +15,7 @@ func (s *Server) pgListCommands(w http.ResponseWriter, r *http.Request) {
 	size := atoiDefault(q.Get("size"), 50)
 	keyword := q.Get("q")
 
-	records, total, err := s.m.PG().ListCommands(commandTaskFilter(q.Get("task")), keyword, page, size)
+	records, total, err := s.m.PG().ListCommands(commandTaskFilter(q.Get("task")), keyword, ownerScope(r), page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -33,7 +33,7 @@ func (s *Server) pgToolStats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"stats": []db.ToolStat{}})
 		return
 	}
-	stats, err := pg.ToolStats(commandTaskFilter(q.Get("task")), q.Get("q"))
+	stats, err := pg.ToolStats(commandTaskFilter(q.Get("task")), q.Get("q"), ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -41,8 +41,10 @@ func (s *Server) pgToolStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"stats": stats})
 }
 
-// commandTaskFilter parses the ?task= exploration id. Absent or unparsable → nil
-// (no filter), matching the list endpoint's long-standing lenient behaviour.
+// commandTaskFilter parses the ?task= task registry id (the same selector
+// semantics as the rest of the API and the ownership middleware). Absent or
+// unparsable → nil (no filter), matching the list endpoint's long-standing
+// lenient behaviour.
 func commandTaskFilter(v string) *int64 {
 	if v == "" {
 		return nil
@@ -63,7 +65,7 @@ func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
 	session := q.Get("session")
 	task := q.Get("task")
 
-	records, total, err := s.m.PG().ListLLMRecords(model, session, task, page, size)
+	records, total, err := s.m.PG().ListLLMRecords(model, session, task, ownerScope(r), page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -84,6 +86,16 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 	pg := s.m.PG()
 	if pg == nil {
 		writeJSON(w, 200, map[string]any{"models": []db.ModelTokenStat{}})
+		return
+	}
+	// ?task= is a free-text task reference here (registry id, or exploration id
+	// for legacy ledger rows): verify the caller may see that task before any
+	// token spend is disclosed.
+	if owner, found, err := pg.TaskOwnerForRef(id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	} else if u, ok := authUserFrom(r); ok && (!found || !taskVisibleTo(u, owner)) {
+		writeErr(w, 403, "无权访问该任务")
 		return
 	}
 	models, err := pg.TokenByModel(id)
@@ -121,7 +133,7 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 // pgLLMTasks returns distinct recorded tasks with counts, for the page's task
 // picker (pick a task → filter the list, then delete its conversations).
 func (s *Server) pgLLMTasks(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.m.PG().LLMTasks()
+	tasks, err := s.m.PG().LLMTasks(ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -137,7 +149,7 @@ func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing task")
 		return
 	}
-	n, err := s.m.PG().DeleteLLMRecords(task)
+	n, err := s.m.PG().DeleteLLMRecords(task, ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -146,13 +158,33 @@ func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgGetLLMRecord returns a single LLM record with full request/response bodies.
+// The record's task owner is checked before any body is read: prompts and
+// responses of another account's task must not be reachable by id.
 func (s *Server) pgGetLLMRecord(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeErr(w, 400, "invalid id")
 		return
 	}
-	rec, err := s.m.PG().GetLLMRecord(id)
+	pg := s.m.PG()
+	if pg == nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	owner, found, err := pg.GetLLMRecordOwner(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "not found")
+		return
+	}
+	if u, ok := authUserFrom(r); ok && !taskVisibleTo(u, owner) {
+		writeErr(w, 403, "无权访问该记录")
+		return
+	}
+	rec, err := pg.GetLLMRecord(id)
 	if err != nil {
 		writeErr(w, 404, "not found")
 		return

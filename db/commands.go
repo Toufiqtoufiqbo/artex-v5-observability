@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -25,14 +26,25 @@ type CommandRecord struct {
 // commandFilter builds the WHERE clause shared by the tool-execution list and
 // its per-tool tally, so the summary always describes exactly the rows the table
 // pages through. Returns the clause, its args, and the next placeholder index.
-func commandFilter(expID *int64, q string) (string, []any, int) {
+//
+// taskID is the task registry id (the ?task= selector used everywhere else in
+// the API); it is resolved to the task's exploration id here because the
+// activity table is keyed by exploration. owner, when non-empty, restricts the
+// rows to the explorations of tasks owned by that username (case-insensitive):
+// tool executions are per-user data and must not leak across accounts.
+func commandFilter(taskID *int64, q, owner string) (string, []any, int) {
 	where := `WHERE u.kind = 'tool_use'`
 	args := []any{}
 	argN := 1
 
-	if expID != nil {
-		where += fmt.Sprintf(` AND u.exploration_id = $%d`, argN)
-		args = append(args, *expID)
+	if taskID != nil {
+		where += fmt.Sprintf(` AND u.exploration_id = (SELECT exploration_id FROM tasks WHERE id=$%d)`, argN)
+		args = append(args, *taskID)
+		argN++
+	}
+	if owner != "" {
+		where += fmt.Sprintf(` AND u.exploration_id IN (SELECT exploration_id FROM tasks WHERE lower(COALESCE(owner_username,''))=lower($%d))`, argN)
+		args = append(args, owner)
 		argN++
 	}
 	if q != "" {
@@ -43,6 +55,30 @@ func commandFilter(expID *int64, q string) (string, []any, int) {
 	return where, args, argN
 }
 
+// llmRecordOwnerCond returns the predicate restricting llm_records rows to the
+// tasks owned by owner (case-insensitive). llm_records.task_id is a free text
+// column: task calls store the task registry id, legacy non-task callers may
+// store the exploration id parsed from the session. The registry-id space is
+// authoritative: a row matches an owner only through it, falling back to the
+// exploration-id space only when no task carries that id at all (so a colliding
+// id can never move a row between accounts). Unattributed rows (empty task_id)
+// are excluded for a non-empty owner: they belong to no account and stay
+// admin-only.
+func llmRecordOwnerCond(owner string, argN int) (string, []any, int) {
+	if owner == "" {
+		return "", nil, argN
+	}
+	// A single placeholder is reused (the driver counts distinct $n slots, not
+	// occurrences), so exactly one argument is bound.
+	cond := fmt.Sprintf(` AND (
+       EXISTS (SELECT 1 FROM tasks t WHERE t.id::text = COALESCE(task_id,'')
+               AND lower(COALESCE(t.owner_username,''))=lower($%d))
+    OR (NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id::text = COALESCE(task_id,''))
+        AND EXISTS (SELECT 1 FROM tasks t WHERE t.exploration_id::text = COALESCE(task_id,'')
+               AND lower(COALESCE(t.owner_username,''))=lower($%d))))`, argN, argN)
+	return cond, []any{owner}, argN + 1
+}
+
 // ToolStat is one tool's execution tally for the usage summary.
 type ToolStat struct {
 	Tool   string `json:"tool"`
@@ -51,10 +87,10 @@ type ToolStat struct {
 }
 
 // ToolStats counts executions grouped by tool under the same filters
-// ListCommands takes. Unpaginated on purpose: the tally describes the whole
-// filtered set, not the page currently on screen.
-func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
-	where, args, _ := commandFilter(expID, q)
+// ListCommands takes (task registry id + owner scope). Unpaginated on purpose:
+// the tally describes the whole filtered set, not the page currently on screen.
+func (d *DB) ToolStats(taskID *int64, q, owner string) ([]ToolStat, error) {
+	where, args, _ := commandFilter(taskID, q, owner)
 
 	rows, err := d.Query(`
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
@@ -80,14 +116,15 @@ ORDER BY total DESC, tool ASC`, args...)
 	return out, rows.Err()
 }
 
-// ListCommands returns tool executions (tool_use + paired tool_result) across all
-// explorations, with optional filtering and pagination. Covers every tool, not
-// just Bash; q matches the tool name or its input.
-func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandRecord, int, error) {
+// ListCommands returns tool executions (tool_use + paired tool_result) with
+// optional filtering and pagination. Covers every tool, not just Bash; q
+// matches the tool name or its input. taskID is the task registry id; owner,
+// when non-empty, restricts the rows to the caller's own tasks.
+func (d *DB) ListCommands(taskID *int64, q, owner string, page, size int) ([]CommandRecord, int, error) {
 	page, size, offset := clampCommandPaging(page, size)
 	_ = page // only the clamped offset drives the query; page itself is not used below
 
-	where, args, argN := commandFilter(expID, q)
+	where, args, argN := commandFilter(taskID, q, owner)
 
 	// count
 	var total int
@@ -245,8 +282,10 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 	return err
 }
 
-// ListLLMRecords returns paginated LLM records with optional filters.
-func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMRecord, int, error) {
+// ListLLMRecords returns paginated LLM records with optional filters. owner,
+// when non-empty, restricts the rows to the tasks owned by that username
+// (case-insensitive); unattributed records stay admin-only.
+func (d *DB) ListLLMRecords(model, session, task, owner string, page, size int) ([]LLMRecord, int, error) {
 	page, size, offset := clampCommandPaging(page, size)
 	_ = page // page itself is unused below; the clamped offset is what matters
 
@@ -270,6 +309,9 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 		args = append(args, task)
 		argN++
 	}
+	ownerCond, ownerArgs, argN := llmRecordOwnerCond(owner, argN)
+	where += ownerCond
+	args = append(args, ownerArgs...)
 
 	var total int
 	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records `+where, args...).Scan(&total); err != nil {
@@ -319,10 +361,12 @@ type LLMTask struct {
 }
 
 // LLMTasks returns distinct non-empty task_ids with record counts, most recent
-// first — powers the LLM-records page's task picker.
-func (d *DB) LLMTasks() ([]LLMTask, error) {
+// first — powers the LLM-records page's task picker. owner, when non-empty,
+// restricts the picker to the tasks owned by that username (case-insensitive).
+func (d *DB) LLMTasks(owner string) ([]LLMTask, error) {
+	cond, args, _ := llmRecordOwnerCond(owner, 1)
 	rows, err := d.Query(`SELECT task_id, COUNT(*) AS n FROM llm_records
-WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
+WHERE COALESCE(task_id,'') <> ''`+cond+` GROUP BY task_id ORDER BY MAX(id) DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -339,13 +383,72 @@ WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 }
 
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same
-// match the page's task picker/filter uses. Returns rows deleted.
-func (d *DB) DeleteLLMRecords(task string) (int64, error) {
-	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
+// match the page's task picker/filter uses. owner, when non-empty, additionally
+// requires the referenced task to belong to that username (case-insensitive), so
+// a scoped caller can never delete another account's records; returns rows
+// deleted (0 when the reference is foreign or unknown).
+func (d *DB) DeleteLLMRecords(task, owner string) (int64, error) {
+	q := `DELETE FROM llm_records r WHERE COALESCE(r.task_id,'') = $1`
+	args := []any{task}
+	if owner = strings.TrimSpace(owner); owner != "" {
+		// Same registry-id-first resolution as llmRecordOwnerCond.
+		q += ` AND (EXISTS (SELECT 1 FROM tasks t WHERE t.id::text = r.task_id
+              AND lower(COALESCE(t.owner_username,''))=lower($2))
+            OR (NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id::text = r.task_id)
+                AND EXISTS (SELECT 1 FROM tasks t WHERE t.exploration_id::text = r.task_id
+              AND lower(COALESCE(t.owner_username,''))=lower($2))))`
+		args = append(args, owner)
+	}
+	res, err := d.Exec(q, args...)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// GetLLMRecordOwner resolves the owner of the task a single LLM record belongs
+// to. found=false means no record has that id. The owner is empty for records
+// without a task attribution (admin-only) and matched through either id space,
+// because llm_records.task_id may hold a task registry id or (legacy callers)
+// the exploration id parsed from the session.
+func (d *DB) GetLLMRecordOwner(id int64) (owner string, found bool, err error) {
+	err = d.QueryRow(`
+SELECT CASE WHEN t1.id IS NOT NULL THEN COALESCE(t1.owner_username,'')
+            ELSE COALESCE(t2.owner_username,'') END
+FROM llm_records r
+LEFT JOIN tasks t1 ON t1.id::text = r.task_id
+LEFT JOIN tasks t2 ON t2.exploration_id::text = r.task_id
+WHERE r.id=$1`, id).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return owner, true, nil
+}
+
+// TaskOwnerForRef resolves the owner of the task referenced by ref, which may
+// be a task registry id or — like the free-text llm_records/llm_usage columns —
+// an exploration id. found=false means no task matches the reference.
+func (d *DB) TaskOwnerForRef(ref string) (owner string, found bool, err error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", false, nil
+	}
+	err = d.QueryRow(`
+SELECT COALESCE(owner_username,'') FROM tasks WHERE id::text=$1
+UNION ALL
+SELECT COALESCE(owner_username,'') FROM tasks WHERE exploration_id::text=$1
+  AND NOT EXISTS (SELECT 1 FROM tasks t2 WHERE t2.id::text=$1)
+LIMIT 1`, ref).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return owner, true, nil
 }
 
 // GetLLMRecord returns a single LLM record with full request/response bodies.

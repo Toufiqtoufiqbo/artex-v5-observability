@@ -502,6 +502,11 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
+	// The body-carried task id is invisible to taskOwnershipMiddleware: verify
+	// the caller owns the task before attaching assets to its scope.
+	if req.TaskID > 0 && !s.authorizeTaskAccess(w, r, strconv.FormatInt(req.TaskID, 10)) {
+		return
+	}
 
 	type result struct {
 		Index int    `json:"index"`

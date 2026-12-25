@@ -73,6 +73,11 @@ func TestTaskVisibilityAndPathParsingUnit(t *testing.T) {
 		{"/api/exploration/findings/stats", "", 0, false},
 		{"/api/exploration/findings/export", "", 0, false},
 		{"/api/exploration/findings/retests/active", "", 0, false},
+		{"/api/intercept/task/42", "task", 42, true},
+		{"/api/intercept/task/42/decide", "task", 42, true},
+		{"/api/intercept/task/+42", "task", 42, true},
+		{"/api/intercept/pending", "", 0, false},
+		{"/api/intercept/history", "", 0, false},
 	}
 	for _, tc := range paths {
 		kind, id, ok := taskPathID(tc.path)
@@ -211,6 +216,12 @@ func TestTaskOwnershipMiddleware(t *testing.T) {
 		{"owner reads own task via plus id", aliceTok, http.MethodGet, "http://artex.local/api/tasks/+" + itoa(aliceTask.ID), http.StatusOK},
 		{"operator cannot restore foreign archive via plus id", aliceTok, http.MethodPost, "http://artex.local/api/task-archives/+" + itoa(rootArchive) + "/restore", http.StatusForbidden},
 		{"admin reads foreign archive via plus id", adminTok, http.MethodGet, "http://artex.local/api/task-archives/+" + itoa(rootArchive), http.StatusOK},
+		// The per-task intercept list is keyed by task id outside /api/tasks:
+		// the middleware must own it too.
+		{"operator cannot read foreign task intercepts", aliceTok, http.MethodGet, "http://artex.local/api/intercept/task/" + itoa(rootTask.ID), http.StatusForbidden},
+		{"owner reads own task intercepts", aliceTok, http.MethodGet, "http://artex.local/api/intercept/task/" + itoa(aliceTask.ID), http.StatusOK},
+		{"admin reads any task intercepts", adminTok, http.MethodGet, "http://artex.local/api/intercept/task/" + itoa(bobTask.ID), http.StatusOK},
+		{"operator cannot read foreign task intercepts via plus id", aliceTok, http.MethodGet, "http://artex.local/api/intercept/task/+" + itoa(rootTask.ID), http.StatusForbidden},
 	}
 	for _, tc := range cases {
 		if got := do(tc.bearer, tc.method, tc.target); got != tc.want {
