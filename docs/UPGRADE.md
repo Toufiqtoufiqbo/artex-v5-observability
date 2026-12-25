@@ -184,10 +184,24 @@ Tasks now belong to an account (`tasks.owner_username`).
   tasks that now belong to another account, and the shared active task never
   resolves for a foreign owner. Transferring a task (see above) immediately
   moves its findings and inherited history to the new owner.
-- **Known limit:** the remaining read surfaces keyed by another id or defaulting
-  to the shared active task (LLM records, traffic, chat and diagnostics
-  defaults) stay role-gated (viewer read-only) but are not owner-filtered yet;
-  pass `?task=<your task id>` or use an admin account for those views.
+- **Tool history and LLM records follow their task's owner.** The
+  tool-execution history (`GET /api/commands`, `/api/commands/stats`) and every
+  LLM-record surface (list, task picker, record detail, scoped delete, the
+  per-model token view) are owner-scoped through the task registry. Note the
+  `?task=` selector on `/api/commands` now means the **task id** (it used to be
+  interpreted as an exploration id, which never matched what the UI sends); the
+  free-text `llm_records.task_id` column resolves the task registry id first
+  and falls back to the exploration id only when no task carries that id, so a
+  colliding id can never move a record between accounts. Records without any
+  task attribution stay admin-only. `GET /api/intercept/task/{id}` is checked in
+  the ownership middleware and the body-carried `task_id` of `POST /api/assets`
+  is authorized in the handler (a foreign task answers `403`).
+- **Known limit:** the remaining surfaces keyed by another id or defaulting to
+  the shared active task — the traffic store (global, with no per-task
+  attribution), chat/conversations and the diagnostics defaults — stay
+  role-gated (viewer read-only) but are not owner-filtered yet; the first two
+  need an owner column (migration + backfill) before they can be scoped. Pass
+  `?task=<your task id>` or use an admin account for those views.
 
 ## Rollback
 

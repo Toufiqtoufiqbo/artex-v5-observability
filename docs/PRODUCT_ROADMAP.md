@@ -115,10 +115,19 @@ which is table stakes in this market.
       tasks that now belong to another account, and the process-wide active
       task is hidden from non-admins when it is foreign. Transferring a task
       immediately moves its findings and inherited history with it.
+- [x] Extend task ownership to the operations surfaces: tool-execution history
+      (`/api/commands`, `/api/commands/stats`) and the LLM-record surfaces
+      (`/api/llm/records...`, task picker, scoped delete, per-model token view)
+      are owner-scoped through the task registry (`?task=` now means the task
+      id everywhere; the free-text `llm_records.task_id` resolves registry-id
+      first, exploration-id only as a fallback). `GET /api/intercept/task/{id}`
+      is ownership-checked in the middleware and the body-carried `task_id` of
+      `POST /api/assets` is authorized in the handler.
 - [ ] Extend task ownership to the remaining data surfaces keyed by other ids
-      or using the process-wide active task (LLM records, traffic, chat and
-      diagnostics defaults): currently role-gated (viewer read-only) but not
-      owner-filtered.
+      or using the process-wide active task (traffic — a global store with no
+      per-task attribution — plus chat/conversations and diagnostics defaults,
+      which need an owner column / migration first): currently role-gated
+      (viewer read-only) but not owner-filtered.
 - [ ] Central LLM key management with a documented data-retention policy per
       provider.
 - [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and

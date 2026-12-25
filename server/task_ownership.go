@@ -28,9 +28,9 @@ func taskVisibleTo(u authUser, owner string) bool {
 }
 
 // taskPathID extracts the numeric id from /api/tasks/{id}[/...],
-// /api/task-archives/{id}[/...] or /api/exploration/findings/{id}[/...].
-// ok=false for collection routes and batch routes (non-numeric segments),
-// which are left to the handler.
+// /api/task-archives/{id}[/...], /api/exploration/findings/{id}[/...] or
+// /api/intercept/task/{id}[/...]. ok=false for collection routes and batch
+// routes (non-numeric segments), which are left to the handler.
 //
 // The segment is parsed with strconv.ParseInt exactly like the handlers do
 // (pathInt / canonicalTaskID / strconv.ParseInt all accept a leading '+'):
@@ -46,6 +46,8 @@ func taskPathID(path string) (kind string, id int64, ok bool) {
 		kind, rest = "archive", strings.TrimPrefix(path, "/api/task-archives/")
 	case strings.HasPrefix(path, "/api/exploration/findings/"):
 		kind, rest = "finding", strings.TrimPrefix(path, "/api/exploration/findings/")
+	case strings.HasPrefix(path, "/api/intercept/task/"):
+		kind, rest = "task", strings.TrimPrefix(path, "/api/intercept/task/")
 	default:
 		return "", 0, false
 	}
@@ -146,10 +148,11 @@ func (s *Server) checkPathOwner(w http.ResponseWriter, u authUser, kind string, 
 	return true
 }
 
-// findingOwnerScope returns the owner filter a findings query must apply for
-// the request's actor: empty for admins and actor-less (test) requests, the
-// caller's username for operators/viewers.
-func findingOwnerScope(r *http.Request) string {
+// ownerScope returns the owner filter an owner-scoped query must apply for the
+// request's actor: empty for admins and actor-less (test) requests, the
+// caller's username for operators/viewers. Used by the findings, commands and
+// LLM-record surfaces so non-admins only ever read their own tasks' data.
+func ownerScope(r *http.Request) string {
 	u, ok := authUserFrom(r)
 	if !ok || u.Role == db.RoleAdmin {
 		return ""

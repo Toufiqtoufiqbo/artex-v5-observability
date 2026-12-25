@@ -44,7 +44,7 @@ func findingFilterFromQuery(q url.Values) db.FindingFilter {
 // carries at least one matching finding, plus the ancestors needed to place it.
 func (s *Server) findingAssetTree(w http.ResponseWriter, r *http.Request) {
 	filter := findingFilterFromQuery(r.URL.Query())
-	filter.OwnerUsername = findingOwnerScope(r)
+	filter.OwnerUsername = ownerScope(r)
 	tree, err := s.m.pg.BuildFindingAssetTree(filter)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -62,7 +62,7 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 	page := findingPaginationParam(q.Get("page"), 1, 0)
 	limit := findingPaginationParam(q.Get("limit"), 10, 100)
 	filter := findingFilterFromQuery(q)
-	filter.OwnerUsername = findingOwnerScope(r)
+	filter.OwnerUsername = ownerScope(r)
 	groups, total, findingTotal, err := s.m.pg.ListFindingGroups(filter, page, limit)
 	if err != nil {
 		writeErr(w, 500, err.Error())

@@ -58,8 +58,8 @@ func TestFindingOwnershipHelpersUnit(t *testing.T) {
 		{"trimmed", &authUser{Username: "  alice  ", Role: pgdb.RoleOperator}, "alice"},
 	}
 	for _, tc := range scopeCases {
-		if got := findingOwnerScope(withUser(tc.u)); got != tc.want {
-			t.Errorf("findingOwnerScope(%s) = %q, want %q", tc.name, got, tc.want)
+		if got := ownerScope(withUser(tc.u)); got != tc.want {
+			t.Errorf("ownerScope(%s) = %q, want %q", tc.name, got, tc.want)
 		}
 	}
 

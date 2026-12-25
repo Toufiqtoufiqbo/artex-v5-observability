@@ -2013,7 +2013,7 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	cov, err := as.TaskCoverageWithOwnerSources(taskID, findingOwnerScope(r))
+	cov, err := as.TaskCoverageWithOwnerSources(taskID, ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2036,7 +2036,7 @@ func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	g, err := as.BuildCoverageGraphWithOwnerSources(taskID, findingOwnerScope(r))
+	g, err := as.BuildCoverageGraphWithOwnerSources(taskID, ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2097,7 +2097,7 @@ func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	rows, err := as.ListTaskScopeWithOwnerSources(taskID, findingOwnerScope(r))
+	rows, err := as.ListTaskScopeWithOwnerSources(taskID, ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2185,13 +2185,13 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	taskParam := q.Get("task")
 	dedup := strings.EqualFold(strings.TrimSpace(q.Get("dedup")), "global")
-	ownerScope := findingOwnerScope(r)
+	owner := ownerScope(r)
 	if taskParam == "" {
 		// 带 page/limit → 服务端分页 {items,total,...}；不带 → 裸数组（dashboard 汇总用，
 		// 与 intents 端点的兼容策略一致）。筛选/排序统一下推到 SQL。
 		filter := findingFilterFromQuery(q)
 		filter.DedupGlobal = dedup
-		filter.OwnerUsername = ownerScope
+		filter.OwnerUsername = owner
 		if q.Get("page") == "" && q.Get("limit") == "" {
 			var (
 				fs  []*db.DBFinding
@@ -2200,7 +2200,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			if dedup {
 				fs, _, err = s.m.pg.ListFindingsPage(filter, 1, 500)
 			} else {
-				fs, err = s.m.pg.ListFindings(500, ownerScope)
+				fs, err = s.m.pg.ListFindings(500, owner)
 			}
 			if err != nil {
 				writeErr(w, 500, err.Error())
@@ -2333,7 +2333,7 @@ func (s *Server) resolveAssetIDs(ids []int64) map[int64]*db.Asset {
 // findingStats serves the whole-table aggregates (stat cards + vuln-class filter)
 // for the paginated 发现 page.
 func (s *Server) findingStats(w http.ResponseWriter, r *http.Request) {
-	st, err := s.m.pg.FindingStatsScoped(findingOwnerScope(r))
+	st, err := s.m.pg.FindingStatsScoped(ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2425,7 +2425,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter.OwnerUsername = findingOwnerScope(r)
+	filter.OwnerUsername = ownerScope(r)
 	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
 	if err != nil {
 		writeErr(w, 500, err.Error())

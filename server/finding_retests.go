@@ -24,7 +24,7 @@ func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request
 	if pg == nil {
 		return
 	}
-	items, err := pg.ListActiveFindingRetests(r.Context(), findingOwnerScope(r))
+	items, err := pg.ListActiveFindingRetests(r.Context(), ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
