@@ -28,8 +28,14 @@ func taskVisibleTo(u authUser, owner string) bool {
 }
 
 // taskPathID extracts the numeric id from /api/tasks/{id}[/...] or
-// /api/task-archives/{id}[/...]. ok=false for collection routes, batch routes
-// (non-numeric segment) and non-canonical values, which are left to the handler.
+// /api/task-archives/{id}[/...]. ok=false for collection routes and batch
+// routes (non-numeric segments), which are left to the handler.
+//
+// The segment is parsed with strconv.ParseInt exactly like the handlers do
+// (pathInt / canonicalTaskID / strconv.ParseInt all accept a leading '+'):
+// a request such as /api/tasks/+42, or /api/tasks/%2B42 which decodes to the
+// same path segment, must resolve to the SAME task id here so it cannot skip
+// the ownership check only to be resolved to task 42 by the handler.
 func taskPathID(path string) (kind string, id int64, ok bool) {
 	var rest string
 	switch {
@@ -46,11 +52,6 @@ func taskPathID(path string) (kind string, id int64, ok bool) {
 	}
 	if seg == "" {
 		return "", 0, false
-	}
-	for _, c := range seg {
-		if c < '0' || c > '9' {
-			return "", 0, false
-		}
 	}
 	n, err := strconv.ParseInt(seg, 10, 64)
 	if err != nil || n <= 0 {

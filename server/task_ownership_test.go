@@ -51,6 +51,13 @@ func TestTaskVisibilityAndPathParsingUnit(t *testing.T) {
 		{"/api/tasks/0", "", 0, false},
 		{"/api/tasks/abc", "", 0, false},
 		{"/api/tasks/-5", "", 0, false},
+		// Leading '+' is accepted by strconv.ParseInt (and therefore by the
+		// handlers' pathInt / canonicalTaskID): the middleware must resolve it
+		// to the same task id instead of letting it slip through unchecked.
+		{"/api/tasks/+42", "task", 42, true},
+		{"/api/tasks/+42/archive", "task", 42, true},
+		{"/api/tasks/+0", "", 0, false},
+		{"/api/task-archives/+7/restore", "archive", 7, true},
 		{"/api/task-archives/7/restore", "archive", 7, true},
 		{"/api/task-archives/restore/batch", "", 0, false},
 		{"/api/users/1", "", 0, false},
@@ -156,6 +163,15 @@ func TestTaskOwnershipMiddleware(t *testing.T) {
 		{"operator cannot read foreign archive", aliceTok, http.MethodGet, "http://artex.local/api/task-archives/" + itoa(rootArchive), http.StatusForbidden},
 		{"operator cannot restore foreign archive", aliceTok, http.MethodPost, "http://artex.local/api/task-archives/" + itoa(rootArchive) + "/restore", http.StatusForbidden},
 		{"admin reads any archive", adminTok, http.MethodGet, "http://artex.local/api/task-archives/" + itoa(rootArchive), http.StatusOK},
+		// Non-canonical "+id" / "%2Bid" segments are parsed to the same id by
+		// the handlers: the middleware must own them too (no 403 bypass).
+		{"operator cannot delete foreign task via plus id", aliceTok, http.MethodDelete, "http://artex.local/api/tasks/+" + itoa(rootTask.ID), http.StatusForbidden},
+		{"operator cannot archive foreign task via plus id", aliceTok, http.MethodPost, "http://artex.local/api/tasks/+" + itoa(rootTask.ID) + "/archive", http.StatusForbidden},
+		{"operator cannot edit foreign intercept rules via plus id", aliceTok, http.MethodPost, "http://artex.local/api/tasks/+" + itoa(rootTask.ID) + "/intercept-rules", http.StatusForbidden},
+		{"encoded plus foreign task is rejected", aliceTok, http.MethodDelete, "http://artex.local/api/tasks/%2B" + itoa(rootTask.ID), http.StatusForbidden},
+		{"owner reads own task via plus id", aliceTok, http.MethodGet, "http://artex.local/api/tasks/+" + itoa(aliceTask.ID), http.StatusOK},
+		{"operator cannot restore foreign archive via plus id", aliceTok, http.MethodPost, "http://artex.local/api/task-archives/+" + itoa(rootArchive) + "/restore", http.StatusForbidden},
+		{"admin reads foreign archive via plus id", adminTok, http.MethodGet, "http://artex.local/api/task-archives/+" + itoa(rootArchive), http.StatusOK},
 	}
 	for _, tc := range cases {
 		if got := do(tc.bearer, tc.method, tc.target); got != tc.want {
