@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
 )
 
@@ -328,4 +330,77 @@ func TestTaskOwnershipBatchAndUserTransfer(t *testing.T) {
 		t.Fatalf("delete alice after transfer: %d %s", rec.Code, rec.Body.String())
 	}
 	_ = admin
+}
+
+// TestTaskOwnershipNonPrefixWrites covers handlers whose task selector is not a
+// task path or ?task=/?task_id=: POST /api/active (body id) and
+// POST /api/chat/upload?scope=task&id=..., plus spawn_task ownership precedence
+// (trusted RunInfo before parent_ref).
+func TestTaskOwnershipNonPrefixWrites(t *testing.T) {
+	s, pg := withUsersDB(t)
+	if _, err := pg.CreateFirstAdmin("root", "Root", bcryptOrFatal(t, "rootpass123")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.CreateUser("alice", "Alice", bcryptOrFatal(t, "alicepass123"), pgdb.RoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	newTask := func(owner string) *pgdb.Task {
+		t.Helper()
+		tk, err := pg.CreateTaskWithOptions("ownership non-prefix", "goal", pgdb.TaskCreateOptions{OwnerUsername: owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tk.ID)
+			_ = pg.DeleteTask(tk.ID)
+		})
+		return tk
+	}
+	rootTask := newTask("root")
+	aliceTask := newTask("alice")
+
+	// Register both in the in-memory manager for handlers that resolve tasks by id.
+	s.m.tasks = map[string]*Task{
+		itoa(rootTask.ID):  {ID: itoa(rootTask.ID), Queued: true},
+		itoa(aliceTask.ID): {ID: itoa(aliceTask.ID), Queued: true},
+	}
+	asAlice := func(method, target, body string) *http.Request {
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		return r.WithContext(withAuthUser(r.Context(), authUser{Username: "alice", Role: pgdb.RoleOperator}))
+	}
+
+	// POST /api/active: body-carried id is ownership-checked.
+	rec := httptest.NewRecorder()
+	s.setActive(rec, asAlice(http.MethodPost, "http://artex.local/api/active", `{"id":"`+itoa(rootTask.ID)+`"}`))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("setActive foreign = %d %s", rec.Code, rec.Body.String())
+	}
+	if s.m.ActiveTask() != nil {
+		t.Fatalf("foreign task became active")
+	}
+	rec = httptest.NewRecorder()
+	s.setActive(rec, asAlice(http.MethodPost, "http://artex.local/api/active", `{"id":"`+itoa(aliceTask.ID)+`"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setActive own = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// POST /api/chat/upload?scope=task&id=<foreign>: refused before any upload.
+	rec = httptest.NewRecorder()
+	s.chatUpload(rec, asAlice(http.MethodPost, "http://artex.local/api/chat/upload?scope=task&id="+itoa(rootTask.ID), ""))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("chatUpload foreign task = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// spawn_task children inherit the calling run's task owner first.
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: aliceTask.ID})
+	if got := s.taskOwnerForNewChild(ctx, itoa(rootTask.ID)); got != "alice" {
+		t.Fatalf("owner with RunInfo = %q, want alice", got)
+	}
+	if got := s.taskOwnerForNewChild(context.Background(), itoa(aliceTask.ID)); got != "alice" {
+		t.Fatalf("owner from parent_ref = %q, want alice", got)
+	}
+	unknown := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 999999999})
+	if got := s.taskOwnerForNewChild(unknown, itoa(rootTask.ID)); got != "root" {
+		t.Fatalf("owner fallback to parent_ref = %q, want root", got)
+	}
 }

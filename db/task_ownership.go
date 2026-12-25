@@ -60,11 +60,12 @@ WHERE a.id=$1`, archiveID).Scan(&owner)
 	return owner, true, nil
 }
 
-// CountTasksOwnedBy counts the alive tasks owned by username. It gates account
-// deletion so removing a user cannot silently orphan their tasks.
+// CountTasksOwnedBy counts the tasks owned by username, including soft-deleted
+// (archived) rows: an archived task keeps its owner and can be restored, so
+// deleting an account must not orphan it either.
 func (d *DB) CountTasksOwnedBy(username string) (int, error) {
 	var n int
-	err := d.QueryRow(`SELECT count(*) FROM tasks WHERE lower(COALESCE(owner_username,''))=lower($1) AND deleted_at IS NULL`,
+	err := d.QueryRow(`SELECT count(*) FROM tasks WHERE lower(COALESCE(owner_username,''))=lower($1)`,
 		strings.TrimSpace(username)).Scan(&n)
 	return n, err
 }

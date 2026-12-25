@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -122,6 +124,36 @@ func (s *Server) checkPathOwner(w http.ResponseWriter, u authUser, kind string, 
 	return true
 }
 
+// authorizeTaskAccess enforces ownership for a task already resolved by a
+// handler whose route carries the task id in a body or a non-standard query
+// parameter (so taskOwnershipMiddleware cannot see it). It writes 403/503 and
+// returns false when the caller may not act on the task.
+func (s *Server) authorizeTaskAccess(w http.ResponseWriter, r *http.Request, taskID string) bool {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return true
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusForbidden, "无权访问该任务")
+		return false
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	owner, found, err := s.m.pg.GetTaskOwner(id)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	if !found || !taskVisibleTo(u, owner) {
+		writeErr(w, http.StatusForbidden, "无权访问该任务")
+		return false
+	}
+	return true
+}
+
 // requireTaskIDsAccess gates batch task operations. Admin passes. Invalid or
 // missing ids are left to the handler's per-item errors; if any existing task is
 // owned by another account the whole request is refused (403) before any
@@ -179,24 +211,37 @@ func (s *Server) requireArchiveIDsAccess(w http.ResponseWriter, r *http.Request,
 }
 
 // taskOwnerForNewChild resolves the owner of an orchestrator-spawned task: the
-// parent_ref task's owner when present, otherwise the active task's owner.
-func (s *Server) taskOwnerForNewChild(parentRef string) string {
+// calling agent run's task (trusted RunInfo) first, then the parent_ref task,
+// then the active task.
+func (s *Server) taskOwnerForNewChild(ctx context.Context, parentRef string) string {
 	if s.m == nil || s.m.pg == nil {
 		return ""
 	}
-	target := strings.TrimSpace(parentRef)
-	if target == "" {
-		if at := s.m.ActiveTask(); at != nil {
-			target = at.ID
+	lookup := func(raw string) (string, bool) {
+		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || id <= 0 {
+			return "", false
+		}
+		owner, found, err := s.m.pg.GetTaskOwner(id)
+		if err != nil || !found {
+			return "", false
+		}
+		return owner, true
+	}
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		if owner, ok := lookup(strconv.FormatInt(ri.TaskID, 10)); ok {
+			return owner
 		}
 	}
-	id, err := strconv.ParseInt(target, 10, 64)
-	if err != nil || id <= 0 {
-		return ""
+	if target := strings.TrimSpace(parentRef); target != "" {
+		if owner, ok := lookup(target); ok {
+			return owner
+		}
 	}
-	owner, found, err := s.m.pg.GetTaskOwner(id)
-	if err != nil || !found {
-		return ""
+	if at := s.m.ActiveTask(); at != nil {
+		if owner, ok := lookup(at.ID); ok {
+			return owner
+		}
 	}
-	return owner
+	return ""
 }

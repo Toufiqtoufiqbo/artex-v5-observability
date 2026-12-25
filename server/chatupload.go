@@ -65,10 +65,17 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
+		t := s.m.ResolveTask(id)
+		if t == nil {
 			writeErr(w, 404, "task not found")
 			return
 		}
+		// scope=task&id=<task id> is not visible to taskOwnershipMiddleware;
+		// refuse uploads into another account's task workdir.
+		if !s.authorizeTaskAccess(w, r, t.ID) {
+			return
+		}
+		id = t.ID // normalize "active" to the concrete task id
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, "任务正在删除，无法上传附件")
 			return

@@ -282,7 +282,7 @@ func (s *Server) transferUserTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.EqualFold(from.Username, to.Username) {
-		writeErr(w, http.StatusBadRequest, "目标用户不能是当前用户")
+		writeErr(w, http.StatusBadRequest, "不能将任务转移给该用户本身")
 		return
 	}
 	moved, err := pg.ReassignTaskOwnership(from.Username, to.Username)

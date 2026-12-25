@@ -1294,16 +1294,26 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if !s.m.SetActive(req.ID) {
+	t, ok := s.m.Task(req.ID)
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	// The body-carried id is not visible to taskOwnershipMiddleware, so the
+	// ownership check lives here.
+	if !s.authorizeTaskAccess(w, r, t.ID) {
+		return
+	}
+	if !s.m.SetActive(t.ID) {
 		writeErr(w, 404, "task not found")
 		return
 	}
 	// resume the engine for the opened task (idempotent — no-op if already running).
 	// 排队中的任务:仅设为活跃可查看,不启动引擎(维持并发上限,由 reconcile 补位)。
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
+	if !t.lifecycleSnapshot().Queued {
 		s.engine.Run(s.ctx, t)
 	}
-	writeJSON(w, 200, map[string]any{"active": req.ID})
+	writeJSON(w, 200, map[string]any{"active": t.ID})
 }
 
 // control pauses/resumes a task's autonomous execution (planner + workers).

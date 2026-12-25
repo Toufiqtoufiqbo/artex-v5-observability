@@ -89,7 +89,7 @@ func TestTaskOwnershipLifecycle(t *testing.T) {
 		t.Fatalf("TaskOwners = %v", map[int64]string{taskA.ID: owners[taskA.ID], taskLegacy.ID: owners[taskLegacy.ID]})
 	}
 
-	// Count is case-insensitive and scoped to alive tasks.
+	// Count is case-insensitive.
 	if n, err := d.CountTasksOwnedBy("ALICE"); err != nil || n != 1 {
 		t.Fatalf("CountTasksOwnedBy(ALICE) = %d,%v", n, err)
 	}
@@ -98,6 +98,20 @@ func TestTaskOwnershipLifecycle(t *testing.T) {
 	}
 	if n, err := d.CountTasksOwnedBy("nobody"); err != nil || n != 0 {
 		t.Fatalf("CountTasksOwnedBy(nobody) = %d,%v", n, err)
+	}
+
+	// Soft-deleted (archived) rows still count so deleting the account cannot
+	// orphan a restorable archive; a transfer moves them too.
+	archived, err := d.CreateTaskWithOptions("ownership-archived", "goal", TaskCreateOptions{OwnerUsername: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, archived.ID) }()
+	if _, err := d.Exec(`UPDATE tasks SET deleted_at=now(), archived_at=now() WHERE id=$1`, archived.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := d.CountTasksOwnedBy("alice"); err != nil || n != 2 {
+		t.Fatalf("CountTasksOwnedBy(alice, archived included) = %d,%v, want 2", n, err)
 	}
 
 	// Cold archives resolve ownership through their task and honour the filter.
@@ -144,11 +158,11 @@ func TestTaskOwnershipLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	moved, err := d.ReassignTaskOwnership("ALICE", "own-admin")
-	if err != nil || moved != 1 {
-		t.Fatalf("ReassignTaskOwnership = %d,%v", moved, err)
+	if err != nil || moved != 2 {
+		t.Fatalf("ReassignTaskOwnership = %d,%v, want 2", moved, err)
 	}
-	if n, err := d.CountTasksOwnedBy("own-admin"); err != nil || n != adminCountBefore+1 {
-		t.Fatalf("CountTasksOwnedBy(own-admin) after transfer = %d,%v, want %d", n, err, adminCountBefore+1)
+	if n, err := d.CountTasksOwnedBy("own-admin"); err != nil || n != adminCountBefore+2 {
+		t.Fatalf("CountTasksOwnedBy(own-admin) after transfer = %d,%v, want %d", n, err, adminCountBefore+2)
 	}
 	gotA, _ = d.GetTask(taskA.ID)
 	if gotA.OwnerUsername != "own-admin" {

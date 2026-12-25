@@ -91,14 +91,16 @@ which is table stakes in this market.
 - [x] Per-user task ownership for the task lifecycle. `tasks.owner_username`
       (case-insensitive; pre-existing rows are backfilled to the oldest active
       admin by `migrateTaskOwnership`). API-created tasks are stamped with the
-      caller; orchestrator-spawned tasks inherit the parent/active task owner.
+      caller; orchestrator-spawned tasks inherit the calling run's task owner
+      (trusted run attribution), then the `parent_ref`/active task owner.
       Admin sees every task; operator/viewer only their own (legacy unowned
       rows are admin-only). Enforced on the task list, `/api/tasks/{id}...` and
       `/api/task-archives/{id}...`, explicit `?task=`/`?task_id=` selectors,
-      source-task references, batch control/category/archive requests and the
-      archive list. Deleting a user who still owns tasks is refused (409);
-      admin-only `POST /api/users/{id}/transfer-tasks` moves them first (UI:
-      转移任务 dialog on /system/users).
+      `POST /api/active` and `POST /api/chat/upload?scope=task`, source-task
+      references, batch control/category/archive requests and the archive
+      list. Deleting a user who still owns tasks (including archived ones) is
+      refused (409); admin-only `POST /api/users/{id}/transfer-tasks` moves
+      them first (UI: 转移任务 dialog on /system/users).
 - [ ] Extend task ownership to data surfaces keyed by other ids or using the
       process-wide active task (findings, LLM records, traffic, chat and
       diagnostics defaults): currently role-gated (viewer read-only) but not

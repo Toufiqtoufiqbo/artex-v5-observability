@@ -152,18 +152,21 @@ Tasks now belong to an account (`tasks.owner_username`).
   (or `ARTEX` when no account exists yet). Tasks that still have no owner are
   visible to admins only. Nothing is deleted.
 - **Creation:** `POST /api/tasks` stamps the signed-in account as owner.
-  Orchestrator `spawn_task` children inherit the `parent_ref` task's owner (or
-  the active task's owner). Internal tasks created by benchmarks/CLI without an
+  Orchestrator `spawn_task` children inherit the calling agent run's task owner
+  (trusted run attribution), then the `parent_ref` task's owner, then the
+  active task's owner. Internal tasks created by benchmarks/CLI without an
   owner are admin-only and get the oldest admin on the next restart.
 - **Visibility:** `admin` sees and manages every task. `operator` and `viewer`
   see only tasks they own (case-insensitive). Enforced on `GET /api/tasks`,
   project task fields (`owner_username`), every `/api/tasks/{id}...` and
   `/api/task-archives/{id}...` route, explicit `?task=<id>` / `?task_id=<id>`
-  selectors, `source_task_ids` references, the batch control / category /
-  archive endpoints, and the `/api/task-archives` list. A foreign task answers
-  `403` (audited); a missing task still answers `404`.
+  selectors, `POST /api/active`, `POST /api/chat/upload?scope=task`,
+  `source_task_ids` references, the batch control / category / archive
+  endpoints, and the `/api/task-archives` list. A foreign task answers `403`
+  (audited); a missing task still answers `404`.
 - **Deleting an account that still owns tasks is refused** with `409` and the
-  task count. Transfer them first with the admin-only
+  task count. Archived tasks keep their owner and count too, and a transfer
+  moves them as well. Transfer first with the admin-only
   `POST /api/users/{id}/transfer-tasks` body `{"to": "<username>"}` (or the
   转移任务 button on `/system/users`), then delete the account.
 - **Known limit:** read surfaces that are keyed by another id or default to the
