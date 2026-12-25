@@ -89,16 +89,28 @@ func (d *DB) ReassignTaskOwnership(fromUsername, toUsername string) (int64, erro
 	return res.RowsAffected()
 }
 
+// oldestActiveAdmin returns the username of the oldest enabled admin account,
+// or "ARTEX" when no account exists yet. Shared by the Level-2 backfills
+// (tasks and conversations): pre-existing unattributed rows belong to whoever
+// administers the installation.
+func oldestActiveAdmin(d *DB) (string, error) {
+	var username string
+	err := d.QueryRow(`SELECT username FROM users WHERE role='admin' AND NOT disabled ORDER BY id LIMIT 1`).Scan(&username)
+	if err == nil {
+		return username, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	return "ARTEX", nil
+}
+
 // migrateTaskOwnership backfills pre-Level-2 tasks (empty owner) to the oldest
 // active admin, falling back to "ARTEX" when no account exists yet. It is
 // idempotent: rows that already have an owner are never touched.
 func (d *DB) migrateTaskOwnership() error {
-	admin := "ARTEX"
-	var username string
-	err := d.QueryRow(`SELECT username FROM users WHERE role='admin' AND NOT disabled ORDER BY id LIMIT 1`).Scan(&username)
-	if err == nil {
-		admin = username
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	admin, err := oldestActiveAdmin(d)
+	if err != nil {
 		return err
 	}
 	_, err = d.Exec(`UPDATE tasks SET owner_username=$1 WHERE COALESCE(owner_username,'')=''`, admin)

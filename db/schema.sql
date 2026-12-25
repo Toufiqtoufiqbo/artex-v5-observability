@@ -1020,6 +1020,12 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
+-- Level 2: owning account (username, case-insensitive). '' = unattributed
+-- (legacy rows are backfilled: retest conversations inherit the finding task's
+-- owner, everything else goes to the oldest active admin). Chat threads are
+-- per-user data: non-admins only ever see their own.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS owner_username TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_conversations_owner ON conversations(lower(owner_username));
 CREATE INDEX IF NOT EXISTS idx_conversations_llm_profile ON conversations(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned_at DESC) WHERE pinned_at IS NOT NULL;
 DROP TRIGGER IF EXISTS trg_conversations_upd ON conversations;

@@ -56,7 +56,7 @@ func (s *Server) pgListConversations(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	cs, err := pg.ListConversations()
+	cs, err := pg.ListConversations(ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -115,7 +115,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("标题最多 %d 个字符", maxConversationTitleRunes))
 		return
 	}
-	c, err := pg.CreateConversation(req.AgentKey, title, req.LLMProfileID)
+	c, err := pg.CreateConversation(req.AgentKey, title, req.LLMProfileID, ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -165,6 +165,12 @@ func (s *Server) convByID(w http.ResponseWriter, r *http.Request) (*db.DB, *db.C
 	}
 	if c == nil {
 		writeErr(w, 404, "conversation not found")
+		return nil, nil, false
+	}
+	// Chat threads are per-user data: every route resolving a conversation by
+	// id goes through here, so the ownership check lives in one place.
+	if u, ok := authUserFrom(r); ok && !taskVisibleTo(u, c.OwnerUsername) {
+		writeErr(w, http.StatusForbidden, "无权访问该会话")
 		return nil, nil, false
 	}
 	return pg, c, true
@@ -272,6 +278,22 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	if len(ids) == 0 || len(ids) > maxConversationDeleteBatch {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("ids 数量必须为 1-%d", maxConversationDeleteBatch))
 		return
+	}
+	// Batch gate: any foreign conversation refuses the whole request before a
+	// single cancel/delete runs (missing ids are left to the per-item report).
+	if u, ok := authUserFrom(r); ok && u.Role != db.RoleAdmin {
+		owners, err := pg.GetConversationOwners(ids)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for _, id := range ids {
+			owner, exists := owners[id]
+			if exists && !taskVisibleTo(u, owner) {
+				writeErr(w, http.StatusForbidden, "无权访问该会话")
+				return
+			}
+		}
 	}
 	for _, id := range ids {
 		s.cancelConversation(id)
@@ -802,7 +824,15 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		}
 	}()
 	pg := s.m.pg
-	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
+	// Triggered fires belong to the task that fired them (Level 2 per-user
+	// isolation); unattributed fires stay admin-only.
+	owner := ""
+	if item.taskID > 0 {
+		if o, _, err := pg.GetTaskOwner(item.taskID); err == nil {
+			owner = o
+		}
+	}
+	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil, owner)
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
 		return

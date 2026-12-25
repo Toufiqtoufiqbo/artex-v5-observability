@@ -196,11 +196,20 @@ Tasks now belong to an account (`tasks.owner_username`).
   task attribution stay admin-only. `GET /api/intercept/task/{id}` is checked in
   the ownership middleware and the body-carried `task_id` of `POST /api/assets`
   is authorized in the handler (a foreign task answers `403`).
+- **Chat threads follow their owner.** `conversations.owner_username` (added by
+  the startup migration; nothing is deleted). Backfill: retest threads inherit
+  the owner of the retested finding's task (an admin task transfer moves the
+  thread with it), every other unattributed thread goes to the oldest active
+  admin — the same policy as tasks. New threads are stamped with the
+  signed-in account; agent-triggered fires belong to the task that fired them.
+  `GET /api/conversations`, the per-thread routes (rename / profile / messages /
+  message detail / stop / send / delete), the batch delete, the conversation
+  token summaries and the side-question parent check are owner scoped: a foreign
+  thread answers `403 无权访问该会话`.
 - **Known limit:** the remaining surfaces keyed by another id or defaulting to
   the shared active task — the traffic store (global, with no per-task
-  attribution), chat/conversations and the diagnostics defaults — stay
-  role-gated (viewer read-only) but are not owner-filtered yet; the first two
-  need an owner column (migration + backfill) before they can be scoped. Pass
+  attribution) and the diagnostics defaults (cross-task telemetry aggregates) —
+  stay role-gated (viewer read-only) but are not owner-filtered yet; pass
   `?task=<your task id>` or use an admin account for those views.
 
 ## Rollback
