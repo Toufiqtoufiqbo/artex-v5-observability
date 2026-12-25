@@ -168,16 +168,25 @@ func scanDedupFindings(rows interface {
 
 // ListFindings returns all findings (newest first), joined with task description.
 // Kept for the dashboard's summary; the paginated 发现 page uses ListFindingsPage.
-func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
+// A non-empty owner restricts the result to findings whose task is owned by that
+// username (case-insensitive); unowned and task-less findings are then excluded.
+func (d *DB) ListFindings(limit int, owner string) ([]*DBFinding, error) {
 	if limit <= 0 {
 		limit = 500
+	}
+	where := ""
+	var args []any
+	args = append(args, limit)
+	if owner = strings.TrimSpace(owner); owner != "" {
+		where = ` WHERE lower(COALESCE(t.owner_username,'')) = lower($2)`
+		args = append(args, owner)
 	}
 	rows, err := d.Query(`
 		SELECT `+findingSelectCols+`
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		LEFT JOIN tasks t ON f.task_id = t.id`+where+`
 		ORDER BY f.created_at DESC
-		LIMIT $1`, limit)
+		LIMIT $1`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +214,12 @@ type FindingFilter struct {
 	// per-task (task evidence is never lost); only this read path presents a
 	// unique-finding view for dashboards and metrics.
 	DedupGlobal bool
+
+	// OwnerUsername, when non-empty, restricts the result to findings whose task
+	// belongs to that account (case-insensitive). Findings with no task and
+	// findings of legacy unowned tasks never match; empty means unrestricted
+	// (admins and internal aggregates).
+	OwnerUsername string
 
 	// 下面三个由 applyAssetScope 从 AssetScope 解析而来,调用方不用设置。
 	assetIDs  []int64 // 子树里所有资产 id
@@ -239,6 +254,10 @@ func (f FindingFilter) where() (string, []any) {
 	} else if tid, err := strconv.ParseInt(f.TaskID, 10, 64); err == nil && tid > 0 {
 		args = append(args, tid)
 		conds = append(conds, fmt.Sprintf("f.task_id = $%d", len(args)))
+	}
+	if owner := strings.TrimSpace(f.OwnerUsername); owner != "" {
+		args = append(args, owner)
+		conds = append(conds, fmt.Sprintf("lower(COALESCE(t.owner_username,'')) = lower($%d)", len(args)))
 	}
 	// 资产筛选:asset_ids 是 jsonb 数组,@> ANY(...) 能走 idx_findings_asset_ids。
 	switch {
@@ -558,7 +577,12 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		q = `SELECT ` + cols + `
 			FROM findings f
 			LEFT JOIN tasks t ON f.task_id = t.id
-			WHERE f.id IN (` + strings.Join(ph, ",") + `)
+			WHERE f.id IN (` + strings.Join(ph, ",") + `)`
+		if owner := strings.TrimSpace(f.OwnerUsername); owner != "" {
+			args = append(args, owner)
+			q += fmt.Sprintf(` AND lower(COALESCE(t.owner_username,'')) = lower($%d)`, len(args))
+		}
+		q += `
 			` + order
 	} else {
 		scoped, err := d.applyAssetScope(f)
@@ -622,19 +646,40 @@ type FindingTaskOption struct {
 // FindingStats returns whole-table counts (by severity + pending) and the sorted
 // set of distinct vuln classes.
 func (d *DB) FindingStats() (*FindingStats, error) {
+	return d.FindingStatsScoped("")
+}
+
+// FindingStatsScoped is FindingStats restricted to findings whose task belongs
+// to owner (case-insensitive). Empty owner means the whole table. Findings with
+// no task, and archived aggregates of tasks owned by someone else, are excluded
+// when owner is set.
+func (d *DB) FindingStatsScoped(owner string) (*FindingStats, error) {
+	owner = strings.TrimSpace(owner)
+	ownerCond := ""
+	var ownerArgs []any
+	if owner != "" {
+		ownerCond = ` AND lower(COALESCE(t.owner_username,'')) = lower($1)`
+		ownerArgs = []any{owner}
+	}
 	st := &FindingStats{VulnClasses: []string{}, Tasks: []FindingTaskOption{}}
 	err := d.QueryRow(`SELECT
 		COUNT(*),
-		COUNT(*) FILTER (WHERE status = 'pending'),
-		COUNT(*) FILTER (WHERE severity = 'critical'),
-		COUNT(*) FILTER (WHERE severity = 'high'),
-		COUNT(*) FILTER (WHERE severity = 'medium'),
-		COUNT(*) FILTER (WHERE severity = 'low')
-		FROM findings`).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
+		COUNT(*) FILTER (WHERE f.status = 'pending'),
+		COUNT(*) FILTER (WHERE f.severity = 'critical'),
+		COUNT(*) FILTER (WHERE f.severity = 'high'),
+		COUNT(*) FILTER (WHERE f.severity = 'medium'),
+		COUNT(*) FILTER (WHERE f.severity = 'low')
+		FROM findings f
+		LEFT JOIN tasks t ON f.task_id = t.id
+		WHERE TRUE`+ownerCond, ownerArgs...).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := d.Query(`SELECT DISTINCT vulnclass FROM findings WHERE vulnclass <> '' ORDER BY vulnclass`)
+	rows, err := d.Query(`SELECT DISTINCT f.vulnclass
+		FROM findings f
+		LEFT JOIN tasks t ON f.task_id = t.id
+		WHERE f.vulnclass <> ''`+ownerCond+`
+		ORDER BY f.vulnclass`, ownerArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -654,9 +699,9 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	trows, err := d.Query(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
-		WHERE f.task_id IS NOT NULL
+		WHERE f.task_id IS NOT NULL`+ownerCond+`
 		GROUP BY f.task_id, t.name, t.description
-		ORDER BY MAX(f.created_at) DESC`)
+		ORDER BY MAX(f.created_at) DESC`, ownerArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -671,7 +716,7 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	if err := trows.Err(); err != nil {
 		return nil, err
 	}
-	archived, err := d.archivedTaskAggregates()
+	archived, err := d.archivedTaskAggregatesScoped(owner)
 	if err != nil {
 		return nil, err
 	}
@@ -722,6 +767,25 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	}
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 	return f, nil
+}
+
+// GetFindingOwner resolves the owner of the task a finding belongs to. found is
+// false when no finding has that id; owner is empty for findings without a task
+// and for findings whose task has no owner (both admin-only). It backs the task
+// ownership middleware for /api/exploration/findings/{id}... routes.
+func (d *DB) GetFindingOwner(id int64) (owner string, found bool, err error) {
+	var raw sql.NullString
+	err = d.QueryRow(`SELECT t.owner_username
+		FROM findings f
+		LEFT JOIN tasks t ON t.id = f.task_id
+		WHERE f.id = $1`, id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimSpace(raw.String), true, nil
 }
 
 // DeleteFinding removes a finding entirely: the standalone findings row and its

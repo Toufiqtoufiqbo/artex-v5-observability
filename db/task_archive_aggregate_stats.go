@@ -19,7 +19,13 @@ type taskArchiveAggregate struct {
 }
 
 func (d *DB) archivedTaskAggregates() ([]taskArchiveAggregate, error) {
-	rawItems, err := d.ArchivedAggregateStats()
+	return d.archivedTaskAggregatesScoped("")
+}
+
+// archivedTaskAggregatesScoped decodes archive aggregates, optionally limited to
+// archives owned by owner (empty = all archives).
+func (d *DB) archivedTaskAggregatesScoped(owner string) ([]taskArchiveAggregate, error) {
+	rawItems, err := d.ArchivedAggregateStatsScoped(owner)
 	if err != nil {
 		return nil, err
 	}

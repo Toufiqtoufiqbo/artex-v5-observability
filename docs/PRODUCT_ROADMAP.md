@@ -101,8 +101,22 @@ which is table stakes in this market.
       list. Deleting a user who still owns tasks (including archived ones) is
       refused (409); admin-only `POST /api/users/{id}/transfer-tasks` moves
       them first (UI: 转移任务 dialog on /system/users).
-- [ ] Extend task ownership to data surfaces keyed by other ids or using the
-      process-wide active task (findings, LLM records, traffic, chat and
+- [x] Extend task ownership to the findings read surfaces. Findings are scoped
+      through their task's owner (`lower(COALESCE(t.owner_username,''))`):
+      global list / paginated / global-dedup, groups, asset tree, export
+      (filtered + selected ids), stats (live + cold archive aggregates),
+      active-retest list, and per-finding detail / lineage / patch / delete /
+      deepen / retests / traffic all enforce ownership at the handler
+      (`authorizeFindingAccess`, plus `?task=` / `?context_task=` selectors via
+      `resolveVisibleTask` / `authorizeTaskAccess`); `/api/exploration/findings/{id}...`
+      is ownership-checked in the middleware (403 无权访问该漏洞). Task-scoped
+      read surfaces (activity feed/history/detail, intents, exploration graph,
+      coverage / scope / asset refs) hide inherited data from direct source
+      tasks that now belong to another account, and the process-wide active
+      task is hidden from non-admins when it is foreign. Transferring a task
+      immediately moves its findings and inherited history with it.
+- [ ] Extend task ownership to the remaining data surfaces keyed by other ids
+      or using the process-wide active task (LLM records, traffic, chat and
       diagnostics defaults): currently role-gated (viewer read-only) but not
       owner-filtered.
 - [ ] Central LLM key management with a documented data-retention policy per

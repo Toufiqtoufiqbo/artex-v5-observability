@@ -62,6 +62,17 @@ func TestTaskVisibilityAndPathParsingUnit(t *testing.T) {
 		{"/api/task-archives/restore/batch", "", 0, false},
 		{"/api/users/1", "", 0, false},
 		{"/api/exploration/findings", "", 0, false},
+		{"/api/exploration/findings/42", "finding", 42, true},
+		{"/api/exploration/findings/42/deepen", "finding", 42, true},
+		{"/api/exploration/findings/42/retests", "finding", 42, true},
+		{"/api/exploration/findings/42/traffic", "finding", 42, true},
+		{"/api/exploration/findings/42/traffic/9/body", "finding", 42, true},
+		{"/api/exploration/findings/0", "", 0, false},
+		{"/api/exploration/findings/groups", "", 0, false},
+		{"/api/exploration/findings/asset-tree", "", 0, false},
+		{"/api/exploration/findings/stats", "", 0, false},
+		{"/api/exploration/findings/export", "", 0, false},
+		{"/api/exploration/findings/retests/active", "", 0, false},
 	}
 	for _, tc := range paths {
 		kind, id, ok := taskPathID(tc.path)
@@ -114,6 +125,19 @@ func TestTaskOwnershipMiddleware(t *testing.T) {
 	rootArchive := newArchive(rootTask.ID, "ownership root archive")
 	aliceArchive := newArchive(aliceTask.ID, "ownership alice archive")
 
+	addFinding := func(taskID int64, name string) int64 {
+		t.Helper()
+		id, err := pg.AddFinding(taskID, 0, "ownership middleware finding", name, pgdb.SeverityHigh, name, "", "test", nil)
+		if err != nil {
+			t.Fatalf("add finding %s: %v", name, err)
+		}
+		t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM findings WHERE id=$1`, id) })
+		return id
+	}
+	aliceFinding := addFinding(aliceTask.ID, "middleware alice finding")
+	rootFinding := addFinding(rootTask.ID, "middleware root finding")
+	orphanFinding := addFinding(0, "middleware orphan finding")
+
 	tok := func(username, role string) string {
 		tk, err := signJWTFor(s.jwtKey, username, role)
 		if err != nil {
@@ -155,7 +179,22 @@ func TestTaskOwnershipMiddleware(t *testing.T) {
 		{"explicit task selector own", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings?task=" + itoa(aliceTask.ID), http.StatusOK},
 		{"explicit task selector foreign", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings?task=" + itoa(rootTask.ID), http.StatusForbidden},
 		{"explicit task_id selector foreign", aliceTok, http.MethodGet, "http://artex.local/api/assets?task_id=" + itoa(bobTask.ID), http.StatusForbidden},
-		{"active selector is left to the handler", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings?task=active", http.StatusOK},
+		{"active selector with no active task falls through", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings?task=active", http.StatusOK},
+		{"owner reads own finding", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(aliceFinding), http.StatusOK},
+		{"owner lists own finding retests", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(aliceFinding) + "/retests", http.StatusOK},
+		{"operator cannot read foreign finding", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(rootFinding), http.StatusForbidden},
+		{"operator cannot patch foreign finding", aliceTok, http.MethodPatch, "http://artex.local/api/exploration/findings/" + itoa(rootFinding), http.StatusForbidden},
+		{"operator cannot delete foreign finding", aliceTok, http.MethodDelete, "http://artex.local/api/exploration/findings/" + itoa(rootFinding), http.StatusForbidden},
+		{"operator cannot deepen foreign finding", aliceTok, http.MethodPost, "http://artex.local/api/exploration/findings/" + itoa(rootFinding) + "/deepen", http.StatusForbidden},
+		{"operator cannot list foreign finding retests", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(rootFinding) + "/retests", http.StatusForbidden},
+		{"operator cannot start foreign finding retest", aliceTok, http.MethodPost, "http://artex.local/api/exploration/findings/" + itoa(rootFinding) + "/retests", http.StatusForbidden},
+		{"operator cannot read foreign finding traffic", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(rootFinding) + "/traffic", http.StatusForbidden},
+		{"operator cannot read taskless finding", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(orphanFinding), http.StatusForbidden},
+		{"admin reads any finding", adminTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(rootFinding), http.StatusOK},
+		{"admin reads taskless finding", adminTok, http.MethodGet, "http://artex.local/api/exploration/findings/" + itoa(orphanFinding), http.StatusOK},
+		{"missing finding falls through to the handler", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/999999999", http.StatusOK},
+		{"active retests collection is not a finding path", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/retests/active", http.StatusOK},
+		{"finding groups collection is not a finding path", aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings/groups", http.StatusOK},
 		{"missing task falls through to the handler", aliceTok, http.MethodGet, "http://artex.local/api/tasks/999999999", http.StatusOK},
 		{"non-numeric task path falls through", aliceTok, http.MethodGet, "http://artex.local/api/tasks/not-a-number", http.StatusOK},
 		{"non-task path untouched", aliceTok, http.MethodPost, "http://artex.local/api/chat", http.StatusOK},
@@ -191,6 +230,31 @@ func TestTaskOwnershipMiddleware(t *testing.T) {
 		if e.Role != pgdb.RoleOperator {
 			t.Errorf("denied entry role = %q, want operator", e.Role)
 		}
+	}
+
+	// ?task=active resolves to the process-wide active task; when that task is
+	// foreign, non-admins are refused before the handler can leak its state.
+	s.m.tasks = map[string]*Task{itoa(rootTask.ID): {ID: itoa(rootTask.ID)}}
+	s.m.active = itoa(rootTask.ID)
+	t.Cleanup(func() {
+		s.m.active = ""
+		s.m.tasks = nil
+	})
+	if got := do(aliceTok, http.MethodGet, "http://artex.local/api/exploration/findings?task=active"); got != http.StatusForbidden {
+		t.Errorf("foreign active selector for operator: status=%d want %d", got, http.StatusForbidden)
+	}
+	if got := do(aliceTok, http.MethodGet, "http://artex.local/api/tasks?task=active"); got != http.StatusForbidden {
+		t.Errorf("foreign active selector for operator (tasks): status=%d want %d", got, http.StatusForbidden)
+	}
+	if got := do(adminTok, http.MethodGet, "http://artex.local/api/exploration/findings?task=active"); got != http.StatusOK {
+		t.Errorf("foreign active selector for admin: status=%d want %d", got, http.StatusOK)
+	}
+	findingDenied, err := pg.ListAudit(pgdb.AuditQuery{PathPrefix: "/api/exploration/findings/", Status: http.StatusForbidden, Actor: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findingDenied) < 2 {
+		t.Fatalf("audited finding ownership denials = %d, want >= 2", len(findingDenied))
 	}
 }
 

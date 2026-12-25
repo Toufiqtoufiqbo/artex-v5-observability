@@ -383,18 +383,34 @@ func hostPortOf(n *CoverageGraphNode) (string, int) {
 // with current-or-source fact anchors reflected in Tested. The legacy expID
 // argument is retained for API compatibility; the task registry is authoritative.
 func (s *AssetStore) BuildCoverageGraph(taskID, _ int64) (*CoverageGraphData, error) {
+	return s.buildCoverageGraph(taskID, "")
+}
+
+// BuildCoverageGraphWithOwnerSources is BuildCoverageGraph restricted to direct
+// source tasks owned by owner (case-insensitive). Empty owner means all sources.
+func (s *AssetStore) BuildCoverageGraphWithOwnerSources(taskID int64, owner string) (*CoverageGraphData, error) {
+	return s.buildCoverageGraph(taskID, strings.TrimSpace(owner))
+}
+
+func (s *AssetStore) buildCoverageGraph(taskID int64, owner string) (*CoverageGraphData, error) {
 	g := &CoverageGraphData{Nodes: []CoverageGraphNode{}, Edges: []CoverageGraphEdge{}}
 	if taskID <= 0 {
 		return g, nil
 	}
-	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
+	cte := contextCoverageCTE
+	args := []any{taskID}
+	if owner != "" {
+		cte = ownerContextCoverageCTE
+		args = append(args, owner)
+	}
+	rows, err := s.db.Query(`WITH `+cte+`
 SELECT a.id, a.type, COALESCE(a.company_id,0),
        COALESCE(a.domain,''), COALESCE(a.root_domain,''), COALESCE(a.ip,''),
        COALESCE(a.url,''), COALESCE(a.port,0), COALESCE(a.service_type,''),
        COALESCE(a.app_name,''), COALESCE(a.page_title,''), COALESCE(a.status_code,0),
        (a.id IN (SELECT asset_id FROM tested)) AS tested
 FROM assets a JOIN target t ON t.id = a.id
-ORDER BY a.id`, taskID)
+ORDER BY a.id`, args...)
 	if err != nil {
 		return nil, err
 	}

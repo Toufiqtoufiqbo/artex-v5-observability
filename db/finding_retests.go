@@ -43,9 +43,23 @@ type ActiveFindingRetest struct {
 	Status         string `json:"status"`
 }
 
-func (d *DB) ListActiveFindingRetests(ctx context.Context) ([]ActiveFindingRetest, error) {
-	rows, err := d.QueryContext(ctx, `SELECT id, finding_id, conversation_id, status FROM finding_retests
-	WHERE status IN ('pending','running') AND conversation_id IS NOT NULL ORDER BY id`)
+// ListActiveFindingRetests returns pending/running retests. A non-empty owner
+// restricts the list to retests of findings whose task is owned by that username
+// (case-insensitive); empty = all retests (admin and internal callers).
+func (d *DB) ListActiveFindingRetests(ctx context.Context, owner string) ([]ActiveFindingRetest, error) {
+	owner = strings.TrimSpace(owner)
+	q := `SELECT r.id, r.finding_id, r.conversation_id, r.status
+	FROM finding_retests r
+	JOIN findings f ON f.id=r.finding_id
+	LEFT JOIN tasks t ON t.id=f.task_id
+	WHERE r.status IN ('pending','running') AND r.conversation_id IS NOT NULL`
+	var args []any
+	if owner != "" {
+		q += ` AND lower(COALESCE(t.owner_username,''))=lower($1)`
+		args = append(args, owner)
+	}
+	q += ` ORDER BY r.id`
+	rows, err := d.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
