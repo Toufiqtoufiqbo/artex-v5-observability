@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -9,6 +10,7 @@ import (
 // rows) with its profile + created_at, used to merge conversation usage into the
 // dashboard's per-profile / daily token stats (which otherwise cover only tasks).
 type ConvTokenSummary struct {
+	ConversationID   int64  `json:"conversation_id"`
 	LLMProfileID     *int64 `json:"llm_profile_id"`
 	CreatedAt        string `json:"created_at"`
 	InputTokens      int    `json:"input_tokens"`
@@ -18,15 +20,23 @@ type ConvTokenSummary struct {
 }
 
 // ConversationTokenSummaries returns one row per conversation with its summed
-// result-row token usage (0 for conversations with no completed run yet).
-func (d *DB) ConversationTokenSummaries() ([]ConvTokenSummary, error) {
-	rows, err := d.Query(`
-SELECT c.llm_profile_id, c.created_at::text,
+// result-row token usage (0 for conversations with no completed run yet). owner,
+// when non-empty, restricts the rows to conversations owned by that username
+// (case-insensitive): token spend is per-user data.
+func (d *DB) ConversationTokenSummaries(owner string) ([]ConvTokenSummary, error) {
+	q := `
+SELECT c.id, c.llm_profile_id, c.created_at::text,
        COALESCE(sum(ca.input_tokens),0), COALESCE(sum(ca.output_tokens),0),
        COALESCE(sum(ca.cache_read_tokens),0), COALESCE(sum(ca.cache_write_tokens),0)
 FROM conversations c
-LEFT JOIN conversation_activities ca ON ca.conversation_id = c.id AND ca.kind = 'result'
-GROUP BY c.id`)
+LEFT JOIN conversation_activities ca ON ca.conversation_id = c.id AND ca.kind = 'result'`
+	var args []any
+	if owner = strings.TrimSpace(owner); owner != "" {
+		q += ` WHERE lower(COALESCE(c.owner_username,''))=lower($1)`
+		args = append(args, owner)
+	}
+	q += ` GROUP BY c.id`
+	rows, err := d.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +45,7 @@ GROUP BY c.id`)
 	for rows.Next() {
 		var s ConvTokenSummary
 		var pid sql.NullInt64
-		if err := rows.Scan(&pid, &s.CreatedAt, &s.InputTokens, &s.OutputTokens, &s.CacheReadTokens, &s.CacheWriteTokens); err != nil {
+		if err := rows.Scan(&s.ConversationID, &pid, &s.CreatedAt, &s.InputTokens, &s.OutputTokens, &s.CacheReadTokens, &s.CacheWriteTokens); err != nil {
 			return nil, err
 		}
 		if pid.Valid {
@@ -48,16 +58,19 @@ GROUP BY c.id`)
 }
 
 // Conversation is one ChatGPT-style chat thread bound to an agent key. It lives
-// independent of the pentest exploration graph — see schema.sql §I.
+// independent of the pentest exploration graph — see schema.sql §I. Owner is
+// the owning account (Level 2 per-user isolation); an empty owner means
+// unattributed (admin-only until backfilled).
 type Conversation struct {
-	ID           int64      `json:"id"`
-	AgentKey     string     `json:"agent_key"`
-	Title        string     `json:"title"`
-	LLMProfileID *int64     `json:"llm_profile_id,omitempty"`
-	Pinned       bool       `json:"pinned"`
-	PinnedAt     *time.Time `json:"pinned_at,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	ID            int64      `json:"id"`
+	AgentKey      string     `json:"agent_key"`
+	Title         string     `json:"title"`
+	LLMProfileID  *int64     `json:"llm_profile_id,omitempty"`
+	OwnerUsername string     `json:"owner_username,omitempty"`
+	Pinned        bool       `json:"pinned"`
+	PinnedAt      *time.Time `json:"pinned_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // ConversationPatch updates only the fields whose pointers are non-nil.
@@ -66,12 +79,12 @@ type ConversationPatch struct {
 	Pinned *bool
 }
 
-const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at`
+const convCols = `id, agent_key, title, llm_profile_id, COALESCE(owner_username,''), pinned_at, created_at, updated_at`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
 	var pinnedAt sql.NullTime
-	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt)
+	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &c.OwnerUsername, &pinnedAt, &c.CreatedAt, &c.UpdatedAt)
 	if pinnedAt.Valid {
 		c.Pinned = true
 		c.PinnedAt = &pinnedAt.Time
@@ -80,8 +93,10 @@ func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 }
 
 // CreateConversation opens a new chat thread for agentKey with an initial title.
-// llmProfileID may be nil to use the globally active profile.
-func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64) (*Conversation, error) {
+// llmProfileID may be nil to use the globally active profile. owner stamps the
+// owning account (Level 2 per-user isolation); an empty owner leaves the thread
+// unattributed (admin-only until backfilled).
+func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64, owner string) (*Conversation, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -92,8 +107,8 @@ func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64) (*C
 	// by this transaction before it takes a profile lock, matching DeleteProfile's
 	// child-row -> profile-row protocol.
 	c, err := scanConv(tx.QueryRow(`
-INSERT INTO conversations(agent_key, title, llm_profile_id) VALUES ($1, $2, NULL)
-RETURNING `+convCols, agentKey, title))
+INSERT INTO conversations(agent_key, title, owner_username, llm_profile_id) VALUES ($1, $2, $3, NULL)
+RETURNING `+convCols, agentKey, title, strings.TrimSpace(owner)))
 	if err != nil {
 		return nil, err
 	}
@@ -138,10 +153,18 @@ func (d *DB) UpdateConversationProfile(id int64, llmProfileID *int64) error {
 	return tx.Commit()
 }
 
-// ListConversations returns all threads, most-recently-updated first.
-func (d *DB) ListConversations() ([]*Conversation, error) {
-	rows, err := d.Query(`SELECT ` + convCols + ` FROM conversations
-ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DESC, id DESC`)
+// ListConversations returns threads, most-recently-updated first. owner, when
+// non-empty, restricts the list to conversations owned by that username
+// (case-insensitive); empty means all (admin view).
+func (d *DB) ListConversations(owner string) ([]*Conversation, error) {
+	q := `SELECT ` + convCols + ` FROM conversations`
+	var args []any
+	if owner = strings.TrimSpace(owner); owner != "" {
+		q += ` WHERE lower(COALESCE(owner_username,''))=lower($1)`
+		args = append(args, owner)
+	}
+	q += ` ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DESC, id DESC`
+	rows, err := d.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +252,59 @@ func (d *DB) DeleteConversations(ids []int64) ([]int64, error) {
 		deleted = append(deleted, id)
 	}
 	return deleted, rows.Err()
+}
+
+// GetConversationOwners maps the given conversation ids to their owner
+// username (empty = unattributed). Ids that no longer exist are absent from
+// the map so callers can report them per item.
+func (d *DB) GetConversationOwners(ids []int64) (map[int64]string, error) {
+	out := map[int64]string{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`SELECT id, COALESCE(owner_username,'') FROM conversations WHERE id = ANY($1::bigint[])`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var owner string
+		if err := rows.Scan(&id, &owner); err != nil {
+			return nil, err
+		}
+		out[id] = owner
+	}
+	return out, rows.Err()
+}
+
+// migrateConversationOwnership backfills conversations.owner_username:
+//   - retest conversations are (re-)synced to the owner of the task behind the
+//     retested finding, so a transfer that happened while the server was down
+//     (or before ReassignTaskOwnership moved threads) is repaired on startup;
+//   - every other unattributed conversation goes to the oldest active admin,
+//     the same policy as tasks (migrateTaskOwnership).
+//
+// It is idempotent: attributed rows are only touched when they disagree with
+// their finding task's owner.
+func (d *DB) migrateConversationOwnership() error {
+	if _, err := d.Exec(`
+UPDATE conversations c SET owner_username = sub.owner
+FROM (
+  SELECT r.conversation_id AS cid, COALESCE(t.owner_username,'') AS owner
+  FROM finding_retests r
+  JOIN findings f ON f.id = r.finding_id
+  LEFT JOIN tasks t ON t.id = f.task_id
+) sub
+WHERE c.id = sub.cid AND sub.owner <> '' AND c.owner_username <> sub.owner`); err != nil {
+		return err
+	}
+	admin, err := oldestActiveAdmin(d)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`UPDATE conversations SET owner_username=$1 WHERE owner_username=''`, admin)
+	return err
 }
 
 // AppendConvActivity records one step of a conversation (human message or an agent

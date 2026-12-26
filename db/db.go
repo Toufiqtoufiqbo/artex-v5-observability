@@ -310,6 +310,12 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.migrateTaskOwnership(); err != nil {
 		return fmt.Errorf("migrate task ownership: %w", err)
 	}
+	// Level 2: chat threads get an owner too — retest threads inherit the
+	// retested finding's task owner, other legacy threads go to the oldest
+	// active admin.
+	if err := d.migrateConversationOwnership(); err != nil {
+		return fmt.Errorf("migrate conversation ownership: %w", err)
+	}
 	return nil
 }
 

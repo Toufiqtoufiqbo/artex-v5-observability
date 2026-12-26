@@ -3235,7 +3235,7 @@ func (s *Server) conversationTokens(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	rows, err := s.m.pg.ConversationTokenSummaries()
+	rows, err := s.m.pg.ConversationTokenSummaries(ownerScope(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

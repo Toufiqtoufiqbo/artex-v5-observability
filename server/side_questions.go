@@ -228,6 +228,12 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 			writeErr(w, 404, "conversation not found")
 			return p, false
 		}
+		// Side questions read the thread's transcript: apply the same
+		// per-user ownership check as the conversation routes.
+		if u, ok := authUserFrom(r); ok && !taskVisibleTo(u, c.OwnerUsername) {
+			writeErr(w, http.StatusForbidden, "无权访问该会话")
+			return p, false
+		}
 		p.ConversationID = id
 		return p, true
 	}

@@ -107,7 +107,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 		<-s.side.done
 		_ = m.Close()
 	})
-	conversation, err := m.pg.CreateConversation("mainagent", "pin through http", nil)
+	conversation, err := m.pg.CreateConversation("mainagent", "pin through http", nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

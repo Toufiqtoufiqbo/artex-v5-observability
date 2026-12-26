@@ -82,23 +82,61 @@ func (d *DB) ReassignTaskOwnership(fromUsername, toUsername string) (int64, erro
 	if strings.EqualFold(from, to) {
 		return 0, nil
 	}
-	res, err := d.Exec(`UPDATE tasks SET owner_username=$2 WHERE lower(COALESCE(owner_username,''))=lower($1)`, from, to)
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	// Retest threads follow the retested finding's task: move them BEFORE the
+	// task rows change owner (the subquery matches on the old owner), so the
+	// previous account cannot keep reading the thread and the new owner
+	// inherits the history with the task.
+	if _, err := tx.Exec(`
+UPDATE conversations SET owner_username=$2
+WHERE id IN (
+  SELECT r.conversation_id FROM finding_retests r
+  JOIN findings f ON f.id=r.finding_id
+  JOIN tasks t ON t.id=f.task_id
+  WHERE lower(COALESCE(t.owner_username,''))=lower($1)
+)`, from, to); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE tasks SET owner_username=$2 WHERE lower(COALESCE(owner_username,''))=lower($1)`, from, to)
+	if err != nil {
+		return 0, err
+	}
+	moved, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return moved, nil
+}
+
+// oldestActiveAdmin returns the username of the oldest enabled admin account,
+// or "ARTEX" when no account exists yet. Shared by the Level-2 backfills
+// (tasks and conversations): pre-existing unattributed rows belong to whoever
+// administers the installation.
+func oldestActiveAdmin(d *DB) (string, error) {
+	var username string
+	err := d.QueryRow(`SELECT username FROM users WHERE role='admin' AND NOT disabled ORDER BY id LIMIT 1`).Scan(&username)
+	if err == nil {
+		return username, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	return "ARTEX", nil
 }
 
 // migrateTaskOwnership backfills pre-Level-2 tasks (empty owner) to the oldest
 // active admin, falling back to "ARTEX" when no account exists yet. It is
 // idempotent: rows that already have an owner are never touched.
 func (d *DB) migrateTaskOwnership() error {
-	admin := "ARTEX"
-	var username string
-	err := d.QueryRow(`SELECT username FROM users WHERE role='admin' AND NOT disabled ORDER BY id LIMIT 1`).Scan(&username)
-	if err == nil {
-		admin = username
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	admin, err := oldestActiveAdmin(d)
+	if err != nil {
 		return err
 	}
 	_, err = d.Exec(`UPDATE tasks SET owner_username=$1 WHERE COALESCE(owner_username,'')=''`, admin)

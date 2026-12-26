@@ -123,11 +123,18 @@ which is table stakes in this market.
       first, exploration-id only as a fallback). `GET /api/intercept/task/{id}`
       is ownership-checked in the middleware and the body-carried `task_id` of
       `POST /api/assets` is authorized in the handler.
-- [ ] Extend task ownership to the remaining data surfaces keyed by other ids
-      or using the process-wide active task (traffic — a global store with no
-      per-task attribution — plus chat/conversations and diagnostics defaults,
-      which need an owner column / migration first): currently role-gated
-      (viewer read-only) but not owner-filtered.
+- [x] Extend task ownership to the chat threads. `conversations.owner_username`
+      (case-insensitive; startup backfill: retest threads inherit the retested
+      finding's task owner, other legacy threads go to the oldest active admin,
+      same policy as tasks). Creation stamps the signed-in account; triggered
+      fires belong to the task that fired them. The list, per-thread routes
+      (rename / profile / messages / detail / stop / send / delete), the batch
+      delete gate, the conversation token summaries and the side-question
+      parent check are all owner scoped (403 无权访问该会话).
+- [ ] Extend task ownership to the remaining data surfaces: the traffic store
+      (global, with no per-task attribution) and the diagnostics defaults
+      (cross-task telemetry aggregates): currently role-gated (viewer
+      read-only) but not owner-filtered.
 - [ ] Central LLM key management with a documented data-retention policy per
       provider.
 - [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and
