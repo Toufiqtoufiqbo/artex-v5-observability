@@ -1265,12 +1265,37 @@ type PageQuery struct {
 	Method  string // exact method (case-insensitive)
 	Query   string // broad search box: metadata columns OR captured text
 	Body    string // content box: captured request/response text only (full-text)
-	Path    string // url_template substring — the vulnerability's path
+	Path    string // url_template substring - the vulnerability's path
 	Status  string // exact code ("404") or class bucket ("4xx")
 	RespMin int64  // minimum resp_len, or -1 when unset
 	RespMax int64  // maximum resp_len, or -1 when unset
 	Sort    string // ts | status | resp_len (default ts)
 	Order   string // asc | desc (default desc)
+	// Tasks restricts the result to exchanges captured under these task ids
+	// (capture_ownership). nil = unrestricted (admin view); a non-nil empty
+	// list matches nothing, so a caller owning no task sees no exchanges.
+	// Unattributed exchanges (no ownership row) are excluded by any filter.
+	Tasks []int64
+}
+
+// tasksCond builds the capture_ownership restriction for PageQuery.Tasks.
+// nil tasks = unrestricted; otherwise the exchange must have an ownership row
+// for one of the listed tasks (an empty list matches nothing).
+func tasksCond(tasks []int64) (string, []any) {
+	if tasks == nil {
+		return "", nil
+	}
+	if len(tasks) == 0 {
+		return "1=0", nil
+	}
+	ph := make([]string, len(tasks))
+	args := make([]any, len(tasks))
+	for i, id := range tasks {
+		ph[i] = "?"
+		args[i] = id
+	}
+	return "EXISTS (SELECT 1 FROM capture_ownership co WHERE co.exchange_id=exchanges.id AND co.task_id IN (" +
+		strings.Join(ph, ",") + "))", args
 }
 
 // sortColumns whitelists the columns Page may order by, so the caller-supplied
@@ -1361,6 +1386,9 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		if cond, arg, ok := t.ftsFilter(b); ok {
 			add(cond, arg)
 		}
+	}
+	if cond, cargs := tasksCond(f.Tasks); f.Tasks != nil {
+		add(cond, cargs...)
 	}
 	if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -1512,7 +1540,20 @@ type HostCount struct {
 // Hosts returns distinct recorded hosts with exchange counts, most recent
 // activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
-	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
+	return t.HostsForTasks(nil)
+}
+
+// HostsForTasks is Hosts restricted to exchanges captured under the given task
+// ids (see PageQuery.Tasks); nil = unrestricted.
+func (t *Traffic) HostsForTasks(tasks []int64) ([]HostCount, error) {
+	q := `SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges`
+	var args []any
+	if cond, cargs := tasksCond(tasks); tasks != nil {
+		q += " WHERE " + cond
+		args = cargs
+	}
+	q += ` GROUP BY host ORDER BY last DESC`
+	rows, err := t.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1531,10 +1572,32 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 
 // Count returns total recorded exchanges.
 func (t *Traffic) Count() (int, error) {
+	return t.CountTasks(nil)
+}
+
+// CountTasks is Count restricted to exchanges captured under the given task ids
+// (see PageQuery.Tasks); nil = unrestricted.
+func (t *Traffic) CountTasks(tasks []int64) (int, error) {
+	q := `SELECT COUNT(*) FROM exchanges`
+	var args []any
+	if cond, cargs := tasksCond(tasks); tasks != nil {
+		q += " WHERE " + cond
+		args = cargs
+	}
 	var n int
-	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
+	err := t.db.QueryRow(q, args...).Scan(&n)
 	return n, err
 }
+
+// CaptureOwner returns the task id that captured an exchange (0 when the
+// exchange has no ownership row). It backs HTTP-level ownership authorization:
+// the caller resolves the task id to an account owner in the task registry.
+func (t *Traffic) CaptureOwner(id string) (int64, error) { return t.captureOwner(id) }
+
+// BlobExchangeIDs resolves a content-addressed blob hash to the exchange ids
+// whose request/response bodies reference it. It backs HTTP-level blob
+// authorization: ownership of ANY referencing exchange is sufficient.
+func (t *Traffic) BlobExchangeIDs(hash string) ([]string, error) { return t.exchangeIDsForBlob(hash) }
 
 // likeSubstring builds a LIKE pattern whose input is treated literally. SQLite
 // treats % and _ as wildcards in LIKE, so a host filter containing either could

@@ -131,10 +131,16 @@ which is table stakes in this market.
       (rename / profile / messages / detail / stop / send / delete), the batch
       delete gate, the conversation token summaries and the side-question
       parent check are all owner scoped (403 无权访问该会话).
-- [ ] Extend task ownership to the remaining data surfaces: the traffic store
-      (global, with no per-task attribution) and the diagnostics defaults
-      (cross-task telemetry aggregates): currently role-gated (viewer
-      read-only) but not owner-filtered.
+- [x] Extend task ownership to the traffic store. Exchanges are matched to
+      accounts through `capture_ownership` (exchange → capturing task →
+      owner): the list, host picker, exchange read and blob read are scoped to
+      the caller's own tasks (unattributed exchanges are admin-only; a blob is
+      readable when ANY exchange referencing it belongs to the caller), and
+      every traffic mutation (host delete, batch host delete, purge-all) is
+      admin-only — a host sweep can cross tenants by construction.
+- [ ] Extend task ownership to the diagnostics defaults (cross-task telemetry
+      aggregates): currently role-gated (viewer read-only) but not
+      owner-filtered.
 - [ ] Central LLM key management with a documented data-retention policy per
       provider.
 - [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and
