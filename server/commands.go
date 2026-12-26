@@ -106,10 +106,12 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"models": models})
 }
 
-// pgUsageStats returns global llm_usage aggregates for the dashboard's "new" token
+// pgUsageStats returns llm_usage aggregates for the dashboard's "new" token
 // view: per-profile totals (all-time) + per-(profile, day) buckets for the daily
 // chart. Sourced from the always-on metering ledger, so it is accurate across
-// per-agent bindings, pool rotation, and interrupted runs.
+// per-agent bindings, pool rotation, and interrupted runs. Owner scoped: a
+// non-admin only sees the spend of their own tasks (unattributed rows are
+// admin-only); admins see the global view.
 func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 	pg := s.m.PG()
 	if pg == nil {
@@ -117,12 +119,13 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	days := atoiDefault(r.URL.Query().Get("days"), 365)
-	byProfile, err := pg.UsageByProfile()
+	owner := ownerScope(r)
+	byProfile, err := pg.UsageByProfile(owner)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	daily, err := pg.UsageDaily(days)
+	daily, err := pg.UsageDaily(days, owner)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
