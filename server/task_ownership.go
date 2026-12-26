@@ -175,6 +175,12 @@ func (s *Server) authorizeTrafficExchange(w http.ResponseWriter, r *http.Request
 	if !ok || u.Role == db.RoleAdmin {
 		return true
 	}
+	if s.m == nil || s.m.pg == nil {
+		// Ownership is resolved through the task registry: without it the
+		// request fails closed rather than serving foreign traffic.
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
 	taskID, err := tr.CaptureOwner(id)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
@@ -204,6 +210,10 @@ func (s *Server) authorizeTrafficBlob(w http.ResponseWriter, r *http.Request, tr
 	u, ok := authUserFrom(r)
 	if !ok || u.Role == db.RoleAdmin {
 		return true
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
 	}
 	ids, err := tr.BlobExchangeIDs(hash)
 	if err != nil {

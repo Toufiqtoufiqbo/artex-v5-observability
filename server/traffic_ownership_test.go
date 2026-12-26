@@ -211,3 +211,46 @@ VALUES(?,'','',NULL,'','',NULL)`, id); err != nil {
 		t.Fatalf("alice blob body: status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }
+
+// TestTrafficAuthzFailsClosedWithoutRegistry verifies the exchange/blob
+// ownership checks fail closed (503) when the PostgreSQL task registry is
+// unavailable: serving foreign traffic without being able to resolve its owner
+// is not an option.
+func TestTrafficAuthzFailsClosedWithoutRegistry(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := traffic.Open(dir, ":0")
+	if err != nil {
+		t.Fatalf("open traffic store: %v", err)
+	}
+	defer tr.Close()
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES('ex-1',1,'a.local','GET','/','http://a.local/',200,'text/plain',0,0,'')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.DB().Exec(`INSERT INTO capture_ownership(exchange_id,task_id,captured_at,source) VALUES('ex-1',7,1,'proxy')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES('ex-1','','',NULL,'','',NULL)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// A server without a task registry: ownership cannot be resolved.
+	s := &Server{m: &Manager{traffic: tr}}
+	rec := httptest.NewRecorder()
+	s.getTrafficExchange(rec, findingsTestReq(http.MethodGet, "/api/traffic/exchange?id=ex-1", "", "alice", pgdb.RoleOperator))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("exchange authz without registry: status=%d want 503 body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	s.getTrafficBlob(rec, findingsTestReq(http.MethodGet, "/api/traffic/blob?hash=abc", "", "alice", pgdb.RoleOperator))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("blob authz without registry: status=%d want 503 body=%s", rec.Code, rec.Body.String())
+	}
+	// Admins and actor-less requests are unaffected by the missing registry.
+	rec = httptest.NewRecorder()
+	s.getTrafficExchange(rec, findingsTestReq(http.MethodGet, "/api/traffic/exchange?id=ex-1", "", "", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("actor-less exchange read: status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+}
