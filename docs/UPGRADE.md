@@ -230,10 +230,13 @@ Tasks now belong to an account (`tasks.owner_username`).
   `GET /api/diagnostics/summary`, `/trend` and `/compare` — aggregate the
   process-wide metrics registry, which has no task dimension, so they are
   **admin-only** now.
-- **Known limit:** the remaining cross-task aggregate — the dashboard token
-  view (`GET /api/tokens/usage`, the per-profile `llm_usage` ledger) — stays
-  global (role-gated, viewer read-only) but is not owner-filtered yet; use an
-  admin account for that view.
+- **The dashboard token view follows the caller's tasks.**
+  `GET /api/tokens/usage` (the per-profile `llm_usage` ledger behind the
+  dashboard's token card and daily chart) is owner scoped: a non-admin only
+  sees the spend metered under their own tasks, and rows with no task
+  attribution stay admin-only — the same rule `llm_records` applies. Admins
+  keep the global view. With this, every data surface of the platform is
+  owner scoped; there is no remaining global-by-default read.
 
 ## Rollback
 

@@ -148,10 +148,14 @@ which is table stakes in this market.
       visible events answers an empty list, never a distinguishing error), and
       the registry-wide views (`/summary`, `/trend`, `/compare`) — the metric
       table has no task dimension — are admin-only.
-- [ ] Owner-filter the dashboard token view (`GET /api/tokens/usage`, the
-      per-profile `llm_usage` ledger): still a global cross-task aggregate
-      (role-gated, viewer read-only) — identified while closing the diagnostics
-      item, not yet scoped.
+- [x] Owner-filter the dashboard token view (`GET /api/tokens/usage`, the
+      per-profile `llm_usage` ledger). The ledger is keyed by the free-text
+      `task_id` column with the same semantics as `llm_records`, so
+      `UsageByProfile` / `UsageDaily` take an owner filter (registry-id space
+      authoritative, unattributed rows admin-only) and the cold-archive merge
+      uses the owner-scoped aggregate reader. A non-admin only sees the spend
+      metered under their own tasks; admins keep the global view. With this,
+      every data surface of the platform is owner scoped.
 - [ ] Central LLM key management with a documented data-retention policy per
       provider.
 - [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and

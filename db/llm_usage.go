@@ -119,17 +119,26 @@ type ProfileUsage struct {
 	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
-// UsageByProfile returns global token spend grouped by profile name, most-used
-// first. profile_name may be empty for calls made on env/non-persisted configs.
-func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
+// UsageByProfile returns token spend grouped by profile name, most-used first.
+// profile_name may be empty for calls made on env/non-persisted configs.
+// owner, when non-empty, restricts the live ledger to the tasks owned by that
+// username (case-insensitive) and the cold aggregates to their own archives;
+// rows with no task attribution stay admin-only — the same rule llm_records
+// applies (llmRecordOwnerCond). An empty owner returns the global view (admin).
+func (d *DB) UsageByProfile(owner string) ([]ProfileUsage, error) {
+	cond, args, _ := llmRecordOwnerCond(owner, 1)
+	where := ""
+	if cond != "" {
+		where = "WHERE TRUE" + cond
+	}
 	rows, err := d.Query(`
 SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
-FROM llm_usage
+FROM llm_usage `+where+`
 GROUP BY profile_name
-ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +155,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	archived, err := d.archivedTaskAggregates()
+	archived, err := d.archivedTaskAggregatesScoped(owner)
 	if err != nil {
 		return nil, err
 	}
@@ -195,18 +204,24 @@ type ProfileDayUsage struct {
 
 // UsageDaily returns per-(profile, day) token buckets for the past `days` days
 // (default 365 when days<=0), so the dashboard can slice by profile + range.
-func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
+// owner, when non-empty, restricts the live ledger to the tasks owned by that
+// username and the cold aggregates to their own archives (unattributed rows stay
+// admin-only — the same rule as UsageByProfile). An empty owner returns the
+// global view (admin).
+func (d *DB) UsageDaily(days int, owner string) ([]ProfileDayUsage, error) {
 	if days <= 0 {
 		days = 365
 	}
+	cond, ownerArgs, _ := llmRecordOwnerCond(owner, 2)
+	args := append([]any{days}, ownerArgs...)
 	rows, err := d.Query(`
 SELECT COALESCE(profile_name,'') AS profile_name,
        to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read),0)
 FROM llm_usage
-WHERE ts >= now() - ($1 * interval '1 day')
+WHERE ts >= now() - ($1 * interval '1 day')`+cond+`
 GROUP BY profile_name, day
-ORDER BY day`, days)
+ORDER BY day`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +237,7 @@ ORDER BY day`, days)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	archived, err := d.archivedTaskAggregates()
+	archived, err := d.archivedTaskAggregatesScoped(owner)
 	if err != nil {
 		return nil, err
 	}
