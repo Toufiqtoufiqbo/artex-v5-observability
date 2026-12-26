@@ -64,6 +64,9 @@ go run ./cmd/artex diagnostics metrics
 ```
 HTTP (with the existing auth) additionally exposes:
 `GET /api/diagnostics/summary|run|task|timeline|trend|compare|tools`.
+Event-store reads (`run`/`task`/`timeline`/`tools`) are owner scoped to the
+caller's own tasks; the registry-wide views (`summary`/`trend`/`compare`) are
+admin-only (see `docs/UPGRADE.md`).
 
 ## 7. Safety
 - Use only against systems you own or have written authorization to test.

@@ -138,9 +138,20 @@ which is table stakes in this market.
       readable when ANY exchange referencing it belongs to the caller), and
       every traffic mutation (host delete, batch host delete, purge-all) is
       admin-only — a host sweep can cross tenants by construction.
-- [ ] Extend task ownership to the diagnostics defaults (cross-task telemetry
-      aggregates): currently role-gated (viewer read-only) but not
-      owner-filtered.
+- [x] Extend task ownership to the diagnostics surfaces. Telemetry events carry
+      the task registry id they were emitted under:
+      `/api/diagnostics/task` and `/api/diagnostics/timeline` are
+      ownership-checked (a foreign or non-numeric task id answers
+      `403 无权访问该诊断记录`), `/api/diagnostics/run` and
+      `/api/diagnostics/tools` only expose the events emitted under the
+      caller's own tasks (unattributed events are admin-only; a run with no
+      visible events answers an empty list, never a distinguishing error), and
+      the registry-wide views (`/summary`, `/trend`, `/compare`) — the metric
+      table has no task dimension — are admin-only.
+- [ ] Owner-filter the dashboard token view (`GET /api/tokens/usage`, the
+      per-profile `llm_usage` ledger): still a global cross-task aggregate
+      (role-gated, viewer read-only) — identified while closing the diagnostics
+      item, not yet scoped.
 - [ ] Central LLM key management with a documented data-retention policy per
       provider.
 - [ ] Backup / restore / retention tooling for PostgreSQL, traffic stores and

@@ -106,6 +106,10 @@ GET /api/diagnostics/compare
 GET /api/diagnostics/tools
 ```
 
+These endpoints are owner scoped: `task`/`timeline`/`run`/`tools` only expose
+the events of the caller's own tasks, and the registry-wide views
+(`summary`/`trend`/`compare`) are admin-only. See [docs/UPGRADE.md](docs/UPGRADE.md).
+
 Telemetry is disabled unless `ARTEX_TELEMETRY_DIR` is set. See [docs/CONFIG_AND_PRIVACY.md](docs/CONFIG_AND_PRIVACY.md) for what is and is not recorded.
 
 ## Build a release binary
