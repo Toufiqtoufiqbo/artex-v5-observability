@@ -218,14 +218,25 @@ func roleAllows(role, method, path string) bool {
 	case db.RoleAdmin:
 		return true
 	case db.RoleOperator:
-		return !isAdminOnlyPath(path)
+		return !isAdminOnlyPath(path) && !isTrafficDelete(method, path)
 	case db.RoleViewer:
-		if isAdminOnlyPath(path) {
+		if isAdminOnlyPath(path) || isTrafficDelete(method, path) {
 			return false
 		}
 		return method == http.MethodGet || method == http.MethodHead
 	}
 	return false
+}
+
+// isTrafficDelete reports whether the request mutates the traffic store.
+// Deleting recorded traffic is admin-only: a host delete can sweep exchanges
+// captured under other accounts' tasks, and purge-all is cross-tenant by
+// definition. Reads stay role-gated but owner-scoped (see trafficTaskScope).
+func isTrafficDelete(method, path string) bool {
+	if method != http.MethodDelete {
+		return false
+	}
+	return path == "/api/traffic" || strings.HasPrefix(path, "/api/traffic/")
 }
 
 // isAdminOnlyPath reports whether path belongs to an admin-only surface:

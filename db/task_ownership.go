@@ -60,6 +60,28 @@ WHERE a.id=$1`, archiveID).Scan(&owner)
 	return owner, true, nil
 }
 
+// TaskIDsOwnedBy lists the ids of the alive tasks owned by username
+// (case-insensitive). It feeds owner-scoped read surfaces whose backing store
+// (the traffic index) lives outside PostgreSQL and cannot join the task
+// registry: the server resolves the id list here and filters by it.
+func (d *DB) TaskIDsOwnedBy(username string) ([]int64, error) {
+	rows, err := d.Query(`SELECT id FROM tasks WHERE deleted_at IS NULL AND lower(COALESCE(owner_username,''))=lower($1)`,
+		strings.TrimSpace(username))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // CountTasksOwnedBy counts the tasks owned by username, including soft-deleted
 // (archived) rows: an archived task keeps its owner and can be restored, so
 // deleting an account must not orphan it either.

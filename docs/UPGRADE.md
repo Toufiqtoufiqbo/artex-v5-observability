@@ -207,11 +207,21 @@ Tasks now belong to an account (`tasks.owner_username`).
   message detail / stop / send / delete), the batch delete, the conversation
   token summaries and the side-question parent check are owner scoped: a foreign
   thread answers `403 无权访问该会话`.
+- **Recorded traffic follows the capturing task.** Exchanges carry a
+  `capture_ownership` row (exchange → capturing task), so `GET /api/traffic`,
+  `GET /api/traffic/hosts`, `GET /api/traffic/exchange?id=...` and
+  `GET /api/traffic/blob?hash=...` are scoped to the exchanges captured under
+  the caller's own tasks; unattributed exchanges are admin-only, and a blob is
+  readable when ANY exchange referencing it belongs to the caller (unknown
+  hashes are denied, so blobs cannot be used as an existence oracle). Every
+  traffic mutation — `DELETE /api/traffic`, `/api/traffic/hosts`,
+  `/api/traffic/all` — is admin-only: a host delete can sweep exchanges
+  captured under other accounts' tasks, and purge-all is cross-tenant by
+  definition. Foreign exchanges answer `403 无权访问该流量记录`.
 - **Known limit:** the remaining surfaces keyed by another id or defaulting to
-  the shared active task — the traffic store (global, with no per-task
-  attribution) and the diagnostics defaults (cross-task telemetry aggregates) —
-  stay role-gated (viewer read-only) but are not owner-filtered yet; pass
-  `?task=<your task id>` or use an admin account for those views.
+  the shared active task — the diagnostics defaults (cross-task telemetry
+  aggregates) — stay role-gated (viewer read-only) but are not owner-filtered
+  yet; pass `?task=<your task id>` or use an admin account for those views.
 
 ## Rollback
 

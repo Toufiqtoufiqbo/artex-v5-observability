@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 )
 
 // Level 2 — per-user task isolation.
@@ -146,6 +148,98 @@ func (s *Server) checkPathOwner(w http.ResponseWriter, u authUser, kind string, 
 		return false
 	}
 	return true
+}
+
+// trafficTaskScope returns the task-id filter the traffic store must apply for
+// the request's actor: nil for admins and actor-less (test) requests
+// (unrestricted), otherwise the ids of the tasks the caller owns. The traffic
+// index lives in SQLite and cannot join the PostgreSQL task registry, so the
+// id list is resolved here and handed to the store. A missing database fails
+// closed with an error the handler turns into a 503.
+func (s *Server) trafficTaskScope(r *http.Request) ([]int64, error) {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return nil, nil
+	}
+	if s.m == nil || s.m.pg == nil {
+		return nil, errors.New(errDataSourceUnavailable)
+	}
+	return s.m.pg.TaskIDsOwnedBy(u.Username)
+}
+
+// authorizeTrafficExchange enforces ownership of one captured exchange: the
+// exchange's capturing task (capture_ownership) must belong to the caller.
+// Unattributed exchanges are admin-only. Admins and actor-less requests pass.
+func (s *Server) authorizeTrafficExchange(w http.ResponseWriter, r *http.Request, tr *traffic.Traffic, id string) bool {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return true
+	}
+	if s.m == nil || s.m.pg == nil {
+		// Ownership is resolved through the task registry: without it the
+		// request fails closed rather than serving foreign traffic.
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	taskID, err := tr.CaptureOwner(id)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	owner, found := "", false
+	if taskID > 0 {
+		owner, found, err = s.m.PG().GetTaskOwner(taskID)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return false
+		}
+	}
+	if !found || !taskVisibleTo(u, owner) {
+		writeErr(w, http.StatusForbidden, "无权访问该流量记录")
+		return false
+	}
+	return true
+}
+
+// authorizeTrafficBlob enforces ownership of a content-addressed blob: any
+// exchange referencing the hash whose capturing task belongs to the caller is
+// sufficient (the bytes are identical to what that exchange already exposes).
+// Unknown hashes are denied so blob reads cannot be used as an existence
+// oracle. Admins and actor-less requests pass.
+func (s *Server) authorizeTrafficBlob(w http.ResponseWriter, r *http.Request, tr *traffic.Traffic, hash string) bool {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return true
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	ids, err := tr.BlobExchangeIDs(hash)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	for _, exID := range ids {
+		taskID, err := tr.CaptureOwner(exID)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return false
+		}
+		if taskID <= 0 {
+			continue
+		}
+		owner, found, err := s.m.PG().GetTaskOwner(taskID)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return false
+		}
+		if found && taskVisibleTo(u, owner) {
+			return true
+		}
+	}
+	writeErr(w, http.StatusForbidden, "无权访问该流量记录")
+	return false
 }
 
 // ownerScope returns the owner filter an owner-scoped query must apply for the

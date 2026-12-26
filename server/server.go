@@ -3518,6 +3518,14 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
+	// Per-user isolation: non-admins only ever see exchanges captured under
+	// their own tasks (the traffic index lives in SQLite and cannot join the
+	// task registry, so the owned task-id list is resolved here).
+	scope, err := s.trafficTaskScope(r)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return
+	}
 	ex, matched, _ := tr.Page(traffic.PageQuery{
 		Host:    q.Get("host"),
 		Method:  q.Get("method"),
@@ -3529,8 +3537,9 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
 		Sort:    q.Get("sort"),
 		Order:   q.Get("order"),
+		Tasks:   scope,
 	}, page, size)
-	count, _ := tr.Count() // global total, for the stat card
+	count, _ := tr.CountTasks(scope) // total within the caller's scope, for the stat card
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the effective capture state
 		"requested": s.m.TrafficCaptureRequested(),
@@ -3553,7 +3562,12 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"hosts": []any{}})
 		return
 	}
-	hosts, err := tr.Hosts()
+	scope, err := s.trafficTaskScope(r)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return
+	}
+	hosts, err := tr.HostsForTasks(scope)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -3652,6 +3666,9 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing id")
 		return
 	}
+	if ok := s.authorizeTrafficExchange(w, r, tr, id); !ok {
+		return
+	}
 	req, resp, err := tr.Get(id)
 	if err != nil {
 		writeErr(w, 404, err.Error())
@@ -3673,6 +3690,9 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 	hash := strings.TrimSpace(r.URL.Query().Get("hash"))
 	if hash == "" {
 		writeErr(w, 400, "missing hash")
+		return
+	}
+	if ok := s.authorizeTrafficBlob(w, r, tr, hash); !ok {
 		return
 	}
 	f, size, err := tr.Blob(hash)

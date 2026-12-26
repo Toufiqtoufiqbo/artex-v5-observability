@@ -72,6 +72,16 @@ func TestRolePolicyUnit(t *testing.T) {
 		{pgdb.RoleViewer, http.MethodGet, "/api/audit-log/1", false},
 		{"", http.MethodGet, "/api/tasks", false},
 		{"superuser", http.MethodGet, "/api/tasks", false},
+		// Traffic reads stay role-gated (owner-scoped in the handlers), but
+		// every traffic mutation is admin-only.
+		{pgdb.RoleOperator, http.MethodGet, "/api/traffic", true},
+		{pgdb.RoleViewer, http.MethodGet, "/api/traffic", true},
+		{pgdb.RoleOperator, http.MethodDelete, "/api/traffic", false},
+		{pgdb.RoleOperator, http.MethodDelete, "/api/traffic/hosts", false},
+		{pgdb.RoleOperator, http.MethodDelete, "/api/traffic/all", false},
+		{pgdb.RoleViewer, http.MethodDelete, "/api/traffic", false},
+		{pgdb.RoleAdmin, http.MethodDelete, "/api/traffic/all", true},
+		{pgdb.RoleAdmin, http.MethodDelete, "/api/traffic", true},
 	}
 	for _, tc := range cases {
 		if got := roleAllows(tc.role, tc.method, tc.path); got != tc.want {
