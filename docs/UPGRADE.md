@@ -218,10 +218,22 @@ Tasks now belong to an account (`tasks.owner_username`).
   `/api/traffic/all` — is admin-only: a host delete can sweep exchanges
   captured under other accounts' tasks, and purge-all is cross-tenant by
   definition. Foreign exchanges answer `403 无权访问该流量记录`.
-- **Known limit:** the remaining surfaces keyed by another id or defaulting to
-  the shared active task — the diagnostics defaults (cross-task telemetry
-  aggregates) — stay role-gated (viewer read-only) but are not owner-filtered
-  yet; pass `?task=<your task id>` or use an admin account for those views.
+- **Diagnostics follow the caller's tasks.** Telemetry events carry the task
+  registry id they were emitted under, so the event-store reads are owner
+  scoped: `GET /api/diagnostics/task?task_id=...` and
+  `/api/diagnostics/timeline?task_id=...` answer `403 无权访问该诊断记录` for a
+  task the caller does not own (a non-numeric id is refused too), and
+  `GET /api/diagnostics/run?run_id=...` / `/api/diagnostics/tools?top=...`
+  only expose the events emitted under the caller's own tasks (unattributed
+  events are admin-only; a run with no visible events answers an empty list,
+  never a distinguishing error). The registry-wide views —
+  `GET /api/diagnostics/summary`, `/trend` and `/compare` — aggregate the
+  process-wide metrics registry, which has no task dimension, so they are
+  **admin-only** now.
+- **Known limit:** the remaining cross-task aggregate — the dashboard token
+  view (`GET /api/tokens/usage`, the per-profile `llm_usage` ledger) — stays
+  global (role-gated, viewer read-only) but is not owner-filtered yet; use an
+  admin account for that view.
 
 ## Rollback
 

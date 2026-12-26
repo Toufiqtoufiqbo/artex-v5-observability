@@ -13,7 +13,11 @@ import (
 // no IDs, no prompts, no DSNs.
 
 // s.diagnosticsTrend — GET /api/diagnostics/trend?period=h|d|w|30d
+// Registry-wide aggregate: admin-only (see requireDiagnosticsAdmin).
 func (s *Server) diagnosticsTrend(w http.ResponseWriter, r *http.Request) {
+	if !s.requireDiagnosticsAdmin(w, r) {
+		return
+	}
 	period := r.URL.Query().Get("period")
 	if period == "" {
 		period = "d"
@@ -21,17 +25,21 @@ func (s *Server) diagnosticsTrend(w http.ResponseWriter, r *http.Request) {
 	d := trendPeriod(period)
 	snap := telemetry.DefaultRegistry().Snapshot()
 	writeJSON(w, 200, map[string]any{
-		"period": period,
+		"period":         period,
 		"window_seconds": int(d.Seconds()),
-		"captured_at": time.Now().UTC(),
-		"metrics": snap,
-		"totals": trendTotals(snap),
+		"captured_at":    time.Now().UTC(),
+		"metrics":        snap,
+		"totals":         trendTotals(snap),
 	})
 }
 
 // s.diagnosticsCompare — GET /api/diagnostics/compare?a=X&b=Y&field=name
 // Returns two snapshots keyed a/b for side-by-side viewing.
+// Registry-wide aggregate: admin-only (see requireDiagnosticsAdmin).
 func (s *Server) diagnosticsCompare(w http.ResponseWriter, r *http.Request) {
+	if !s.requireDiagnosticsAdmin(w, r) {
+		return
+	}
 	snap := telemetry.DefaultRegistry().Snapshot()
 	fa := r.URL.Query().Get("a")
 	fb := r.URL.Query().Get("b")
@@ -51,7 +59,14 @@ func (s *Server) diagnosticsCompare(w http.ResponseWriter, r *http.Request) {
 
 // s.diagnosticsTopTools — GET /api/diagnostics/tools?top=N
 // Top tools by invocation count from the diagnostics store (read-only).
+// Event-store aggregate: a non-admin counts only the events emitted under
+// their own tasks (unattributed events stay admin-only).
 func (s *Server) diagnosticsTopTools(w http.ResponseWriter, r *http.Request) {
+	scope, err := s.diagnosticsEventScope(r)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return
+	}
 	dir := telemetryDir()
 	evs, err := telemetry.ReadEvents(dir)
 	if err != nil {
@@ -70,7 +85,7 @@ func (s *Server) diagnosticsTopTools(w http.ResponseWriter, r *http.Request) {
 	}
 	counts := map[string]int{}
 	for _, e := range evs {
-		if e.Operation != "" {
+		if e.Operation != "" && eventVisibleToTaskSet(e, scope) {
 			counts[e.Operation]++
 		}
 	}

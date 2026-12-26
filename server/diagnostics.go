@@ -20,7 +20,11 @@ import (
 const maxDiagnosticEvents = 500
 
 // s.diagnosticsSummary — GET /api/diagnostics/summary
+// Registry-wide aggregate: admin-only (see requireDiagnosticsAdmin).
 func (s *Server) diagnosticsSummary(w http.ResponseWriter, r *http.Request) {
+	if !s.requireDiagnosticsAdmin(w, r) {
+		return
+	}
 	reg := telemetry.DefaultRegistry()
 	snap := reg.Snapshot()
 	// Count events if a recorder exists (read-only).
@@ -56,13 +60,24 @@ func diagnosticsEvents(match func(*telemetry.Event) bool) (out []*telemetry.Even
 }
 
 // s.diagnosticsRun — GET /api/diagnostics/run?run_id=<id>
+// A run is not registry-addressable, so ownership is derived from the events
+// themselves: a non-admin only sees the events of the run that were emitted
+// under their own tasks (unattributed events stay admin-only). A run with no
+// visible events answers an empty list, never a distinguishing error.
 func (s *Server) diagnosticsRun(w http.ResponseWriter, r *http.Request) {
 	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
 	if runID == "" {
 		writeErr(w, 400, "run_id required")
 		return
 	}
-	out, truncated, err := diagnosticsEvents(func(e *telemetry.Event) bool { return e.RunID == runID })
+	scope, err := s.diagnosticsEventScope(r)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return
+	}
+	out, truncated, err := diagnosticsEvents(func(e *telemetry.Event) bool {
+		return e.RunID == runID && eventVisibleToTaskSet(e, scope)
+	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -71,10 +86,16 @@ func (s *Server) diagnosticsRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // s.diagnosticsTask — GET /api/diagnostics/task?task_id=<id>
+// The task id is the registry id the events carry; a non-admin only reads
+// events of a task they own (the ownership middleware already refuses foreign
+// numeric ids — this is the handler-side re-check).
 func (s *Server) diagnosticsTask(w http.ResponseWriter, r *http.Request) {
 	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
 	if taskID == "" {
 		writeErr(w, 400, "task_id required")
+		return
+	}
+	if !s.authorizeDiagnosticsTask(w, r, taskID) {
 		return
 	}
 	out, truncated, err := diagnosticsEvents(func(e *telemetry.Event) bool { return e.TaskID == taskID })
@@ -87,15 +108,18 @@ func (s *Server) diagnosticsTask(w http.ResponseWriter, r *http.Request) {
 
 // s.diagnosticsTimeline — GET /api/diagnostics/timeline?task_id=<id>
 func (s *Server) diagnosticsTimeline(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	if taskID == "" {
+		writeErr(w, 400, "task_id required")
+		return
+	}
+	if !s.authorizeDiagnosticsTask(w, r, taskID) {
+		return
+	}
 	dir := telemetryDir()
 	evs, err := telemetry.ReadEvents(dir)
 	if err != nil {
 		writeErr(w, 500, err.Error())
-		return
-	}
-	taskID := r.URL.Query().Get("task_id")
-	if taskID == "" {
-		writeErr(w, 400, "task_id required")
 		return
 	}
 	writeJSON(w, 200, telemetry.BuildTimeline(evs, taskID))

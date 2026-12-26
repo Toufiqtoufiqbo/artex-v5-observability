@@ -21,7 +21,7 @@
 - Append-only JSONL with at-most-once rotation; malformed lines are skipped on read; write failures are counted, never fatal to execution.
 
 ## Diagnostics API auth
-Routes `/api/diagnostics/*` are registered on the same authenticated mux as the rest of the API (`server/server.go`). They expose aggregates/metadata only.
+Routes `/api/diagnostics/*` are registered on the same authenticated mux as the rest of the API (`server/server.go`). They expose aggregates/metadata only. Event-store reads (`run`/`task`/`timeline`/`tools`) are owner scoped to the caller's own tasks; the registry-wide views (`summary`/`trend`/`compare`) are admin-only.
 
 ## Session and origin policy
 - The session token is an `HttpOnly` cookie (`artex_token`, `SameSite=Lax`,

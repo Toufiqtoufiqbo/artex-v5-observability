@@ -103,6 +103,10 @@ GET /api/diagnostics/compare
 GET /api/diagnostics/tools
 ```
 
+هذه النقاط مُحددة بالمالك: `task`/`timeline`/`run`/`tools` تعرض أحداث مهامك
+فقط، والعروض الكلية (`summary`/`trend`/`compare`) للمسؤولين فقط. راجع
+[docs/UPGRADE.md](docs/UPGRADE.md).
+
 القياس عن بعد معطّل ما لم يُضبط `ARTEX_TELEMETRY_DIR`. راجع [docs/CONFIG_AND_PRIVACY.md](docs/CONFIG_AND_PRIVACY.md).
 
 ## بناء ملف تنفيذي
