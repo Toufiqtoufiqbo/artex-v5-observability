@@ -140,4 +140,45 @@ func TestConversationOwnership(t *testing.T) {
 	if !sawAlice || !sawRetest {
 		t.Fatalf("ConversationTokenSummaries(all): alice=%v retest=%v", sawAlice, sawRetest)
 	}
+
+	// A task transfer moves the retest thread with the task: the previous owner
+	// loses read access and the new owner inherits it.
+	if moved, err := d.ReassignTaskOwnership("bob", "root"); err != nil || moved < 1 {
+		t.Fatalf("ReassignTaskOwnership = %d,%v; want >= 1", moved, err)
+	}
+	got, err = d.GetConversation(retestConv.ID)
+	if err != nil || got == nil || got.OwnerUsername != "root" {
+		t.Fatalf("retest conversation owner after transfer = %+v, err %v", got, err)
+	}
+	if list, err = d.ListConversations("bob"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range list {
+		if c.ID == retestConv.ID {
+			t.Fatal("bob still lists the transferred retest thread")
+		}
+	}
+	if list, err = d.ListConversations("root"); err != nil {
+		t.Fatal(err)
+	}
+	sawRetestAfterTransfer := false
+	for _, c := range list {
+		sawRetestAfterTransfer = sawRetestAfterTransfer || c.ID == retestConv.ID
+	}
+	if !sawRetestAfterTransfer {
+		t.Fatal("root missing the transferred retest thread")
+	}
+
+	// A drift is repaired at startup (transfer happened while the server was
+	// down, before ReassignTaskOwnership moved threads).
+	if _, err := d.Exec(`UPDATE conversations SET owner_username='alice' WHERE id=$1`, retestConv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.migrateConversationOwnership(); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.GetConversation(retestConv.ID)
+	if err != nil || got == nil || got.OwnerUsername != "root" {
+		t.Fatalf("startup sync did not repair drifted owner: %+v, err %v", got, err)
+	}
 }

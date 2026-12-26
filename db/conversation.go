@@ -279,12 +279,14 @@ func (d *DB) GetConversationOwners(ids []int64) (map[int64]string, error) {
 }
 
 // migrateConversationOwnership backfills conversations.owner_username:
-//   - retest conversations inherit the owner of the task behind the retested
-//     finding (so an admin task transfer moves the retest thread too);
+//   - retest conversations are (re-)synced to the owner of the task behind the
+//     retested finding, so a transfer that happened while the server was down
+//     (or before ReassignTaskOwnership moved threads) is repaired on startup;
 //   - every other unattributed conversation goes to the oldest active admin,
 //     the same policy as tasks (migrateTaskOwnership).
 //
-// It is idempotent: rows that already have an owner are never touched.
+// It is idempotent: attributed rows are only touched when they disagree with
+// their finding task's owner.
 func (d *DB) migrateConversationOwnership() error {
 	if _, err := d.Exec(`
 UPDATE conversations c SET owner_username = sub.owner
@@ -294,7 +296,7 @@ FROM (
   JOIN findings f ON f.id = r.finding_id
   LEFT JOIN tasks t ON t.id = f.task_id
 ) sub
-WHERE c.id = sub.cid AND c.owner_username = ''`); err != nil {
+WHERE c.id = sub.cid AND sub.owner <> '' AND c.owner_username <> sub.owner`); err != nil {
 		return err
 	}
 	admin, err := oldestActiveAdmin(d)

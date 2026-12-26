@@ -82,11 +82,37 @@ func (d *DB) ReassignTaskOwnership(fromUsername, toUsername string) (int64, erro
 	if strings.EqualFold(from, to) {
 		return 0, nil
 	}
-	res, err := d.Exec(`UPDATE tasks SET owner_username=$2 WHERE lower(COALESCE(owner_username,''))=lower($1)`, from, to)
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	// Retest threads follow the retested finding's task: move them BEFORE the
+	// task rows change owner (the subquery matches on the old owner), so the
+	// previous account cannot keep reading the thread and the new owner
+	// inherits the history with the task.
+	if _, err := tx.Exec(`
+UPDATE conversations SET owner_username=$2
+WHERE id IN (
+  SELECT r.conversation_id FROM finding_retests r
+  JOIN findings f ON f.id=r.finding_id
+  JOIN tasks t ON t.id=f.task_id
+  WHERE lower(COALESCE(t.owner_username,''))=lower($1)
+)`, from, to); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE tasks SET owner_username=$2 WHERE lower(COALESCE(owner_username,''))=lower($1)`, from, to)
+	if err != nil {
+		return 0, err
+	}
+	moved, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return moved, nil
 }
 
 // oldestActiveAdmin returns the username of the oldest enabled admin account,

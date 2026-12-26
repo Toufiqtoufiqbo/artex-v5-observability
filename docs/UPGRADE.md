@@ -199,8 +199,9 @@ Tasks now belong to an account (`tasks.owner_username`).
 - **Chat threads follow their owner.** `conversations.owner_username` (added by
   the startup migration; nothing is deleted). Backfill: retest threads inherit
   the owner of the retested finding's task (an admin task transfer moves the
-  thread with it), every other unattributed thread goes to the oldest active
-  admin — the same policy as tasks. New threads are stamped with the
+  thread with the task, and the mapping is re-synced on every startup), every
+  other unattributed thread goes to the oldest active admin - the same policy
+  as tasks. New threads are stamped with the
   signed-in account; agent-triggered fires belong to the task that fired them.
   `GET /api/conversations`, the per-thread routes (rename / profile / messages /
   message detail / stop / send / delete), the batch delete, the conversation
