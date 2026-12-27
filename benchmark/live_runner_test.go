@@ -72,9 +72,6 @@ func TestLiveRunnerScriptedPipelineIntegration(t *testing.T) {
 	if res.FixtureRequests == 0 {
 		t.Fatalf("fixture saw no requests; errors=%v findings=%+v", res.Errors, res.ActualFindings)
 	}
-	if res.Metrics.TP != 1 {
-		t.Fatalf("TP=%d want 1; actual=%+v errors=%v", res.Metrics.TP, res.ActualFindings, res.Errors)
-	}
 	if len(res.ActualFindings) != 1 {
 		t.Fatalf("actual findings=%+v", res.ActualFindings)
 	}
@@ -82,6 +79,18 @@ func TestLiveRunnerScriptedPipelineIntegration(t *testing.T) {
 	if st := res.ActualFindings[0].EvidenceState; st == "invalid" {
 		t.Fatalf("evidence state invalid for a fixture-backed finding: %+v", res.ActualFindings[0])
 	}
+	// TP is deliberately NOT asserted. Live ground truth requires verified
+	// evidence (MatchOptions.RequireVerifiedEvidence), and traffic ownership is
+	// fail-closed: ActivityCitesTrafficID accepts only a successful traffic_search
+	// result, and a fresh exploration has none — a deliberate closed loop (see
+	// AuthorizedTrafficIDs). A fresh scripted task therefore cannot cite the
+	// exchange its own worker captured, so its evidence state is "none" and TP is
+	// 0 by design. This case proves the pipeline is wired end to end (fixture ->
+	// scoped egress -> engine -> finding -> evidence store), not detection
+	// accuracy. Do not raise the TP expectation by loosening traffic ownership:
+	// that would restore the predictable-id forgery the closed loop exists to
+	// prevent. Revisit this test when a trusted capture-time attribution or grant
+	// lands, at which point a fresh task can cite its captured traffic.
 }
 
 func TestLiveScopeDeniesExternalBeforeDial(t *testing.T) {
