@@ -30,7 +30,17 @@ param(
   [switch]$KeepDatabases
 )
 
-$ErrorActionPreference = 'Stop'
+# go and psql report failures through exit codes and stderr. PowerShell's
+# ErrorActionPreference=Stop turns any native-command stderr into a terminating
+# NativeCommandError, which would abort the run loop on the first warning (or on
+# a package whose build writes to stderr); keep it at Continue and rely on the
+# explicit $LASTEXITCODE checks below.
+$ErrorActionPreference = 'Continue'
+
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+  Write-Error "go not found on PATH; install the Go toolchain named in go.mod."
+  exit 1
+}
 
 $psqlExe = $Psql
 if (-not $psqlExe) {
@@ -43,19 +53,12 @@ if (-not $psqlExe -and -not $KeepDatabases) {
 
 function Drop-DevDatabase([string]$dbName) {
   if (-not $script:psqlExe) { return }
-  # psql writes a NOTICE to stderr when the database is already absent; with the
-  # script's ErrorActionPreference=Stop PowerShell would turn that native stderr
-  # into a terminating NativeCommandError, so relax it for this best-effort call.
-  $previousEap = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    if ($PgPassword) { $env:PGPASSWORD = $PgPassword }
-    & $script:psqlExe -h $PgHost -p $PgPort -U $PgUser -d postgres -c "DROP DATABASE IF EXISTS $dbName" 2>$null | Out-Null
-  }
-  finally {
-    $ErrorActionPreference = $previousEap
-    Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-  }
+  # Best effort: psql prints a NOTICE to stderr when the database is already
+  # absent and may refuse the drop while a connection is open; neither should
+  # fail the run (the script's ErrorActionPreference is Continue).
+  if ($PgPassword) { $env:PGPASSWORD = $PgPassword }
+  & $script:psqlExe -h $PgHost -p $PgPort -U $PgUser -d postgres -c "DROP DATABASE IF EXISTS $dbName" 2>$null | Out-Null
+  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 }
 
 $credential = if ($PgPassword) { "${PgUser}:${PgPassword}" } else { $PgUser }
@@ -64,6 +67,13 @@ $failed = @()
 
 try {
   foreach ($pkg in $Packages) {
+    # The name is interpolated into a DROP DATABASE statement and a database
+    # identifier, so restrict it to safe identifier characters — this also
+    # rejects anything that is not a valid Go package name.
+    if ($pkg -notmatch '^[A-Za-z0-9_-]+$') {
+      Write-Error "invalid package name '$pkg'; use letters, digits, '_' or '-'."
+      exit 1
+    }
     $dbName = "artex_dev_$pkg"
     Drop-DevDatabase $dbName # start from a clean database each run
     $env:ARTEX_PG_DSN = "postgres://${credential}@${PgHost}:${PgPort}/${dbName}?sslmode=disable"
