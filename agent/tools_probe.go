@@ -121,7 +121,8 @@ func newProbeTool() actool.CoreTool {
 				"graphql_introspection: does the endpoint expose `data.__schema` to a read-only introspection query; no mutation is sent. " +
 				"nosqli_boolean: NoSQL operator injection truth table; inject {\"$ne\":\"\"}/{\"$gt\":\"\"}/{\"$exists\":true}/{\"$regex\":\".*\"} vs false twins as the parameter value on a JSON body; confirm only a reproducible true-vs-false divergence not matching baseline; non-destructive. " +
 				"xxe_canary: XML external entity; a local in-scope canary listener is injected as a SYSTEM entity and confirms if the target fetches it; no external exfiltration, no writes; safe XML parsers do not confirm. " +
-				"ssrf_canary: server-side request forgery; a local in-scope canary URL is injected into the parameter and confirms if the target makes a server-side request to it; no external exfiltration, no writes.",
+				"ssrf_canary: server-side request forgery; a local in-scope canary URL is injected into the parameter and confirms if the target makes a server-side request to it; no external exfiltration, no writes. " +
+				"jndi_canary: JNDI injection (Log4Shell-style); a local in-scope canary is injected as a `${jndi:ldap://...}` expression and confirms if the target resolves it and contacts the canary server-side; no external exfiltration, no writes; a target that treats the expression as literal text does not confirm.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -198,6 +199,8 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleXXECanary(ctx, t)
 	case "ssrf_canary":
 		return oracleSSRFCanary(ctx, t)
+	case "jndi_canary":
+		return oracleJNDICanary(ctx, t)
 	case "nosqli_boolean":
 		return oracleNoSQLiBoolean(ctx, t)
 	case "graphql_introspection":
@@ -946,6 +949,63 @@ func oracleSSRFCanary(ctx context.Context, t probeTarget) (actool.Result, error)
 		fmt.Fprintf(&b, "oracle=ssrf_canary param=%s canary=%s\n", t.Param, canary)
 		fmt.Fprintf(&b, "request_error=%t\n", derr != nil)
 		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — canary not reached; no server-side fetch observed.\n")
+		return actool.Text(b.String()), nil
+	}
+}
+
+// oracleJNDICanary verifies JNDI INJECTION (Log4Shell-style): a parameter whose
+// value is resolved as a JNDI lookup expression rather than treated as a literal
+// string. It runs a local loopback canary listener (in-scope), injects
+// `${jndi:ldap://<canary>}` into the parameter, and confirms if the target makes
+// a server-side connection to the canary — the JNDI lookup being attempted. No
+// external exfiltration; the canary lives in this process; scope is enforced for
+// our request to the target; nothing is written. ldap/rmi lookups are TCP and
+// reach the canary (dns is UDP and is not probed here). A target that treats the
+// expression as inert text does not confirm.
+func oracleJNDICanary(ctx context.Context, t probeTarget) (actool.Result, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return actool.Errorf("Probe jndi_canary: cannot start canary: " + err.Error()), nil
+	}
+	defer ln.Close()
+
+	hit := make(chan string, 1)
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			buf := make([]byte, 2048)
+			n, _ := conn.Read(buf)
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+			conn.Close()
+			select {
+			case hit <- string(buf[:n]):
+			default:
+			}
+		}
+	}()
+
+	addr := ln.Addr().String()
+	// The random loopback port is the proof: nothing outside this process dials
+	// it, so a connection is unambiguously the target resolving the expression.
+	payload := "${jndi:ldap://" + addr + "/artex-jndi}"
+	_, derr := doHTTP(ctx, t.call(payload))
+
+	select {
+	case req := <-hit:
+		_ = req
+		var b strings.Builder
+		fmt.Fprintf(&b, "oracle=jndi_canary param=%s canary=%s\n", t.Param, addr)
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — target resolved the injected JNDI expression and contacted the canary (JNDI injection, Log4Shell-style).\n")
+		fmt.Fprintf(&b, "evidence: %s %s param=%s payload=%s -> canary reached\n", t.Method, t.URL, t.Param, payload)
+		return actool.Text(b.String()), nil
+	case <-time.After(3 * time.Second):
+		var b strings.Builder
+		fmt.Fprintf(&b, "oracle=jndi_canary param=%s canary=%s\n", t.Param, addr)
+		fmt.Fprintf(&b, "request_error=%t\n", derr != nil)
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — canary not reached; no JNDI expression resolution observed.\n")
 		return actool.Text(b.String()), nil
 	}
 }

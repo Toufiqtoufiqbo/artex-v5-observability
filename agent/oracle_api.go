@@ -35,7 +35,7 @@ var oracleKinds = []string{
 	"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval",
 	"path_traversal", "open_redirect", "cors_origin", "header_injection",
 	"command_injection", "graphql_introspection", "nosqli_boolean",
-	"xxe_canary", "ssrf_canary",
+	"xxe_canary", "ssrf_canary", "jndi_canary",
 }
 
 // OracleKinds returns the supported oracle kinds. The slice is a copy; callers
@@ -44,9 +44,9 @@ func OracleKinds() []string {
 	return append([]string(nil), oracleKinds...)
 }
 
-// IsKnownOracleKind reports whether kind is one of the 14 Probe oracles. The
-// match is exact (surrounding whitespace is ignored) because the Probe dispatch
-// is exact too; guessing is not accepted.
+// IsKnownOracleKind reports whether kind is one of the Probe oracles (the
+// oracleKinds enum above). The match is exact (surrounding whitespace is
+// ignored) because the Probe dispatch is exact too; guessing is not accepted.
 func IsKnownOracleKind(kind string) bool {
 	kind = strings.TrimSpace(kind)
 	for _, k := range oracleKinds {
