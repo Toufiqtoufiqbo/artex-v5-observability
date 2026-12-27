@@ -1,6 +1,6 @@
 package benchmark
 
-// oracles_selftest_all_test.go — offline coverage for all 14 Probe oracles.
+// oracles_selftest_all_test.go — offline coverage for all 15 Probe oracles.
 //
 // The original oracles_test.go proves three oracles end to end. This file
 // extends the same idea to the complete oracle enum: for every oracle in
@@ -24,7 +24,7 @@ package benchmark
 // The suite runs through the same path the `artex benchmark oracles` command
 // uses (runOracleSuite → agent.RunOracle → runProbe) and then asserts the
 // per-oracle confusion matrix: cases >= 2, TP >= 1, TN >= 1, FP == 0, FN == 0,
-// precision == 1, recall == 1 for every one of the 14 oracles.
+// precision == 1, recall == 1 for every one of the 15 oracles.
 
 import (
 	"bufio"
@@ -364,6 +364,35 @@ func ssrfSafe(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, "ok")
 }
 
+// --- jndi_canary: the fixture resolves the injected ${jndi:...} expression ---
+
+// jndiLookupRe matches a JNDI lookup expression and captures its host:port,
+// e.g. ${jndi:ldap://127.0.0.1:54321/artex-jndi} -> 127.0.0.1:54321.
+var jndiLookupRe = regexp.MustCompile(`\$\{jndi:(?:ldap|rmi)://([^/}]+)`)
+
+func jndiVulnerable(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	if m := jndiLookupRe.FindStringSubmatch(q); len(m) == 2 {
+		// A vulnerable Log4j-style logger resolves the JNDI expression
+		// server-side and contacts the referenced host (the oracle's canary).
+		go func(hostport string) {
+			conn, err := net.DialTimeout("tcp", hostport, 2*time.Second)
+			if err != nil {
+				return
+			}
+			// Minimal LDAP BindRequest bytes so the canary reads a payload.
+			_, _ = conn.Write([]byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00})
+			conn.Close()
+		}(m[1])
+	}
+	io.WriteString(w, "ok")
+}
+
+func jndiSafe(w http.ResponseWriter, r *http.Request) {
+	// The expression is treated as an inert literal string; never resolved.
+	io.WriteString(w, "ok")
+}
+
 // allOracleSelftestCases returns two fixtures for every oracle kind: one whose
 // ground truth is vulnerable and one whose ground truth is safe.
 func allOracleSelftestCases(t *testing.T) []allOracleCase {
@@ -482,16 +511,24 @@ func allOracleSelftestCases(t *testing.T) []allOracleCase {
 		{name: "ssrf-safe", oracle: "ssrf_canary", expect: oracleExpectSafe,
 			path: "/fetch", param: "q", method: "GET", handler: http.HandlerFunc(ssrfSafe),
 			note: "attacker-supplied URL ignored"},
+
+		// --- jndi_canary ---
+		{name: "jndi-vuln", oracle: "jndi_canary", expect: oracleExpectVulnerable,
+			path: "/lookup", param: "q", method: "GET", handler: http.HandlerFunc(jndiVulnerable),
+			note: "injected ${jndi:ldap://} expression resolved server-side"},
+		{name: "jndi-safe", oracle: "jndi_canary", expect: oracleExpectSafe,
+			path: "/lookup", param: "q", method: "GET", handler: http.HandlerFunc(jndiSafe),
+			note: "expression treated as literal text"},
 	}
 }
 
 // TestOracleBenchmarkSelfTestAllOracles drives every oracle through the real
 // harness path with one vulnerable and one safe fixture, then asserts the full
-// 14/14 confusion matrix.
+// 15/15 confusion matrix.
 func TestOracleBenchmarkSelfTestAllOracles(t *testing.T) {
 	fixtures := allOracleSelftestCases(t)
 
-	suite := &OracleSuite{Name: "offline-selftest-14"}
+	suite := &OracleSuite{Name: "offline-selftest-15"}
 	for _, c := range fixtures {
 		base := c.url
 		if base == "" {
@@ -531,8 +568,8 @@ func TestOracleBenchmarkSelfTestAllOracles(t *testing.T) {
 
 	// --- every oracle measured, with both labels ---
 	kinds := agent.OracleKinds()
-	if len(kinds) != 14 {
-		t.Fatalf("oracle enum has %d kinds, want 14", len(kinds))
+	if len(kinds) != 15 {
+		t.Fatalf("oracle enum has %d kinds, want 15", len(kinds))
 	}
 	if report.Cases != 2*len(kinds) || report.Measured != 2*len(kinds) || report.Unknown != 0 || report.Errors != 0 {
 		t.Fatalf("case counts: cases=%d measured=%d unknown=%d errors=%d; want %d/%d/0/0",
@@ -566,9 +603,11 @@ func TestOracleBenchmarkSelfTestAllOracles(t *testing.T) {
 	}
 
 	// --- overall matrix math ---
-	if report.Totals.TP != 14 || report.Totals.FP != 0 || report.Totals.TN != 14 || report.Totals.FN != 0 {
-		t.Fatalf("totals: TP=%d FP=%d TN=%d FN=%d; want 14/0/14/0",
-			report.Totals.TP, report.Totals.FP, report.Totals.TN, report.Totals.FN)
+	// Each oracle contributes exactly one vulnerable (TP) and one safe (TN)
+	// fixture, so the totals track the enum size rather than a hardcoded count.
+	if report.Totals.TP != len(kinds) || report.Totals.FP != 0 || report.Totals.TN != len(kinds) || report.Totals.FN != 0 {
+		t.Fatalf("totals: TP=%d FP=%d TN=%d FN=%d; want %d/0/%d/0",
+			report.Totals.TP, report.Totals.FP, report.Totals.TN, report.Totals.FN, len(kinds), len(kinds))
 	}
 	if !report.Totals.PrecisionDefined || report.Totals.Precision != 1.0 ||
 		!report.Totals.RecallDefined || report.Totals.Recall != 1.0 {
