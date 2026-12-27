@@ -152,6 +152,7 @@ Use `GOARCH=arm64` and `dist/arm64/artex` on ARM hosts. For multi-architecture r
 ## Documentation
 
 - [QUICKSTART.md](QUICKSTART.md) — verified local lab, benchmark and diagnostics walkthrough
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — local build/test workflow and the isolated-database test runner
 - [docs/](docs/) — configuration, privacy, validation and security reports
 - [reports/](reports/) — phase IX.1 – IX.2.4 reports and proof artifacts
 - [CHANGELOG.md](CHANGELOG.md) — upstream and fork change history
