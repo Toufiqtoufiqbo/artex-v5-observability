@@ -692,11 +692,38 @@ type UpsertHTTPServiceReq struct {
 	TaskID        int64
 }
 
+// validateHTTPAssetURL rejects non-http(s) asset URLs at write time. Asset
+// URLs are rendered as clickable links in the UI, so a stored javascript:,
+// data: or vbscript: URL would be a stored-XSS vector for whoever clicks it
+// (React's own URL sanitisation is a second line of defence, not the only
+// one — exports and other renderers do not share it). An HTTP service or
+// endpoint asset with a non-http scheme is nonsense data anyway.
+func validateHTTPAssetURL(raw string) error {
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return fmt.Errorf("url must not contain whitespace: %q", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("url is not parseable: %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("url scheme must be http or https, got %q", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("url must include a host: %q", raw)
+	}
+	return nil
+}
+
 // UpsertHTTPService inserts or merges an HTTP service asset. Domain, port,
 // service_name, and root_domain are auto-extracted from URL.
 func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) {
 	if req.URL == "" {
 		return 0, fmt.Errorf("url is required")
+	}
+	if err := validateHTTPAssetURL(req.URL); err != nil {
+		return 0, err
 	}
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
@@ -985,6 +1012,9 @@ type UpsertEndpointReq struct {
 func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	if req.URL == "" {
 		return 0, fmt.Errorf("url is required")
+	}
+	if err := validateHTTPAssetURL(req.URL); err != nil {
+		return 0, err
 	}
 	if req.Method == "" {
 		return 0, fmt.Errorf("method is required")

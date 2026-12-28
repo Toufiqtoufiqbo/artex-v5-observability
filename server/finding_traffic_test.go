@@ -20,13 +20,28 @@ import (
 	"github.com/Autumn-27/artex/traffic"
 )
 
+// newManagerOrSkip builds a Manager for PostgreSQL-backed tests. When no
+// database is configured at all (neither ARTEX_PG_DSN nor a config file) the
+// test skips cleanly, so the suite stays hermetic on a machine without
+// PostgreSQL. A configured database that cannot be opened is a failure, not
+// a skip: CI must never report success after silently skipping.
+func newManagerOrSkip(t *testing.T, dataDir, proxyAddr string) *Manager {
+	t.Helper()
+	if _, _, err := db.DSN(); err != nil {
+		t.Skipf("no PostgreSQL configured (set ARTEX_PG_DSN): %v", err)
+	}
+	m, err := NewManager(dataDir, proxyAddr)
+	if err != nil {
+		t.Fatalf("PostgreSQL is configured but unavailable: %v", err)
+	}
+	return m
+}
+
 func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newManagerOrSkip(t, t.TempDir(), "")
 	t.Cleanup(func() { m.Close() })
+	var err error
 	m.traffic, err = traffic.Open(filepath.Join(m.dir, "traffic"), ":0")
 	if err != nil {
 		t.Fatal(err)

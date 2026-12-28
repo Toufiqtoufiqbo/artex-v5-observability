@@ -187,6 +187,16 @@ func run() int {
 	}
 
 	log.Println("shutting down...")
+	// A second signal during shutdown means "exit now": the bounded waits
+	// below are the graceful path, this is the operator override. Registered
+	// only once shutdown begins so the first signal is not replayed into it.
+	forceCh := make(chan os.Signal, 1)
+	signal.Notify(forceCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-forceCh
+		log.Println("[shutdown] second signal received; exiting immediately")
+		os.Exit(1)
+	}()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
@@ -199,7 +209,12 @@ func run() int {
 	// Propagate cancellation explicitly, then join every tracked server-owned
 	// worker before the deferred Manager.Close releases PostgreSQL and traffic.
 	shutdown(agent.AbortShutdown)
-	srv.Wait()
+	// Bounded join: a routine stuck past the deadline is logged and left
+	// behind rather than hanging exit forever (the DB statement timeout
+	// bounds the common stuck-query case well inside this budget).
+	if !srv.WaitTimeout(30 * time.Second) {
+		log.Println("[shutdown] background workers did not settle within 30s; exiting anyway")
+	}
 	return code
 }
 

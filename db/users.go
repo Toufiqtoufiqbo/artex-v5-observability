@@ -67,7 +67,7 @@ type rowScanner interface {
 func scanUser(row rowScanner) (*User, error) {
 	var u User
 	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role,
-		&u.Disabled, &u.CreatedAt, &u.UpdatedAt, &u.LastLoginAt); err != nil {
+		&u.Disabled, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt, &u.LastLoginAt); err != nil {
 		return nil, err
 	}
 	return &u, nil

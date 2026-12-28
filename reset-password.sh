@@ -2,9 +2,12 @@
 # =============================================================================
 # ARTEX 管理员密码重置脚本
 #
-# 登录用户名固定为 ARTEX；密码以 bcrypt 哈希存放在数据库 settings 表的
-# auth.password_hash 键。本脚本连上数据库后，用 pgcrypto 在库内生成 bcrypt 哈希
-# 并写回该键——与后端登录校验（golang.org/x/crypto/bcrypt）完全兼容。
+# 默认重置管理员账号 ARTEX（可用 --account 指定其他用户名）；密码以 bcrypt
+# 哈希存放在 users 表的 password_hash 列。本脚本连上数据库后，用 pgcrypto
+# 在库内生成 bcrypt 哈希并写回该行，同时递增 token_version 使旧会话失效、
+# 清除 disabled——与后端登录校验（golang.org/x/crypto/bcrypt）完全兼容。
+# 若 users 表里没有该账号（尚未迁移的旧部署），退回写 settings 表的
+# auth.password_hash 键，服务下次启动迁移时会被带入首个 admin 行。
 #
 # 两种部署：
 #   local （默认）—— 宿主机直接用 psql 连数据库。连接信息按以下优先级获取：
@@ -35,6 +38,7 @@ CONFIG=""
 CONTAINER=""       # docker 模式的 postgres 服务/容器名（默认 postgres）
 EXEC_KIND=""       # compose | docker（docker 模式下用哪种 exec；空=自动）
 NEWPASS=""
+ACCOUNT="ARTEX"    # 要重置的登录账号（--account）
 ASSUME_YES=0
 
 die() { echo "错误：$*" >&2; exit 1; }
@@ -57,6 +61,7 @@ while [[ $# -gt 0 ]]; do
     -c|--container)   CONTAINER="${2:-}"; shift 2 ;;
     --exec)           EXEC_KIND="${2:-}"; shift 2 ;;
     -p|--new-password) NEWPASS="${2:-}"; shift 2 ;;
+    --account)        ACCOUNT="${2:-}"; shift 2 ;;
     -y|--yes)         ASSUME_YES=1; shift ;;
     -h|--help)        usage ;;
     *) die "未知参数：$1（-h 查看用法）" ;;
@@ -133,15 +138,28 @@ fi
 
 # 通过环境变量把密码交给 psql（\getenv 读取，不进入 argv/ps）
 export ARTEX_RESET_NEWPASS="$NEWPASS"
+export ARTEX_RESET_ACCOUNT="$ACCOUNT"
 
 # 库内生成 bcrypt 并 upsert；密码用 :'newpw' 自动转义。CREATE EXTENSION 幂等，
 # 若数据库角色无建扩展权限会在此报错（提示见下方 run 的失败分支）。
 SQL=$(cat <<SQL
 \\set ON_ERROR_STOP on
 \\getenv newpw ARTEX_RESET_NEWPASS
+\\getenv account ARTEX_RESET_ACCOUNT
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- 现行模型：users 表。递增 token_version 撤销该账号全部旧会话。
+WITH updated AS (
+  UPDATE users
+     SET password_hash = crypt(:'newpw', gen_salt('bf', $BCRYPT_COST)),
+         token_version = token_version + 1,
+         disabled = false
+   WHERE lower(username) = lower(:'account')
+  RETURNING id
+)
+-- 旧部署（账号尚未迁移进 users）：写 legacy 键，启动迁移时带入。
 INSERT INTO settings(key, value)
-VALUES ('$PASS_KEY', crypt(:'newpw', gen_salt('bf', $BCRYPT_COST)))
+SELECT '$PASS_KEY', crypt(:'newpw', gen_salt('bf', $BCRYPT_COST))
+ WHERE NOT EXISTS (SELECT 1 FROM updated)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 SQL
 )
@@ -219,10 +237,10 @@ else
   # -e 只带名字不带值 → 从当前环境继承，密码不出现在 docker 命令 argv 里。
   declare -a EXEC_CMD
   if [[ "$EXEC_KIND" == "compose" ]]; then
-    EXEC_CMD=(docker compose exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker compose exec -T -e ARTEX_RESET_NEWPASS -e ARTEX_RESET_ACCOUNT -e PGPASSWORD "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   else
-    EXEC_CMD=(docker exec -i -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker exec -i -e ARTEX_RESET_NEWPASS -e ARTEX_RESET_ACCOUNT -e PGPASSWORD "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   fi
 
@@ -231,5 +249,5 @@ else
   fi
 fi
 
-unset ARTEX_RESET_NEWPASS
-echo "✓ 已重置 ARTEX 管理员密码。请用用户名 ARTEX + 新密码登录（无需重启服务）。"
+unset ARTEX_RESET_NEWPASS ARTEX_RESET_ACCOUNT
+echo "✓ 已重置账号 $ACCOUNT 的密码（旧会话已撤销）。请用该用户名 + 新密码登录（无需重启服务）。"

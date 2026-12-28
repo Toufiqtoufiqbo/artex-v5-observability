@@ -40,14 +40,7 @@ import (
 // CI.
 func phase21NewManager(t *testing.T, dataDir, proxyAddr string) *Manager {
 	t.Helper()
-	m, err := NewManager(dataDir, proxyAddr)
-	if err != nil {
-		if os.Getenv("ARTEX_PG_DSN") == "" {
-			t.Skipf("postgres unavailable (%v) - skipping", err)
-		}
-		t.Fatalf("ARTEX_PG_DSN is set but postgres is unavailable: %v", err)
-	}
-	return m
+	return newManagerOrSkip(t, dataDir, proxyAddr)
 }
 
 // TestPhase21LifecycleCaptureEvidenceArchive covers Scenario A: a real
@@ -679,6 +672,7 @@ func TestPhase21ProxyStartupFailureIsClean(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := occupied.Addr().String()
+	defer occupied.Close()
 
 	if _, err := traffic.Open(t.TempDir(), addr); err == nil {
 		_ = occupied.Close()
@@ -687,11 +681,7 @@ func TestPhase21ProxyStartupFailureIsClean(t *testing.T) {
 		t.Logf("traffic.Open on occupied %s: %v", addr, err)
 	}
 
-	m, err := NewManager(t.TempDir(), addr)
-	if err != nil {
-		_ = occupied.Close()
-		t.Fatalf("NewManager with occupied proxy address: %v", err)
-	}
+	m := newManagerOrSkip(t, t.TempDir(), addr)
 	if m.traffic != nil {
 		_ = m.Close()
 		_ = occupied.Close()

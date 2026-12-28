@@ -778,6 +778,48 @@ func (s *Server) Wait() {
 	}
 }
 
+// WaitTimeout is Wait bounded by d, reporting whether every server-owned
+// routine settled in time. Cancellation still propagates immediately; only
+// the join is bounded, so one stuck routine cannot hang process exit
+// forever. On false the caller should log and proceed to exit — stores are
+// about to close under whatever is still running.
+func (s *Server) WaitTimeout(d time.Duration) bool {
+	if s == nil {
+		return true
+	}
+	if s.stopParentWatch != nil {
+		s.stopParentWatch()
+	}
+	if s.cancelServer != nil {
+		s.cancelServer()
+	}
+	deadline := time.Now().Add(d)
+	if !s.background.ShutdownTimeout(d) {
+		return false
+	}
+	// archiveWG mirrors a background-registered routine, so it is already
+	// settled; the side-question writer is the only remaining join.
+	if s.side != nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			select {
+			case <-s.side.done:
+				return true
+			default:
+				return false
+			}
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-s.side.done:
+		case <-timer.C:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerSideRoutes(mux)
@@ -4342,11 +4384,13 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 // same-origin by this very server, so no CORS header is needed at all. The one
 // legitimate cross-origin caller is the dev frontend (next dev on :3000)
 // opening SSE directly against :8787, because the Next rewrite buffers
-// streams. Only loopback origins are echoed: a wildcard would let any website
-// read responses from this API.
+// streams. Only that dev origin — plus origins the operator explicitly
+// allowlisted in ARTEX_AUTH_ORIGINS — is echoed with credentials: echoing
+// every loopback origin would let a page served by any other local service
+// read this API with the user's session cookie.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && loopbackOrigin(origin) {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && corsOriginAllowed(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Add("Vary", "Origin")
 			// Needed so the dev frontend's EventSource can send the
@@ -4363,12 +4407,27 @@ func cors(next http.Handler) http.Handler {
 	})
 }
 
-// loopbackOrigin reports whether origin is an http(s) URL whose host is
-// loopback (localhost / 127.0.0.0/8 / ::1) - the only cross-origin caller we
-// support (the dev frontend).
-func loopbackOrigin(origin string) bool {
+// devFrontendPort is the documented `next dev` port (docs/DEVELOPMENT.md,
+// web/next.config.mjs). It is the only loopback port trusted by default.
+const devFrontendPort = "3000"
+
+// corsOriginAllowed reports whether origin may read API responses
+// cross-origin with credentials: the loopback dev frontend on its documented
+// port, or an origin the operator explicitly allowlisted for cookie auth
+// (ARTEX_AUTH_ORIGINS). Any other loopback service's page is refused.
+func corsOriginAllowed(origin string) bool {
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if canon := canonicalOrigin(u); canon != "" {
+		for _, allowed := range authOriginAllowlist {
+			if allowed == canon {
+				return true
+			}
+		}
+	}
+	if u.Port() != devFrontendPort {
 		return false
 	}
 	if strings.EqualFold(u.Hostname(), "localhost") {
