@@ -425,11 +425,12 @@ func TestLoginByUsernameAndAuthMe(t *testing.T) {
 		t.Fatal("authMe leaked password hash")
 	}
 
-	// A disabled account cannot log in.
+	// A disabled account cannot log in, and the response is the same
+	// generic 401 as a wrong password (no account-state oracle).
 	if _, err := pg.UpdateUser(bob.ID, pgdb.UserPatch{Disabled: boolPtr(true)}); err != nil {
 		t.Fatal(err)
 	}
-	if rec := login("bob", "bobpass123"); rec.Code != http.StatusForbidden {
+	if rec := login("bob", "bobpass123"); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("disabled login: %d", rec.Code)
 	}
 
