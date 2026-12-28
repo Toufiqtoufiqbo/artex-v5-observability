@@ -11,11 +11,14 @@
 | `ARTEX_TRUSTED_PROXY_PEERS` | Reverse-proxy peers (IPs/CIDRs) whose `X-Forwarded-Proto` / `X-Forwarded-Host` are honoured for browser-origin validation. Default (unset or empty) `127.0.0.1,::1` — there is currently no spelling for "trust no peer"; set it to the proxy's IP/CIDR when the proxy is not on the same host. | optional |
 | `ARTEX_AUTH_ORIGINS` | Extra browser origins allowed to use cookie auth on state-changing API requests (comma-separated absolute origins). Default empty. | optional |
 | `ARTEX_ALLOW_LOCAL_SHELL` | `1` enables host execution surfaces: Bash tool, custom command/script tools, and MCP **stdio** servers. Default off (fail-closed). Only enable when everyone who can configure tools/MCP is trusted with host code execution; MCP management itself is admin-only. | optional |
-| `ARTEX_ALLOW_PLATFORM_TOOLS` | `1` enables LLM-facing platform tools (`create_mcp`, `create_custom_tool`, `create_skill`, `delete_assets_by_host`, …). Default off so a prompt-injected agent cannot persist host configuration; calls are audit-logged when enabled. | optional |
+| `ARTEX_ALLOW_PLATFORM_TOOLS` | `1` enables LLM-facing platform tools (`create_mcp`, `create_custom_tool`, `create_skill`, `delete_assets_by_host`, …). Default off so a prompt-injected agent cannot persist host configuration; when enabled, calls queue for admin approval (`/api/platform-approvals`) instead of executing immediately, and every outcome is audit-logged. | optional |
+| `ARTEX_PLATFORM_TOOLS_AUTO_APPROVE` | `1` skips the platform-tool approval queue and executes LLM platform calls immediately. Trusted single-user setups only — this removes the human check the queue exists for. | optional |
+| `ARTEX_PLATFORM_APPROVAL_TTL_HOURS` | Hours a queued platform-tool approval stays decidable (default 24, clamped 1–168). Expired requests never execute. | optional |
 | `ARTEX_TRUSTED_PROVIDER_HOSTS` | Hosts (`host` or `host:port`, comma-separated) LLM connection tests may dial. Empty refuses all connection tests; metadata addresses are always refused. | optional |
 | `ARTEX_CUSTOM_TOOL_HTTP_TEST_HOSTS` | Same allowlist for HTTP custom-tool test runs. Empty refuses all test runs. | optional |
 | `ARTEX_MCP_ALLOWED_HOSTS` | Allowlist for remote MCP (http/sse) destinations. | optional |
 | `ARTEX_MCP_INSECURE_HOSTS` | Hosts for which MCP TLS verification may be skipped (self-signed); ignored for other hosts. | optional |
+| `ARTEX_LLM_PROXY` | Refused if set: a provider proxy would take the TCP dial away from the pinned trusted provider host (egress DENY). Profile save and model-list probes reject a proxy with the same reason. | optional |
 | `ARTEX_EGRESS_ALLOWLIST` | Egress hosts for the traffic-recording proxy. Empty = deny-all capture (proxied tool requests fail 502). | optional |
 | `ARTEX_ALLOW_NONLOOPBACK_BIND` | `1` permits binding wider than loopback (Docker sets it inside the container; compose still publishes loopback only). Empty-host addresses (`:8787`) are refused regardless — spell the bind (`127.0.0.1:8787`, `0.0.0.0:8787`). | optional |
 

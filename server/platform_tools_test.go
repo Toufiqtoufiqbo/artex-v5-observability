@@ -13,6 +13,9 @@ import (
 // temp skill dir (no DB needed — these tools only touch the filesystem).
 func TestSkillTools(t *testing.T) {
 	t.Setenv(envAllowPlatformTools, "1")
+	// Immediate execution is the trusted single-user opt-out; the default
+	// queue path is covered by platform_approvals_test.go.
+	t.Setenv(envPlatformAutoApprove, "1")
 	dir := t.TempDir()
 	s := &Server{skillDir: dir}
 

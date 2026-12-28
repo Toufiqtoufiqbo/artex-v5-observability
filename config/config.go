@@ -3,13 +3,18 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
@@ -100,15 +105,45 @@ func Path() string {
 	return candidates[0]
 }
 
-// Load reads and parses the config file. A missing/unreadable file yields a zero
-// Config (so callers fall back to defaults) rather than an error.
-func Load() Config {
+// LoadE reads and parses the config file, distinguishing "no file"
+// (zero Config, no error — callers fall back to defaults) from a file
+// that exists but does not parse. A malformed config used to be silently
+// zeroed, so a typo'd skill_dir/read_roots vanished invisibly and the
+// database error blamed missing config instead of the JSON syntax.
+// Unknown keys are reported too (a typo'd key is otherwise ignored).
+// The file content is never included in errors — it may hold the DB
+// password, and encoding/json errors do not carry values.
+func LoadE() (Config, error) {
 	var c Config
-	b, err := os.ReadFile(Path())
-	if err != nil {
-		return c
+	path := Path()
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return c, nil
 	}
-	_ = json.Unmarshal(b, &c)
+	if err != nil {
+		return c, fmt.Errorf("read config %s: %w", path, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	return c, nil
+}
+
+var loadWarnOnce sync.Map // path -> struct{}, one warning per config path
+
+// Load is LoadE for callers that fall back to defaults: a malformed file
+// still yields a zero Config, but the parse error is logged once per path
+// instead of being silently swallowed (Load is re-read on every call).
+func Load() Config {
+	c, err := LoadE()
+	if err != nil {
+		if _, seen := loadWarnOnce.LoadOrStore(Path(), struct{}{}); !seen {
+			log.Printf("[config] %v — falling back to defaults; fix the file or remove it", err)
+		}
+		return Config{}
+	}
 	return c
 }
 
@@ -163,7 +198,11 @@ func PostgresDSN() (dsn, source string, err error) {
 	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
 		return v, "环境变量 ARTEX_PG_DSN", nil
 	}
-	db := Load().Database
+	cfg, err := LoadE()
+	if err != nil {
+		return "", "", err
+	}
+	db := cfg.Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
 		return d, "配置文件 " + Path() + " (database.dsn)", nil
 	}

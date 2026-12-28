@@ -43,16 +43,6 @@ func countIntents(t *testing.T, es *ExplorationStore) int {
 	return len(nodes)
 }
 
-func countIntentEdges(t *testing.T, es *ExplorationStore, rel string) int {
-	t.Helper()
-	var n int
-	err := es.db.QueryRow(`SELECT count(*) FROM exploration_edges WHERE exploration_id=$1 AND rel=$2`, es.ID(), rel).Scan(&n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return n
-}
-
 // TestIntentDedupSequential_v922: the same logical proposal submitted twice must
 // resolve to one pending intent, and the second call must report reuse.
 func TestIntentDedupSequential_v922(t *testing.T) {

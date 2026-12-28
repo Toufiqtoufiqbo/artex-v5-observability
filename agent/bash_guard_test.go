@@ -151,3 +151,25 @@ func TestDropMCPTools(t *testing.T) {
 		}
 	}
 }
+
+// Fail-closed: unparseable input never reaches the inner tool (batch 6).
+func TestBashGuardTool_InvalidInputFailsClosed(t *testing.T) {
+	for _, in := range []string{
+		`not json`,
+		`{"command":123}`,
+		`{"command":"curl http://x","command":123}`,
+		`{"command":""}`,
+		`{"cmd":"curl http://x"}`,
+		`{}`,
+	} {
+		fake := &fakeBashTool{}
+		g := newBashGuardTool(fake)
+		res, err := g.Call(context.Background(), json.RawMessage(in), nil)
+		if err != nil || !res.IsError {
+			t.Errorf("input %s: err=%v res=%+v, want guard refusal", in, err, res)
+		}
+		if fake.called {
+			t.Errorf("input %s: inner tool called despite invalid input", in)
+		}
+	}
+}

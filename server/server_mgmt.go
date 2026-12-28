@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -1856,6 +1855,14 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			p.Proxy = mergeMaskedProxy(existing.Proxy, p.Proxy)
 		}
 	}
+	// Provider proxy is refused at provider construction (pinned egress
+	// cannot be enforced through a proxy dial — see agent/provider.go).
+	// Reject at save time with that reason instead of storing a profile
+	// that can never build. Clearing an existing proxy stays allowed.
+	if strings.TrimSpace(p.Proxy) != "" {
+		writeErr(w, 400, "provider proxy is incompatible with pinned provider egress (DENY): clear the proxy field — LLM requests dial the trusted provider host directly")
+		return
+	}
 	p.Streaming = body.Streaming == nil || *body.Streaming
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
@@ -2113,15 +2120,16 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy. Redirects are NOT followed: a 302 to
-	// an internal address would replay this handler's Authorization header to a
-	// destination the policy above never authorized.
-	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
+	// No proxy: with one, the TCP dial goes to the caller-supplied proxy
+	// host — never validated by the policy above — while carrying the
+	// stored profile key. Same DENY as provider construction. Redirects
+	// are NOT followed either: a 302 to an internal address would replay
+	// this handler's Authorization header to an unauthorized destination.
+	if strings.TrimSpace(req.Proxy) != "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "provider proxy is incompatible with pinned provider egress (DENY)"})
+		return
 	}
+	transport := &http.Transport{Proxy: nil}
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   30 * time.Second,

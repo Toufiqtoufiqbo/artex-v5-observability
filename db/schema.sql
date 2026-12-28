@@ -1533,3 +1533,29 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+
+-- =====================================================================
+-- AA. Platform-tool approval queue (schema version 2)
+-- =====================================================================
+-- Mutating LLM platform tools (create/update MCP, custom tool, skill,
+-- asset hard-delete) queue here for a human decision instead of executing
+-- inline when ARTEX_ALLOW_PLATFORM_TOOLS=1 (unless the operator sets the
+-- trusted single-user auto-approve opt-out). params is the original tool
+-- input verbatim — it can carry secrets (MCP env, custom-tool headers),
+-- so API responses mask it; execution re-validates via the tool itself.
+CREATE TABLE IF NOT EXISTS platform_tool_approvals (
+    id          BIGSERIAL PRIMARY KEY,
+    tool        TEXT NOT NULL,
+    owner       TEXT NOT NULL DEFAULT '',
+    params      JSONB NOT NULL DEFAULT '{}',
+    status      TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','approved','executed','failed','rejected','expired')),
+    result      TEXT NOT NULL DEFAULT '',
+    decided_by  TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    decided_at  TIMESTAMPTZ,
+    executed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_platform_approvals_status ON platform_tool_approvals(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_platform_approvals_owner  ON platform_tool_approvals(owner, status, created_at DESC);

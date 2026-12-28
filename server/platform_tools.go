@@ -25,9 +25,10 @@ import (
 // servers) and hard-delete global assets, so a prompt-injected agent must
 // not reach them by default: without this explicit opt-in every call is
 // refused and audited, and the operator uses the admin UI/API instead —
-// the same pattern as ARTEX_ALLOW_LOCAL_SHELL for Bash/custom tools. A
-// human approval queue remains the follow-up if in-agent creation is ever
-// needed without a blanket opt-in.
+// the same pattern as ARTEX_ALLOW_LOCAL_SHELL for Bash/custom tools. Even
+// with the opt-in, calls queue for human approval by default (see
+// platform_approvals.go); ARTEX_PLATFORM_TOOLS_AUTO_APPROVE=1 is the
+// trusted single-user opt-out restoring immediate execution.
 const envAllowPlatformTools = "ARTEX_ALLOW_PLATFORM_TOOLS"
 
 func platformToolsAllowed() bool {
@@ -38,35 +39,33 @@ func platformToolsAllowed() bool {
 	return false
 }
 
-// platformToolGate refuses a platform-tool call unless the operator opted
-// in. Every call — allowed or refused — is audit-logged with the owning
-// account of the calling task/conversation when resolvable.
-func (s *Server) platformToolGate(ctx context.Context, name string) (actool.Result, bool) {
-	if platformToolsAllowed() {
-		s.auditPlatformTool(ctx, name, 200)
-		return actool.Result{}, false
+// platformToolOwner resolves the owning account of the calling
+// task/conversation, or "" when unresolvable (background/system runs).
+func (s *Server) platformToolOwner(ctx context.Context) string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return ""
 	}
-	s.auditPlatformTool(ctx, name, 403)
-	return actool.Errorf(fmt.Sprintf("blocked: platform tool %s requires %s=1 (operator opt-in); create or edit skills, custom tools and MCP servers from the admin UI/API instead", name, envAllowPlatformTools)), true
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		if owner, found, err := s.m.pg.GetTaskOwner(ri.TaskID); err == nil && found {
+			return owner
+		}
+	} else if ri.SessionID != "" {
+		if id, err := strconv.ParseInt(ri.SessionID, 10, 64); err == nil && id > 0 {
+			if owners, err := s.m.pg.GetConversationOwners([]int64{id}); err == nil {
+				return owners[id]
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Server) auditPlatformTool(ctx context.Context, name string, status int) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
-	actor := "agent"
-	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
-		if owner, found, err := s.m.pg.GetTaskOwner(ri.TaskID); err == nil && found && owner != "" {
-			actor = owner
-		}
-	} else if ri.SessionID != "" {
-		if id, err := strconv.ParseInt(ri.SessionID, 10, 64); err == nil && id > 0 {
-			if owners, err := s.m.pg.GetConversationOwners([]int64{id}); err == nil {
-				if owner := owners[id]; owner != "" {
-					actor = owner
-				}
-			}
-		}
+	actor := s.platformToolOwner(ctx)
+	if actor == "" {
+		actor = "agent"
 	}
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -115,35 +114,38 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 		objSchema(map[string]any{
 			"host": strParam("要删除的 host：域名/子域名/IP。完全匹配，如 example.com 或 a.example.com 或 1.2.3.4"),
 		}, "host"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if res, blocked := s.platformToolGate(ctx, "delete_assets_by_host"); blocked {
-				return res, nil
-			}
-			as := s.assetStore()
-			if as == nil {
-				return actool.Errorf("资产库未初始化"), nil
-			}
-			var a struct {
-				Host string `json:"host"`
-			}
-			_ = json.Unmarshal(in, &a)
-			if strings.TrimSpace(a.Host) == "" {
-				return actool.Errorf("host 不能为空"), nil
-			}
-			counts, err := as.DeleteByHost(a.Host)
-			if err != nil {
-				return actool.Errorf("删除失败: " + err.Error()), nil
-			}
-			var total int64
-			for _, n := range counts {
-				total += n
-			}
-			return jsonResult(map[string]any{
-				"host":            a.Host,
-				"deleted":         total,
-				"deleted_by_type": counts,
-			})
-		})
+		s.platformToolRun("delete_assets_by_host", s.execDeleteAssetsByHost))
+}
+
+// execDeleteAssetsByHost is the delete_assets_by_host implementation. It runs only after the
+// platform-tool gate (opt-in + approval queue, see platform_approvals.go)
+// or on human approval, and re-validates its input every time.
+func (s *Server) execDeleteAssetsByHost(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	as := s.assetStore()
+	if as == nil {
+		return actool.Errorf("资产库未初始化"), nil
+	}
+	var a struct {
+		Host string `json:"host"`
+	}
+	_ = json.Unmarshal(in, &a)
+	if strings.TrimSpace(a.Host) == "" {
+		return actool.Errorf("host 不能为空"), nil
+	}
+	counts, err := as.DeleteByHost(a.Host)
+	if err != nil {
+		return actool.Errorf("删除失败: " + err.Error()), nil
+	}
+	var total int64
+	for _, n := range counts {
+		total += n
+	}
+	return jsonResult(map[string]any{
+		"host":            a.Host,
+		"deleted":         total,
+		"deleted_by_type": counts,
+	})
+
 }
 
 // ---- skills ----
@@ -156,41 +158,44 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			"description":  strParam("skill 描述(必填，说明它做什么/何时用)"),
 			"instructions": strParam("Markdown 正文说明(可选)"),
 		}, "name", "description"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if res, blocked := s.platformToolGate(ctx, "create_skill"); blocked {
-				return res, nil
-			}
-			var a struct{ Name, Description, Instructions string }
-			_ = json.Unmarshal(in, &a)
-			if !validSkillName(a.Name) {
-				return actool.Errorf("skill 名不合法(小写字母开头，仅字母/数字/连字符，≤64)"), nil
-			}
-			if strings.TrimSpace(a.Description) == "" {
-				return actool.Errorf("description 必填"), nil
-			}
-			path := filepath.Join(s.skillDir, a.Name)
-			if _, err := os.Stat(path); err == nil {
-				return actool.Errorf("skill 已存在: " + a.Name), nil
-			}
-			if err := os.MkdirAll(path, 0o755); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			var b strings.Builder
-			b.WriteString("---\n")
-			fmt.Fprintf(&b, "name: %s\n", a.Name)
-			fmt.Fprintf(&b, "description: %s\n", a.Description)
-			b.WriteString("---\n")
-			if strings.TrimSpace(a.Instructions) != "" {
-				b.WriteString(a.Instructions)
-			} else {
-				fmt.Fprintf(&b, "## %s\n\n1. \n2. \n3. \n", a.Name)
-			}
-			if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte(b.String()), 0o644); err != nil {
-				_ = os.RemoveAll(path)
-				return actool.Errorf(err.Error()), nil
-			}
-			return actool.Text("skill created: " + a.Name), nil
-		})
+		s.platformToolRun("create_skill", s.execCreateSkill))
+}
+
+// execCreateSkill is the create_skill implementation. It runs only after the
+// platform-tool gate (opt-in + approval queue, see platform_approvals.go)
+// or on human approval, and re-validates its input every time.
+func (s *Server) execCreateSkill(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	var a struct{ Name, Description, Instructions string }
+	_ = json.Unmarshal(in, &a)
+	if !validSkillName(a.Name) {
+		return actool.Errorf("skill 名不合法(小写字母开头，仅字母/数字/连字符，≤64)"), nil
+	}
+	if strings.TrimSpace(a.Description) == "" {
+		return actool.Errorf("description 必填"), nil
+	}
+	path := filepath.Join(s.skillDir, a.Name)
+	if _, err := os.Stat(path); err == nil {
+		return actool.Errorf("skill 已存在: " + a.Name), nil
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	var b strings.Builder
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "name: %s\n", a.Name)
+	fmt.Fprintf(&b, "description: %s\n", a.Description)
+	b.WriteString("---\n")
+	if strings.TrimSpace(a.Instructions) != "" {
+		b.WriteString(a.Instructions)
+	} else {
+		fmt.Fprintf(&b, "## %s\n\n1. \n2. \n3. \n", a.Name)
+	}
+	if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte(b.String()), 0o644); err != nil {
+		_ = os.RemoveAll(path)
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text("skill created: " + a.Name), nil
+
 }
 
 func (s *Server) toolUpdateSkillFile() actool.CoreTool {
@@ -201,36 +206,39 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			"file":    strParam("相对路径(可选，默认 SKILL.md，如 scripts/run.py)"),
 			"content": strParam("文件完整内容"),
 		}, "name", "content"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if res, blocked := s.platformToolGate(ctx, "update_skill_file"); blocked {
-				return res, nil
-			}
-			var a struct{ Name, File, Content string }
-			_ = json.Unmarshal(in, &a)
-			if !validSkillName(a.Name) {
-				return actool.Errorf("skill 名不合法"), nil
-			}
-			skillPath := filepath.Join(s.skillDir, a.Name)
-			if _, err := os.Stat(skillPath); os.IsNotExist(err) {
-				return actool.Errorf("skill 不存在: " + a.Name), nil
-			}
-			rel := strings.TrimSpace(a.File)
-			if rel == "" {
-				rel = "SKILL.md"
-			}
-			clean, msg := skillRelPath(rel)
-			if msg != "" {
-				return actool.Errorf("非法路径: " + msg), nil
-			}
-			full := filepath.Join(skillPath, clean)
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			if err := os.WriteFile(full, []byte(a.Content), 0o644); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			return actool.Text("skill file written: " + a.Name + "/" + clean), nil
-		})
+		s.platformToolRun("update_skill_file", s.execUpdateSkillFile))
+}
+
+// execUpdateSkillFile is the update_skill_file implementation. It runs only after the
+// platform-tool gate (opt-in + approval queue, see platform_approvals.go)
+// or on human approval, and re-validates its input every time.
+func (s *Server) execUpdateSkillFile(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	var a struct{ Name, File, Content string }
+	_ = json.Unmarshal(in, &a)
+	if !validSkillName(a.Name) {
+		return actool.Errorf("skill 名不合法"), nil
+	}
+	skillPath := filepath.Join(s.skillDir, a.Name)
+	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
+		return actool.Errorf("skill 不存在: " + a.Name), nil
+	}
+	rel := strings.TrimSpace(a.File)
+	if rel == "" {
+		rel = "SKILL.md"
+	}
+	clean, msg := skillRelPath(rel)
+	if msg != "" {
+		return actool.Errorf("非法路径: " + msg), nil
+	}
+	full := filepath.Join(skillPath, clean)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if err := os.WriteFile(full, []byte(a.Content), 0o644); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text("skill file written: " + a.Name + "/" + clean), nil
+
 }
 
 // ---- custom tools ----
@@ -273,58 +281,64 @@ func toDBTool(a customToolToolInput) *db.Tool {
 func (s *Server) toolCreateCustomTool() actool.CoreTool {
 	return wrTool("create_custom_tool", "【重要】当安装一些平台没有的工具时，调用该工具将安装的工具放入平台中，让平台可以调用！创建一个自定义工具(shell/command/script/http)。shell=bash 环境声明，只需 key+description+agents，无需 exec/schema。",
 		customToolSchema("工具 key(小写字母开头，字母/数字/下划线)"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if res, blocked := s.platformToolGate(ctx, "create_custom_tool"); blocked {
-				return res, nil
-			}
-			var a customToolToolInput
-			_ = json.Unmarshal(in, &a)
-			a.Key = strings.TrimSpace(a.Key)
-			if !reToolKey.MatchString(a.Key) {
-				return actool.Errorf("key 需小写字母开头，仅含小写字母/数字/下划线"), nil
-			}
-			if a.Kind != "shell" && a.Kind != "command" && a.Kind != "script" && a.Kind != "http" {
-				return actool.Errorf("kind 需为 shell / command / script / http"), nil
-			}
-			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
-				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
-			}
-			a.Exec = mergeMaskedToolExec(nil, a.Exec)
-			if exist, _ := s.m.pg.GetTool(a.Key); exist != nil {
-				return actool.Errorf("该 key 已存在: " + a.Key), nil
-			}
-			if err := s.m.pg.CreateCustomTool(toDBTool(a)); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			return actool.Text("custom tool created: " + a.Key), nil
-		})
+		s.platformToolRun("create_custom_tool", s.execCreateCustomTool))
+}
+
+// execCreateCustomTool is the create_custom_tool implementation. It runs only after the
+// platform-tool gate (opt-in + approval queue, see platform_approvals.go)
+// or on human approval, and re-validates its input every time.
+func (s *Server) execCreateCustomTool(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	var a customToolToolInput
+	_ = json.Unmarshal(in, &a)
+	a.Key = strings.TrimSpace(a.Key)
+	if !reToolKey.MatchString(a.Key) {
+		return actool.Errorf("key 需小写字母开头，仅含小写字母/数字/下划线"), nil
+	}
+	if a.Kind != "shell" && a.Kind != "command" && a.Kind != "script" && a.Kind != "http" {
+		return actool.Errorf("kind 需为 shell / command / script / http"), nil
+	}
+	if a.Kind == "http" && !hasSchemaProps(a.Schema) {
+		return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
+	}
+	a.Exec = mergeMaskedToolExec(nil, a.Exec)
+	if exist, _ := s.m.pg.GetTool(a.Key); exist != nil {
+		return actool.Errorf("该 key 已存在: " + a.Key), nil
+	}
+	if err := s.m.pg.CreateCustomTool(toDBTool(a)); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text("custom tool created: " + a.Key), nil
+
 }
 
 func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 	return wrTool("update_custom_tool", "修改一个已有的自定义工具(按 key)。",
 		customToolSchema("要修改的自定义工具 key"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if res, blocked := s.platformToolGate(ctx, "update_custom_tool"); blocked {
-				return res, nil
-			}
-			var a customToolToolInput
-			_ = json.Unmarshal(in, &a)
-			existing, _ := s.m.pg.GetTool(a.Key)
-			if existing == nil || existing.System {
-				return actool.Errorf("只能修改自定义工具: " + a.Key), nil
-			}
-			if a.Kind != "shell" && a.Kind != "command" && a.Kind != "script" && a.Kind != "http" {
-				return actool.Errorf("kind 需为 shell / command / script / http"), nil
-			}
-			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
-				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
-			}
-			a.Exec = mergeMaskedToolExec(existing.Exec, a.Exec)
-			if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			return actool.Text("custom tool updated: " + a.Key), nil
-		})
+		s.platformToolRun("update_custom_tool", s.execUpdateCustomTool))
+}
+
+// execUpdateCustomTool is the update_custom_tool implementation. It runs only after the
+// platform-tool gate (opt-in + approval queue, see platform_approvals.go)
+// or on human approval, and re-validates its input every time.
+func (s *Server) execUpdateCustomTool(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	var a customToolToolInput
+	_ = json.Unmarshal(in, &a)
+	existing, _ := s.m.pg.GetTool(a.Key)
+	if existing == nil || existing.System {
+		return actool.Errorf("只能修改自定义工具: " + a.Key), nil
+	}
+	if a.Kind != "shell" && a.Kind != "command" && a.Kind != "script" && a.Kind != "http" {
+		return actool.Errorf("kind 需为 shell / command / script / http"), nil
+	}
+	if a.Kind == "http" && !hasSchemaProps(a.Schema) {
+		return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
+	}
+	a.Exec = mergeMaskedToolExec(existing.Exec, a.Exec)
+	if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text("custom tool updated: " + a.Key), nil
+
 }
 
 // ---- MCP ----
@@ -376,59 +390,65 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 func (s *Server) toolCreateMCP() actool.CoreTool {
 	return wrTool("create_mcp", "创建一个 MCP 服务器(stdio/http/sse)。创建后其工具需按 agent 可见性授权。",
 		mcpSchema(false),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if res, blocked := s.platformToolGate(ctx, "create_mcp"); blocked {
-				return res, nil
-			}
-			var a mcpToolInput
-			_ = json.Unmarshal(in, &a)
-			a.ID = 0
-			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
-				return actool.Errorf("name / transport 必填"), nil
-			}
-			if a.Transport == "http" || a.Transport == "sse" {
-				if err := mcphttp.ValidateDestination(a.URL); err != nil {
-					return actool.Errorf("MCP URL 不被允许"), nil
-				}
-			}
-			id, err := s.m.pg.SaveMCP(a.toDB())
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name)), nil
-		})
+		s.platformToolRun("create_mcp", s.execCreateMCP))
+}
+
+// execCreateMCP is the create_mcp implementation. It runs only after the
+// platform-tool gate (opt-in + approval queue, see platform_approvals.go)
+// or on human approval, and re-validates its input every time.
+func (s *Server) execCreateMCP(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	var a mcpToolInput
+	_ = json.Unmarshal(in, &a)
+	a.ID = 0
+	if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
+		return actool.Errorf("name / transport 必填"), nil
+	}
+	if a.Transport == "http" || a.Transport == "sse" {
+		if err := mcphttp.ValidateDestination(a.URL); err != nil {
+			return actool.Errorf("MCP URL 不被允许"), nil
+		}
+	}
+	id, err := s.m.pg.SaveMCP(a.toDB())
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name)), nil
+
 }
 
 func (s *Server) toolUpdateMCP() actool.CoreTool {
 	return wrTool("update_mcp", "修改一个已有的 MCP 服务器(按 id)。",
 		mcpSchema(true),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if res, blocked := s.platformToolGate(ctx, "update_mcp"); blocked {
-				return res, nil
+		s.platformToolRun("update_mcp", s.execUpdateMCP))
+}
+
+// execUpdateMCP is the update_mcp implementation. It runs only after the
+// platform-tool gate (opt-in + approval queue, see platform_approvals.go)
+// or on human approval, and re-validates its input every time.
+func (s *Server) execUpdateMCP(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	var a mcpToolInput
+	_ = json.Unmarshal(in, &a)
+	if a.ID == 0 {
+		return actool.Errorf("id 必填"), nil
+	}
+	if a.Transport == "http" || a.Transport == "sse" {
+		if err := mcphttp.ValidateDestination(a.URL); err != nil {
+			return actool.Errorf("MCP URL 不被允许"), nil
+		}
+	}
+	if all, err := s.m.pg.ListMCP(); err == nil {
+		for _, existing := range all {
+			if existing.ID == a.ID {
+				a.Env = mergeMaskedMCPEnv(existing.Env, a.Env)
+				a.Args = mergeMaskedMCPArgs(existing.Args, a.Args)
+				a.URL = mergeMaskedURL(existing.URL, a.URL)
+				break
 			}
-			var a mcpToolInput
-			_ = json.Unmarshal(in, &a)
-			if a.ID == 0 {
-				return actool.Errorf("id 必填"), nil
-			}
-			if a.Transport == "http" || a.Transport == "sse" {
-				if err := mcphttp.ValidateDestination(a.URL); err != nil {
-					return actool.Errorf("MCP URL 不被允许"), nil
-				}
-			}
-			if all, err := s.m.pg.ListMCP(); err == nil {
-				for _, existing := range all {
-					if existing.ID == a.ID {
-						a.Env = mergeMaskedMCPEnv(existing.Env, a.Env)
-						a.Args = mergeMaskedMCPArgs(existing.Args, a.Args)
-						a.URL = mergeMaskedURL(existing.URL, a.URL)
-						break
-					}
-				}
-			}
-			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
-		})
+		}
+	}
+	if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
+
 }

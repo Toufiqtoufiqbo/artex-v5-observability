@@ -33,9 +33,16 @@ type Capture struct {
 }
 
 type attempt struct {
-	status int
-	body   strings.Builder
+	status    int
+	body      strings.Builder
+	truncated bool
 }
+
+// maxCaptureBodyBytes caps one recorded response body. Recording is a
+// debugging aid; an endless/error-flood body must not grow memory without
+// bound (the tee also sits in front of 200 SSE streams). Past the cap the
+// stream keeps flowing to the caller, only the mirror stops.
+const maxCaptureBodyBytes = 4 << 20
 
 // NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
 func NewCapture(ctx context.Context) (context.Context, *Capture) {
@@ -153,7 +160,17 @@ func (t *teeBody) Read(p []byte) (int, error) {
 	n, err := t.rc.Read(p)
 	if n > 0 {
 		t.c.mu.Lock()
-		t.a.body.Write(p[:n])
+		if room := maxCaptureBodyBytes - t.a.body.Len(); room > 0 {
+			if n <= room {
+				t.a.body.Write(p[:n])
+			} else {
+				t.a.body.Write(p[:room])
+			}
+		}
+		if t.a.body.Len() >= maxCaptureBodyBytes && !t.a.truncated {
+			t.a.truncated = true
+			t.a.body.WriteString("\n[artex: capture truncated]")
+		}
 		t.c.mu.Unlock()
 	}
 	return n, err

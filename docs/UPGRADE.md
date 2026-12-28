@@ -312,6 +312,14 @@ multi-user install.
   is set in the server environment (default off, so a prompt-injected agent
   cannot persist host configuration). Calls are audit-logged when enabled.
   Use the admin UI/API instead, or opt in deliberately.
+- **Platform tools now queue for human approval** (schema version 2 adds
+  `platform_tool_approvals`). With `ARTEX_ALLOW_PLATFORM_TOOLS=1` a call no
+  longer executes inline: it waits (24h default,
+  `ARTEX_PLATFORM_APPROVAL_TTL_HOURS`) for an admin decision at
+  `/api/platform-approvals`, then executes the original parameters after
+  re-validation. Trusted single-user setups can restore immediate execution
+  with `ARTEX_PLATFORM_TOOLS_AUTO_APPROVE=1`. Downgrading across schema 2
+  is refused like any schema bump — restore a pre-upgrade backup instead.
 - HTTP custom tools are scope-checked against the task scope, credentials are
   stripped on cross-host redirects, and proxy dials go through the guarded
   dialer. A custom tool that called hosts outside the task scope will now be

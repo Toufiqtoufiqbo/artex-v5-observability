@@ -51,6 +51,7 @@ import type {
   InterceptApprovalRow,
   InterceptDetail,
   InterceptPending,
+  PlatformApproval,
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
@@ -1228,6 +1229,12 @@ export const api = {
     post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
 
   // ---- intercept pending (ask) ----
+  // ---- platform-tool approval queue ----
+  platformApprovals: (status = "pending") =>
+    get<{ approvals: PlatformApproval[] }>(`/platform-approvals?status=${status}`).then((r) => arr(r.approvals)),
+  platformApprovalDecide: (id: number, approve: boolean) =>
+    post<PlatformApproval>(`/platform-approvals/${id}/decide`, { approve }),
+
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>

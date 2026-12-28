@@ -169,6 +169,22 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	}
 	hc := newHTTPClient(insecure, 0) // the SSE stream is intentionally long-lived.
 	streamCtx, cancel := context.WithCancel(context.Background())
+	// Bound only the handshake (connect + endpoint announcement) by the
+	// caller's context, capped at 30s: a server that accepts TCP but never
+	// announces an endpoint must not hang discovery forever. The timer is
+	// stopped once the endpoint arrives, so the stream itself outlives the
+	// connect context as before.
+	handshake := 30 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if d := time.Until(dl); d < handshake {
+			handshake = d
+		}
+	}
+	if handshake <= 0 {
+		cancel()
+		return nil, fmt.Errorf("mcp sse handshake: %w", ctx.Err())
+	}
+	handshakeTimer := time.AfterFunc(handshake, cancel)
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
 		cancel()
@@ -180,19 +196,28 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
+		handshakeTimer.Stop()
 		cancel()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("mcp sse handshake: %w", ctx.Err())
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
+		handshakeTimer.Stop()
 		cancel()
 		return nil, fmt.Errorf("mcp sse http %d: %s", resp.StatusCode, readSnippet(resp.Body))
 	}
 	reader := bufio.NewReader(resp.Body)
 	endpoint, err := readSSEEndpoint(reader, sseURL)
+	handshakeTimer.Stop()
 	if err != nil {
 		resp.Body.Close()
 		cancel()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("mcp sse handshake: %w", ctx.Err())
+		}
 		return nil, err
 	}
 	c := &Client{
@@ -217,9 +242,37 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	return c, nil
 }
 
+// SSE line caps: the endpoint announcement is a URL (64 KiB is generous);
+// message events match parseSSE's 8 MiB scanner cap. Without a cap a
+// newline-free stream grows memory for the life of the connection.
+const (
+	sseEndpointLineMax = 64 << 10
+	sseMessageLineMax  = 8 << 20
+)
+
+// readCappedLine reads one '\n'-terminated line, failing once it exceeds
+// max bytes instead of buffering without bound.
+func readCappedLine(r *bufio.Reader, max int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if len(buf) > max {
+			return "", fmt.Errorf("mcp sse line too long (>%d bytes)", max)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return string(buf), err
+		}
+		return string(buf), nil
+	}
+}
+
 func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readCappedLine(r, sseEndpointLineMax)
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint: %w", err)
 		}
@@ -254,7 +307,7 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readCappedLine(r, sseMessageLineMax)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				select {
