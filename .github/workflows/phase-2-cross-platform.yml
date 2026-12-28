@@ -95,7 +95,7 @@ jobs:
           exit 0
       - name: Preserve log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phase2-log-${{ matrix.package }}-linux-${{ github.run_id }}-${{ github.run_attempt }}
           path: race-${{ matrix.package }}.log
@@ -195,7 +195,7 @@ jobs:
           exit 0
       - name: Preserve log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phase2-log-${{ matrix.package }}-windows-${{ github.run_id }}-${{ github.run_attempt }}
           path: race-${{ matrix.package }}.log
@@ -281,7 +281,7 @@ jobs:
           exit 0
       - name: Preserve log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phase2-race-log-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: race-${{ matrix.package }}.log
