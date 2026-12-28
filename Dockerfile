@@ -11,7 +11,7 @@
 #   cp -r web/out server/webui/dist
 #   CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/artex ./cmd/artex
 #   docker build -t artex:local .
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim plus a standard recon kit (adjust as needed).
 # Node 22 matches the version used by the release workflow. The Playwright
