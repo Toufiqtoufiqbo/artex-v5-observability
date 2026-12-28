@@ -1,6 +1,6 @@
 package benchmark
 
-// oracles_selftest_all_test.go — offline coverage for all 15 Probe oracles.
+// oracles_selftest_all_test.go — offline coverage for all 16 Probe oracles.
 //
 // The original oracles_test.go proves three oracles end to end. This file
 // extends the same idea to the complete oracle enum: for every oracle in
@@ -24,7 +24,7 @@ package benchmark
 // The suite runs through the same path the `artex benchmark oracles` command
 // uses (runOracleSuite → agent.RunOracle → runProbe) and then asserts the
 // per-oracle confusion matrix: cases >= 2, TP >= 1, TN >= 1, FP == 0, FN == 0,
-// precision == 1, recall == 1 for every one of the 15 oracles.
+// precision == 1, recall == 1 for every one of the 16 oracles.
 
 import (
 	"bufio"
@@ -393,6 +393,32 @@ func jndiSafe(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, "ok")
 }
 
+// --- ldap_injection: the fixture interpolates the value into an LDAP filter ---
+
+// ldapVulnerable naively interpolates the parameter into (uid=<q>) and evaluates
+// it against the single known entry uid=admin: a filter break that leaves a
+// catch-all matches (rows:2), a break that matches nothing yields rows:0, and a
+// plain literal value is the baseline rows:1. This is the injectable twin.
+func ldapVulnerable(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case !strings.ContainsAny(q, "*()"):
+		io.WriteString(w, `{"rows":1}`) // literal value, no filter metacharacters
+	case strings.Contains(q, "uid=*") || strings.HasSuffix(q, "*"):
+		io.WriteString(w, `{"rows":2}`) // a break that broadens the match to a catch-all
+	default:
+		io.WriteString(w, `{"rows":0}`) // a break that matches nothing
+	}
+}
+
+// ldapSafe escapes the LDAP metacharacters, so the value is always a literal
+// username and never alters the filter query (no divergence for any payload).
+func ldapSafe(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	io.WriteString(w, `{"rows":1}`)
+}
+
 // allOracleSelftestCases returns two fixtures for every oracle kind: one whose
 // ground truth is vulnerable and one whose ground truth is safe.
 func allOracleSelftestCases(t *testing.T) []allOracleCase {
@@ -519,16 +545,24 @@ func allOracleSelftestCases(t *testing.T) []allOracleCase {
 		{name: "jndi-safe", oracle: "jndi_canary", expect: oracleExpectSafe,
 			path: "/lookup", param: "q", method: "GET", handler: http.HandlerFunc(jndiSafe),
 			note: "expression treated as literal text"},
+
+		// --- ldap_injection ---
+		{name: "ldap-vuln", oracle: "ldap_injection", expect: oracleExpectVulnerable,
+			path: "/search", param: "q", method: "GET", handler: http.HandlerFunc(ldapVulnerable),
+			note: "filter break broadens vs narrows the match"},
+		{name: "ldap-safe", oracle: "ldap_injection", expect: oracleExpectSafe,
+			path: "/search", param: "q", method: "GET", handler: http.HandlerFunc(ldapSafe),
+			note: "metacharacters escaped; value is a literal"},
 	}
 }
 
 // TestOracleBenchmarkSelfTestAllOracles drives every oracle through the real
 // harness path with one vulnerable and one safe fixture, then asserts the full
-// 15/15 confusion matrix.
+// 16/16 confusion matrix.
 func TestOracleBenchmarkSelfTestAllOracles(t *testing.T) {
 	fixtures := allOracleSelftestCases(t)
 
-	suite := &OracleSuite{Name: "offline-selftest-15"}
+	suite := &OracleSuite{Name: "offline-selftest-16"}
 	for _, c := range fixtures {
 		base := c.url
 		if base == "" {
@@ -568,8 +602,8 @@ func TestOracleBenchmarkSelfTestAllOracles(t *testing.T) {
 
 	// --- every oracle measured, with both labels ---
 	kinds := agent.OracleKinds()
-	if len(kinds) != 15 {
-		t.Fatalf("oracle enum has %d kinds, want 15", len(kinds))
+	if len(kinds) != 16 {
+		t.Fatalf("oracle enum has %d kinds, want 16", len(kinds))
 	}
 	if report.Cases != 2*len(kinds) || report.Measured != 2*len(kinds) || report.Unknown != 0 || report.Errors != 0 {
 		t.Fatalf("case counts: cases=%d measured=%d unknown=%d errors=%d; want %d/%d/0/0",

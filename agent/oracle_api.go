@@ -35,7 +35,7 @@ var oracleKinds = []string{
 	"sqli_boolean", "sqli_time", "xss_reflect", "xss_stored", "ssti_eval",
 	"path_traversal", "open_redirect", "cors_origin", "header_injection",
 	"command_injection", "graphql_introspection", "nosqli_boolean",
-	"xxe_canary", "ssrf_canary", "jndi_canary",
+	"xxe_canary", "ssrf_canary", "jndi_canary", "ldap_injection",
 }
 
 // OracleKinds returns the supported oracle kinds. The slice is a copy; callers

@@ -122,7 +122,8 @@ func newProbeTool() actool.CoreTool {
 				"nosqli_boolean: NoSQL operator injection truth table; inject {\"$ne\":\"\"}/{\"$gt\":\"\"}/{\"$exists\":true}/{\"$regex\":\".*\"} vs false twins as the parameter value on a JSON body; confirm only a reproducible true-vs-false divergence not matching baseline; non-destructive. " +
 				"xxe_canary: XML external entity; a local in-scope canary listener is injected as a SYSTEM entity and confirms if the target fetches it; no external exfiltration, no writes; safe XML parsers do not confirm. " +
 				"ssrf_canary: server-side request forgery; a local in-scope canary URL is injected into the parameter and confirms if the target makes a server-side request to it; no external exfiltration, no writes. " +
-				"jndi_canary: JNDI injection (Log4Shell-style); a local in-scope canary is injected as a `${jndi:ldap://...}` expression and confirms if the target resolves it and contacts the canary server-side; no external exfiltration, no writes; a target that treats the expression as literal text does not confirm.",
+				"jndi_canary: JNDI injection (Log4Shell-style); a local in-scope canary is injected as a `${jndi:ldap://...}` expression and confirms if the target resolves it and contacts the canary server-side; no external exfiltration, no writes; a target that treats the expression as literal text does not confirm. " +
+				"ldap_injection: LDAP filter injection; a baseline plus true/false filter-break pairs (a break that broadens the match vs one that matches nothing) are sent as the parameter and only a reproducible true-vs-false divergence that also differs from baseline confirms; non-destructive, no writes; an endpoint that escapes the metacharacters does not confirm.",
 		},
 		"url":         str("Absolute target URL (without the parameter under test is fine)."),
 		"read_url":    str("xss_stored only: endpoint that renders the stored value. Defaults to url with the injected parameter removed."),
@@ -201,6 +202,8 @@ func runProbe(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		return oracleSSRFCanary(ctx, t)
 	case "jndi_canary":
 		return oracleJNDICanary(ctx, t)
+	case "ldap_injection":
+		return oracleLDAPInjection(ctx, t)
 	case "nosqli_boolean":
 		return oracleNoSQLiBoolean(ctx, t)
 	case "graphql_introspection":
@@ -1008,6 +1011,97 @@ func oracleJNDICanary(ctx context.Context, t probeTarget) (actool.Result, error)
 		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — canary not reached; no JNDI expression resolution observed.\n")
 		return actool.Text(b.String()), nil
 	}
+}
+
+// oracleLDAPInjection verifies LDAP FILTER INJECTION with a non-destructive
+// differential truth table. A parameter interpolated into an LDAP filter such as
+// (uid=<input>) lets filter metacharacters alter the query: a break that leaves a
+// catch-all (e.g. `*)(uid=*`) broadens the match, a parallel break carrying a
+// non-matching value (e.g. `*)(uid=artexzz`) narrows it to nothing. The oracle
+// sends a baseline plus true/false break pairs and confirms only a reproducible
+// true-vs-false divergence that also differs from baseline — the same
+// false-positive discipline as sqli_boolean. An endpoint that escapes the
+// metacharacters collapses both payloads to the literal baseline and does not
+// confirm. No writes, no destructive filter, scope enforced as usual.
+func oracleLDAPInjection(ctx context.Context, t probeTarget) (actool.Result, error) {
+	base := observeRepeat(ctx, t, "artex-baseline", probeSQLiRepeats)
+	baseSet := normSet(base)
+	baseObs := last(base)
+
+	type payloadPair struct{ tru, fal string }
+	// Each true payload broadens the match if the input is interpolated into the
+	// filter; the paired false payload uses the same break with a non-matching
+	// value, so the only difference between them is the injected logic.
+	pairs := []payloadPair{
+		{")(|(uid=*)", ")(|(uid=artexzz)"},
+		{"*)(uid=*)", "*)(uid=artexzz)"},
+		{"*))(|(uid=*)", "*))(|(uid=artexzz)"},
+	}
+
+	confirmed := false
+	trObs, faObs := observation{}, observation{}
+	truShown, falShown := pairs[0].tru, pairs[0].fal
+	nTrue, nFalse := 0, 0
+	nondeterministic := ""
+	for i, p := range pairs {
+		tr := observeRepeat(ctx, t, p.tru, probeSQLiRepeats)
+		fa := observeRepeat(ctx, t, p.fal, probeSQLiRepeats)
+		trueSet := normSet(tr)
+		falseSet := normSet(fa)
+		if i == 0 {
+			trObs, faObs = last(tr), last(fa)
+			nTrue, nFalse = len(trueSet), len(falseSet)
+		}
+		hit := false
+		for tb := range trueSet {
+			if _, inFalse := falseSet[tb]; !inFalse {
+				if _, inBase := baseSet[tb]; !inBase {
+					hit = true
+				}
+			}
+		}
+		// A differential is only meaningful on reproducible responses (a target
+		// that varies per request — nonce/token/timestamp — would trivially "differ").
+		if hit && len(trueSet) == 1 && len(falseSet) == 1 && len(baseSet) == 1 {
+			confirmed = true
+			trObs, faObs = last(tr), last(fa)
+			truShown, falShown = p.tru, p.fal
+			nTrue, nFalse = len(trueSet), len(falseSet)
+			break
+		}
+		if nondeterministic == "" {
+			switch {
+			case len(trueSet) > 1:
+				nondeterministic = fmt.Sprintf("true responses are not reproducible (%d distinct bodies in %d runs)", len(trueSet), probeSQLiRepeats)
+			case len(falseSet) > 1:
+				nondeterministic = fmt.Sprintf("false responses are not reproducible (%d distinct bodies in %d runs)", len(falseSet), probeSQLiRepeats)
+			}
+		}
+	}
+	if len(baseSet) > 1 && nondeterministic == "" {
+		nondeterministic = fmt.Sprintf("baseline responses are not reproducible (%d distinct bodies in %d runs)", len(baseSet), probeSQLiRepeats)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "oracle=ldap_injection param=%s repeats=%d\n", t.Param, probeSQLiRepeats)
+	fmt.Fprintf(&b, "baseline(artex-baseline): status=%d len=%d fp=%s\n", baseObs.Status, baseObs.Len, baseObs.FP)
+	fmt.Fprintf(&b, "true(%s):  status=%d len=%d fp=%s\n", truShown, trObs.Status, trObs.Len, trObs.FP)
+	fmt.Fprintf(&b, "false(%s): status=%d len=%d fp=%s\n", falShown, faObs.Status, faObs.Len, faObs.FP)
+	fmt.Fprintf(&b, "distinct_responses: baseline=%d true=%d false=%d\n", len(baseSet), nTrue, nFalse)
+	if trObs.Status == 0 {
+		fmt.Fprintf(&b, "note: true-payload request failed: %s\n", trObs.Snippet)
+	}
+	if !confirmed && nondeterministic != "" {
+		fmt.Fprintf(&b, "note: %s; a differential over varying responses proves nothing, so this is not reported as injection.\n", nondeterministic)
+	}
+	if confirmed {
+		fmt.Fprintf(&b, "VERDICT: CONFIRMED — an LDAP filter break changed the query result (a true response differs from every false and baseline response).\n")
+		fmt.Fprintf(&b, "evidence: %s param=%s baseline=%d bytes / true=%d bytes / false=%d bytes, distinct true=%d distinct false=%d\n",
+			t.Method, t.Param, baseObs.Len, trObs.Len, faObs.Len, nTrue, nFalse)
+	} else {
+		fmt.Fprintf(&b, "VERDICT: NOT CONFIRMED — no true response separated from false/baseline; the metacharacters are likely escaped.\n")
+	}
+	return actool.Text(b.String()), nil
 }
 
 func oracleXSSStored(ctx context.Context, t probeTarget) (actool.Result, error) {
