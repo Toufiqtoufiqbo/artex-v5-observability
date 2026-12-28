@@ -533,6 +533,15 @@ func (s *Server) runHTTPToolWith(ctx context.Context, execRaw json.RawMessage, p
 		if err := checkCustomToolHTTPRuntimeTarget(ctx, rawURL); err != nil {
 			return actool.Errorf("请求目标未被允许"), nil
 		}
+		// Scope: an LLM-parameterised URL must not carry the tool's stored
+		// headers to a destination the task never authorized. Inside a task
+		// the per-task fail-closed scope decides, exactly like agent HTTP.
+		// Outside a task (chat agent) the operator-pinned template host is
+		// the authorization: a placeholder in the host position, or a
+		// rendered host different from the template's, is refused.
+		if err := checkCustomToolScope(ctx, spec.URL, rawURL); err != nil {
+			return actool.Errorf("请求目标未被允许"), nil
+		}
 	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
@@ -552,11 +561,29 @@ func (s *Server) runHTTPToolWith(ctx context.Context, execRaw json.RawMessage, p
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
 	if opts.blockInternal {
+		specHeaders := make([]string, 0, len(spec.Headers))
+		for k := range spec.Headers {
+			specHeaders = append(specHeaders, k)
+		}
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("stopped after 10 redirects")
 			}
-			return checkCustomToolHTTPRuntimeTarget(req.Context(), req.URL.String())
+			if err := checkCustomToolHTTPRuntimeTarget(req.Context(), req.URL.String()); err != nil {
+				return err
+			}
+			// Inside a task every redirect hop must stay in scope, like
+			// agent HTTP. Outside a task a cross-host hop is allowed only
+			// after the stored spec headers are stripped below.
+			if taskID := agent.RunInfoFrom(ctx).TaskID; taskID > 0 {
+				if err := agent.CheckScopeForTask(taskID, req.URL.String()); err != nil {
+					return err
+				}
+			}
+			if len(via) > 0 {
+				stripCrossHostHeaders(req, via[len(via)-1], specHeaders)
+			}
+			return nil
 		}
 	}
 	if tr := s.httpProxyTransport(ctx, spec); tr != nil {
@@ -584,6 +611,82 @@ func (s *Server) runHTTPToolWith(ctx context.Context, execRaw json.RawMessage, p
 	out := map[string]any{"status": resp.StatusCode, "body": body}
 	b, _ := json.Marshal(out)
 	return actool.Text(actool.Capture(tc, string(b))), nil
+}
+
+// checkCustomToolScope authorizes the rendered destination of an agent-facing
+// HTTP custom tool. See the call site for the task vs pinned-host split.
+func checkCustomToolScope(ctx context.Context, templateURL, rawURL string) error {
+	if taskID := agent.RunInfoFrom(ctx).TaskID; taskID > 0 {
+		return agent.CheckScopeForTask(taskID, rawURL)
+	}
+	pinned, ok := templatePinnedHost(templateURL)
+	if !ok {
+		return errCustomToolTargetBlocked
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || normalizeHostPort(u.Scheme, u.Host) != pinned {
+		return errCustomToolTargetBlocked
+	}
+	return nil
+}
+
+// templatePinnedHost extracts the literal host:port an operator pinned in a
+// tool URL template. ok=false when the host position contains a {placeholder}
+// (LLM-controlled destination), userinfo, or no parseable authority.
+func templatePinnedHost(templateURL string) (string, bool) {
+	rest := strings.TrimSpace(templateURL)
+	scheme := ""
+	if i := strings.Index(rest, "://"); i >= 0 {
+		scheme = strings.ToLower(rest[:i])
+		rest = rest[i+3:]
+	} else {
+		return "", false
+	}
+	authority := rest
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority = authority[:i]
+	}
+	if authority == "" || strings.ContainsAny(authority, "{}@") {
+		return "", false
+	}
+	return normalizeHostPort(scheme, authority), true
+}
+
+// normalizeHostPort lowercases host:port and drops the scheme's default port
+// so template and rendered forms compare equal.
+func normalizeHostPort(scheme, hostPort string) string {
+	hp := strings.ToLower(strings.TrimSpace(hostPort))
+	switch strings.ToLower(scheme) {
+	case "https":
+		hp = strings.TrimSuffix(hp, ":443")
+	case "http":
+		hp = strings.TrimSuffix(hp, ":80")
+	}
+	return hp
+}
+
+// stripCrossHostHeaders removes stored-credential headers before a redirect
+// leaves the origin they were configured for (cross-host, or https→http
+// downgrade). Every spec-defined header is dropped except a small safe set:
+// spec headers are operator-stored values that routinely carry API keys, and
+// Go's client would otherwise copy them to the new host verbatim.
+func stripCrossHostHeaders(req, prev *http.Request, specHeaders []string) {
+	sameHost := strings.EqualFold(prev.URL.Hostname(), req.URL.Hostname())
+	downgrade := strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")
+	if sameHost && !downgrade {
+		return
+	}
+	for _, name := range specHeaders {
+		switch http.CanonicalHeaderKey(name) {
+		case "Accept", "Content-Type", "User-Agent":
+			if sameHost {
+				continue
+			}
+		}
+		req.Header.Del(name)
+	}
+	req.Header.Del("Authorization")
+	req.Header.Del("Cookie")
 }
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
@@ -619,7 +722,27 @@ func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec) *http.Tr
 	if err != nil {
 		return nil
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr := &http.Transport{
+		Proxy: http.ProxyURL(pu),
+		// Guarded dial for the proxy connection itself: resolve once, pin
+		// the address, and refuse metadata/link-local answers, so a proxy
+		// hostname cannot rebind between configuration and connect. The
+		// proxy endpoint is operator-configured, so loopback/LAN proxies
+		// (including the recording proxy) stay allowed; the logical
+		// destination was already scope- and internal-checked before this.
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			ip, err := resolveProxyDialIP(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			d := &net.Dialer{Timeout: 10 * time.Second}
+			return d.DialContext(ctx, network, net.JoinHostPort(ip, port))
+		},
+	}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
@@ -631,6 +754,56 @@ func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec) *http.Tr
 	return tr
 }
 
+// resolveProxyDialIP resolves an operator-configured proxy host to one pinned
+// address, refusing the whole answer set if any address is metadata,
+// link-local, unspecified or multicast (a mixed answer is a rebinding
+// signal). Loopback/private answers are allowed: the proxy endpoint itself
+// is operator configuration, unlike the LLM-influenced destination.
+func resolveProxyDialIP(ctx context.Context, host string) (string, error) {
+	forbidden := func(ip netip.Addr) bool {
+		a := ip.Unmap()
+		if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() ||
+			a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() {
+			return true
+		}
+		for _, p := range forbiddenPolicyPrefixes {
+			if p.Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if forbidden(ip) {
+			return "", errCustomToolTargetBlocked
+		}
+		return ip.Unmap().String(), nil
+	}
+	if policyHostForbidden(host) && !strings.EqualFold(host, "localhost") {
+		return "", errCustomToolTargetBlocked
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(rctx, host)
+	if err != nil {
+		return "", err
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("no addresses for proxy host")
+	}
+	chosen := ""
+	for _, a := range addrs {
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok || forbidden(ip) {
+			return "", errCustomToolTargetBlocked
+		}
+		if chosen == "" {
+			chosen = ip.Unmap().String()
+		}
+	}
+	return chosen, nil
+}
+
 // ---------- helpers ----------
 
 func identity(s string) string { return s }
@@ -640,8 +813,8 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''
 
 // shellQuoteForPlatform quotes a value for the shell this process will spawn
 // (norma uses PowerShell on Windows, bash elsewhere). Inventory:
-//   - POSIX: close, escaped quote, reopen → '\''
-//   - PowerShell: single quotes are escaped by doubling them → ''
+//   - POSIX: close, escaped quote, reopen → '\”
+//   - PowerShell: single quotes are escaped by doubling them → ”
 //
 // Using the POSIX form on PowerShell is an injection: `x'; whoami; '` escapes.
 func shellQuoteForPlatform(s string) string {

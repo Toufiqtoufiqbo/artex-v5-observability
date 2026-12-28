@@ -210,8 +210,10 @@ func authUserFrom(r *http.Request) (authUser, bool) {
 // roleAllows enforces the role policy on a non-exempt API path:
 //   - viewer   is read-only: only GET/HEAD.
 //   - operator may do everything except user management, the audit trail,
-//     traffic deletion, and MCP server management (host configuration:
-//     a stdio MCP row is a local command, a remote one holds credentials).
+//     the global backend log, traffic deletion, MCP server management (host
+//     configuration: a stdio MCP row is a local command, a remote one holds
+//     credentials), company/scope management (scope is the authorization
+//     input for future tasks) and global asset deletion.
 //   - admin    may do everything.
 //
 // An unknown role is denied outright.
@@ -220,9 +222,9 @@ func roleAllows(role, method, path string) bool {
 	case db.RoleAdmin:
 		return true
 	case db.RoleOperator:
-		return !isAdminOnlyPath(path) && !isTrafficDelete(method, path) && !isMCPManagement(method, path)
+		return !isAdminOnlyPath(path) && !isTrafficDelete(method, path) && !isMCPManagement(method, path) && !isCompanyManagement(method, path) && !isAssetDelete(method, path)
 	case db.RoleViewer:
-		if isAdminOnlyPath(path) || isTrafficDelete(method, path) || isMCPManagement(method, path) {
+		if isAdminOnlyPath(path) || isTrafficDelete(method, path) || isMCPManagement(method, path) || isCompanyManagement(method, path) || isAssetDelete(method, path) {
 			return false
 		}
 		return method == http.MethodGet || method == http.MethodHead
@@ -263,18 +265,52 @@ func isMCPManagement(method, path string) bool {
 }
 
 // isAdminOnlyPath reports whether path belongs to an admin-only surface:
-// user management (/api/users ...) and the audit trail (/api/audit-log ...).
+// user management (/api/users ...), the audit trail (/api/audit-log ...) and
+// the global backend log (/api/logs ...). Log lines carry no owner — they mix
+// every account's task activity and host diagnostics — so, like the audit
+// trail, they are admin-only rather than owner-scoped. The legacy
+// single-user token and the first account are admin, so single-user mode
+// keeps its logs.
 func isAdminOnlyPath(path string) bool {
 	return path == "/api/users" || strings.HasPrefix(path, "/api/users/") ||
-		path == "/api/audit-log" || strings.HasPrefix(path, "/api/audit-log/")
+		path == "/api/audit-log" || strings.HasPrefix(path, "/api/audit-log/") ||
+		path == "/api/logs" || strings.HasPrefix(path, "/api/logs/")
+}
+
+// isCompanyManagement reports whether the request creates/deletes a company,
+// edits its scope, or recomputes attribution. Company scope is the
+// authorization input future tasks derive their target scope from, so
+// widening it is admin-only; reads stay open (the asset inventory is a
+// shared surface, with auth secrets masked — see maskedAssetView).
+func isCompanyManagement(method, path string) bool {
+	switch {
+	case method == http.MethodPost && path == "/api/companies":
+		return true
+	case method == http.MethodPost && path == "/api/companies/reattribute":
+		return true
+	case method == http.MethodDelete && strings.HasPrefix(path, "/api/companies/"):
+		return true
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/companies/") && strings.HasSuffix(path, "/scope"):
+		return true
+	}
+	return false
+}
+
+// isAssetDelete reports whether the request hard-deletes global assets.
+// Assets are shared across tasks/accounts, so deletion is admin-only like
+// traffic deletion; operators register assets against their own tasks.
+func isAssetDelete(method, path string) bool {
+	return method == http.MethodDelete && path == "/api/assets"
 }
 
 // extractToken reads the JWT from Authorization: Bearer (API clients), from the
-// HttpOnly session cookie, or from ?token= on safe methods. EventSource cannot
-// set a header, so SSE (a GET) may use the query form; no state-changing request
-// may authenticate from ambient cookie/URL credentials unless the browser
-// proves it is same-origin (VIII.6.3 F-E2/N1 hardening, extended for the
-// HttpOnly cookie login).
+// HttpOnly session cookie, or from ?token= on the SSE stream paths only.
+// EventSource cannot set a header, so those GET streams may use the query
+// form; every other path must use the header or cookie, so a 7-day token
+// never rides in ordinary URLs (logs, history, referers). No state-changing
+// request may authenticate from ambient cookie/URL credentials unless the
+// browser proves it is same-origin (VIII.6.3 F-E2/N1 hardening, extended for
+// the HttpOnly cookie login).
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
@@ -283,10 +319,25 @@ func extractToken(r *http.Request) string {
 	if c, err := r.Cookie(authCookieName); err == nil && c.Value != "" && (safe || cookieUseAllowed(r)) {
 		return c.Value
 	}
-	if safe {
+	if safe && isSSEStreamPath(r.URL.Path) {
 		return r.URL.Query().Get("token")
 	}
 	return ""
+}
+
+// isSSEStreamPath reports whether path is one of the Server-Sent Events
+// streams whose EventSource client may authenticate with ?token=.
+func isSSEStreamPath(path string) bool {
+	switch path {
+	case "/api/logs/stream", "/api/update/stream", "/api/exploration/activity/stream":
+		return true
+	}
+	// /api/side-questions/{id}/events
+	if strings.HasPrefix(path, "/api/side-questions/") && strings.HasSuffix(path, "/events") {
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/side-questions/"), "/events")
+		return id != "" && !strings.Contains(id, "/")
+	}
+	return false
 }
 
 // authCookieName is the HttpOnly session cookie; authMarkerCookie is its

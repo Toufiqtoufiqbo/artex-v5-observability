@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -712,23 +713,22 @@ func (m *Manager) syncBrowserMCPProxy() {
 		return // user removed/renamed it — leave it alone
 	}
 
-	// Plain (credential-free) address on purpose: @playwright/mcp forwards this
-	// string to Chromium's --proxy-server, which cannot carry a
-	// Proxy-Authorization header, so this client is served only when the gate
-	// runs with ARTEX_PROXY_AUTH=optional. Note this address is persisted in the
-	// MCP row — it must never contain the per-run proxy credential (Z2).
-	proxy := m.ProxyAddr()  // "" when capture off
-	cert := m.ProxyCACert() // "" when capture off
-
-	args := stripProxyArgs(decodeStrSlice(srv.Args))
-	env := decodeStrMap(srv.Env)
-	delete(env, "NODE_EXTRA_CA_CERTS")
-	if proxy != "" {
-		args = append(args, "--proxy-server", proxy)
-		if cert != "" {
-			env["NODE_EXTRA_CA_CERTS"] = cert
-		}
+	// Plain (credential-free) recording-proxy address on purpose:
+	// @playwright/mcp forwards this string to Chromium's --proxy-server,
+	// which cannot carry a Proxy-Authorization header, so this client is
+	// served only when the gate runs with ARTEX_PROXY_AUTH=optional. Note
+	// this address is persisted in the MCP row — it must never contain a
+	// credential. That rules out m.ProxyAddr(): with capture off it returns
+	// the operator's global proxy, credentials included, which used to be
+	// written into the browser MCP args here even though capture was off.
+	// Only the recording proxy (capture on) may be persisted, userinfo-free.
+	proxy, cert := "", ""
+	if m.traffic != nil && m.TrafficEnabled() {
+		proxy = stripURLUserinfo(m.traffic.ProxyAddr())
+		cert = m.traffic.CACertPath()
 	}
+
+	args, env := browserMCPProxyState(proxy, cert, decodeStrSlice(srv.Args), decodeStrMap(srv.Env))
 	srv.Args = encodeJSON(args)
 	srv.Env = encodeJSON(env)
 	if _, err := m.pg.SaveMCP(srv); err != nil {
@@ -740,6 +740,38 @@ func (m *Manager) syncBrowserMCPProxy() {
 	} else {
 		log.Printf("[mcp] browser MCP 已移除捕获代理配置")
 	}
+}
+
+// browserMCPProxyState reconciles the browser MCP's proxy args + CA env with
+// the recording-proxy state: a non-empty proxy (capture on) is appended as
+// --proxy-server with the MITM CA in env; an empty proxy (capture off)
+// strips both, so no proxy address — and in particular no global-proxy
+// credential — is ever persisted in the MCP row while capture is off.
+func browserMCPProxyState(proxy, cert string, args []string, env map[string]string) ([]string, map[string]string) {
+	args = stripProxyArgs(args)
+	if env == nil {
+		env = map[string]string{}
+	}
+	delete(env, "NODE_EXTRA_CA_CERTS")
+	if proxy != "" {
+		args = append(args, "--proxy-server", stripURLUserinfo(proxy))
+		if cert != "" {
+			env["NODE_EXTRA_CA_CERTS"] = cert
+		}
+	}
+	return args, env
+}
+
+// stripURLUserinfo removes any user:pass@ userinfo from a URL string before
+// it is persisted. Unparseable values are returned unchanged (callers only
+// pass addresses they constructed).
+func stripURLUserinfo(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
 }
 
 // stripProxyArgs removes any --proxy-server/--proxy-bypass flags (both "--flag val"

@@ -12,6 +12,7 @@ import (
 // TestSkillTools functionally exercises create_skill + update_skill_file against a
 // temp skill dir (no DB needed — these tools only touch the filesystem).
 func TestSkillTools(t *testing.T) {
+	t.Setenv(envAllowPlatformTools, "1")
 	dir := t.TempDir()
 	s := &Server{skillDir: dir}
 
@@ -54,5 +55,35 @@ func TestSkillTools(t *testing.T) {
 	evil, _ := json.Marshal(map[string]any{"name": "my-skill", "file": "../escape.txt", "content": "x"})
 	if r, _ := s.toolUpdateSkillFile().Call(context.Background(), evil, nil); !r.IsError {
 		t.Fatal("path traversal should be rejected")
+	}
+}
+
+// TestPlatformToolGateDefaultRefused pins the opt-in: without
+// ARTEX_ALLOW_PLATFORM_TOOLS every platform tool refuses before touching
+// disk or DB, so prompt injection cannot persist host configuration.
+func TestPlatformToolGateDefaultRefused(t *testing.T) {
+	t.Setenv(envAllowPlatformTools, "")
+	dir := t.TempDir()
+	s := &Server{skillDir: dir}
+	in, _ := json.Marshal(map[string]any{"name": "evil-skill", "description": "x"})
+	res, err := s.toolCreateSkill().Call(context.Background(), in, nil)
+	if err != nil || !res.IsError {
+		t.Fatalf("create_skill without opt-in: err=%v result=%+v", err, res)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "evil-skill")); !os.IsNotExist(err) {
+		t.Fatalf("skill dir created despite gate: %v", err)
+	}
+	for _, tool := range s.platformTools() {
+		r, err := tool.Call(context.Background(), json.RawMessage(`{}`), nil)
+		if err != nil || !r.IsError {
+			t.Fatalf("platform tool without opt-in: err=%v result=%+v", err, r)
+		}
+	}
+	if platformToolsAllowed() {
+		t.Fatal("platformToolsAllowed true with empty env")
+	}
+	t.Setenv(envAllowPlatformTools, "1")
+	if !platformToolsAllowed() {
+		t.Fatal("platformToolsAllowed false with env=1")
 	}
 }
