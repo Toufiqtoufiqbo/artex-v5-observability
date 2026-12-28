@@ -1,13 +1,25 @@
 <div align="center">
 
-# ARTEX v5 — Observability & Benchmark Fork
+<img width="100%" src="https://capsule-render.vercel.app/api?type=waving&color=0:0d1117,50:003b2a,100:00e5a0&height=200&section=header&text=ARTEX%20v5&fontSize=64&fontColor=ffffff&fontAlignY=36&desc=Observability%20%26%20Benchmark%20Fork&descAlignY=56&descSize=20&animation=fadeIn" alt="ARTEX v5" />
+
+<img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=700&size=21&duration=2400&pause=800&color=00E5A0&center=true&vCenter=true&width=860&lines=Autonomous+penetration+testing+that+can+prove+itself;Execution+observability+%C2%B7+finding+dedup;Reproducible+benchmark+evidence;Fail-closed+scope+%C2%B7+auditable+agent+loops" alt="Typing SVG" />
+
+<br/>
+
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-00E5A0?style=for-the-badge&labelColor=0d1117)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00E5A0?style=for-the-badge&logo=go&labelColor=0d1117)](go.mod)
+[![Stars](https://img.shields.io/github/stars/Toufiqtoufiqbo/artex-v5-observability?style=for-the-badge&color=00E5A0&labelColor=0d1117)](https://github.com/Toufiqtoufiqbo/artex-v5-observability/stargazers)
+[![Forks](https://img.shields.io/github/forks/Toufiqtoufiqbo/artex-v5-observability?style=for-the-badge&color=00E5A0&labelColor=0d1117)](https://github.com/Toufiqtoufiqbo/artex-v5-observability/network/members)
+[![Issues](https://img.shields.io/github/issues/Toufiqtoufiqbo/artex-v5-observability?style=for-the-badge&color=00E5A0&labelColor=0d1117)](https://github.com/Toufiqtoufiqbo/artex-v5-observability/issues)
+[![Last commit](https://img.shields.io/github/last-commit/Toufiqtoufiqbo/artex-v5-observability?style=for-the-badge&color=00E5A0&labelColor=0d1117)](https://github.com/Toufiqtoufiqbo/artex-v5-observability/commits/main)
 
 **Autonomous penetration testing with execution observability, finding deduplication, and reproducible benchmark evidence.**
 
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Go 1.26+](https://img.shields.io/badge/go-1.26%2B-00ADD8.svg)](go.mod)
+[Quickstart](QUICKSTART.md) · [Documentation](docs/) · [Reports](reports/) · [العربية](README.ar.md) · [中文](README.zh-CN.md)
 
 </div>
+
+---
 
 > [!IMPORTANT]
 > **Attribution and independence.** This repository is an **independent derivative of ARTEX**, originally created by [@Autumn-27](https://github.com/Autumn-27). The original repository is no longer available at its former URL; the community continuation is [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX), also licensed AGPL-3.0.
@@ -174,3 +186,35 @@ Use `GOARCH=arm64` and `dist/arm64/artex` on ARM hosts. For multi-architecture r
 - **This fork:** maintained by [@Toufiqtoufiqbo](https://github.com/Toufiqtoufiqbo)
 
 Licensed under the **GNU Affero General Public License v3.0** — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). All original copyright notices remain in effect. "ARTEX" is used descriptively to identify the origin of the software.
+---
+
+## 🏗️ Architecture at a glance
+
+```mermaid
+flowchart TD
+    P[Planner agent<br/>explores target, sets scope] --> W[Worker agents<br/>run real tooling via MCP]
+    W --> F[Findings<br/>bound to assets + HTTP evidence]
+    F --> D[Dedup engine<br/>intents & findings]
+    D --> T[Telemetry<br/>ARTEX_TELEMETRY_DIR]
+    T --> DG[Diagnostics CLI + HTTP<br/>summary · task · metrics]
+    D --> B[Benchmark suites<br/>oracles · matchers · artifacts]
+    S[(PostgreSQL)] --- P
+    S --- F
+    UI[Embedded Next.js UI] --- P
+```
+
+## ⭐ Star history
+
+<div align="center">
+
+[![Star History Chart](https://api.star-history.com/svg?repos=Toufiqtoufiqbo/artex-v5-observability&type=Date&theme=dark)](https://star-history.com/#Toufiqtoufiqbo/artex-v5-observability&Date)
+
+</div>
+
+<div align="center">
+
+*Evidence over claims — every finding stays bound to the traffic that proves it.*
+
+<img width="100%" src="https://capsule-render.vercel.app/api?type=waving&color=0:00e5a0,50:003b2a,100:0d1117&height=110&section=footer&animation=fadeIn" alt="footer" />
+
+</div>
