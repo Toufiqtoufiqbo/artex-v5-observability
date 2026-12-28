@@ -10,14 +10,25 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Workspace file manager — browse / view / edit / download / upload / delete the
 // shared work dir (s.m.dir), where all agents write their artifacts. Every path is
 // confined to the work dir root (traversal via ".." is neutralised). All routes sit
 // behind requireAuth (see Handler()).
+//
+// Owner isolation: the work dir mixes every account's artifacts, so a
+// non-admin actor may only reach tasks/<own task id>/... and
+// sessions/<own conversation id>/... (listings of the root and of those two
+// collections are filtered to the caller's own entries). Everything else —
+// drafts, archives, egress-audit.jsonl, loose files — is admin-only.
+// Admins and actor-less (legacy single-user/no-accounts) requests keep full
+// access, mirroring taskOwnershipMiddleware.
 
 const (
 	maxWorkspaceRead   = 2 << 20   // 2 MiB: files bigger than this aren't inlined for view/edit (download instead)
@@ -117,6 +128,169 @@ func (s *Server) wsRel(abs string) string {
 	return filepath.ToSlash(rel)
 }
 
+// wsSegments splits a workspace-relative path into clean segments (both
+// separators, no empties, no "."), for ownership classification. ".." is
+// rejected earlier by wsResolve; it is dropped here only defensively.
+func wsSegments(rel string) []string {
+	parts := strings.FieldsFunc(strings.TrimSpace(rel), func(r rune) bool { return r == '/' || r == '\\' })
+	out := parts[:0]
+	for _, part := range parts {
+		if part == "." || part == ".." {
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+// authorizeWorkspacePath enforces owner isolation for one workspace path. It
+// writes 403/503 and returns false when the caller may not proceed. write=true
+// additionally refuses mutations of the collection roots themselves (the
+// workspace root, tasks/, sessions/, and a task/session directory itself —
+// deleting a whole task dir bypasses the task deletion flow).
+func (s *Server) authorizeWorkspacePath(w http.ResponseWriter, r *http.Request, rel string, write bool) bool {
+	return s.authorizeWorkspacePathDepth(w, r, rel, write, 0)
+}
+
+func (s *Server) authorizeWorkspacePathDepth(w http.ResponseWriter, r *http.Request, rel string, write bool, depth int) bool {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return true
+	}
+	// A symlink inside the caller's own task/session dir must not become a
+	// bridge into another account's tree: classify the symlink-resolved
+	// target as well as the requested path.
+	if depth == 0 {
+		if abs, ok := s.wsResolve(rel); ok {
+			if realAbs, ok := evalDeepestExisting(abs); ok {
+				base := filepath.Clean(s.m.dir)
+				realBase, err := filepath.EvalSymlinks(base)
+				if err != nil {
+					realBase = base
+				}
+				if realRel, err := filepath.Rel(realBase, realAbs); err == nil && realRel != "." {
+					reqSegs, realSegs := wsSegments(rel), wsSegments(filepath.ToSlash(realRel))
+					same := len(reqSegs) >= 2 && len(realSegs) >= 2 && reqSegs[0] == realSegs[0] && reqSegs[1] == realSegs[1]
+					if !same && !s.authorizeWorkspacePathDepth(w, r, filepath.ToSlash(realRel), write, 1) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	segs := wsSegments(rel)
+	deny := func() bool {
+		writeErr(w, http.StatusForbidden, "无权访问该工作区路径")
+		return false
+	}
+	if len(segs) == 0 {
+		// Root listing is allowed (filtered in wsList); root writes are not.
+		if write {
+			return deny()
+		}
+		return true
+	}
+	switch segs[0] {
+	case "tasks", "sessions":
+		if len(segs) == 1 {
+			if write {
+				return deny()
+			}
+			return true // collection listing, filtered in wsList
+		}
+		if write && len(segs) == 2 && r.Method == http.MethodDelete {
+			return deny()
+		}
+		id, err := strconv.ParseInt(segs[1], 10, 64)
+		if err != nil || id <= 0 {
+			return deny()
+		}
+		if segs[0] == "tasks" {
+			return s.authorizeTaskAccess(w, r, segs[1])
+		}
+		if s.m == nil || s.m.pg == nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return false
+		}
+		owners, err := s.m.pg.GetConversationOwners([]int64{id})
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return false
+		}
+		owner, found := owners[id]
+		if !found || !taskVisibleTo(u, owner) {
+			return deny()
+		}
+		return true
+	default:
+		return deny()
+	}
+}
+
+// wsListFilter drops entries the caller may not see from a root/tasks/
+// sessions listing. Admins and actor-less requests see everything. It writes
+// 503 and returns ok=false when ownership cannot be resolved (fail closed).
+func (s *Server) wsListFilter(w http.ResponseWriter, r *http.Request, rel string, out []wsEntry) ([]wsEntry, bool) {
+	u, ok := authUserFrom(r)
+	if !ok || u.Role == db.RoleAdmin {
+		return out, true
+	}
+	segs := wsSegments(rel)
+	keep := func(name string) bool { return false }
+	switch {
+	case len(segs) == 0:
+		keep = func(name string) bool { return name == "tasks" || name == "sessions" }
+	case len(segs) == 1 && segs[0] == "tasks":
+		if s.m == nil || s.m.pg == nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return nil, false
+		}
+		ids, err := s.m.pg.TaskIDsOwnedBy(u.Username)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return nil, false
+		}
+		owned := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			owned[strconv.FormatInt(id, 10)] = true
+		}
+		keep = func(name string) bool { return owned[name] }
+	case len(segs) == 1 && segs[0] == "sessions":
+		if s.m == nil || s.m.pg == nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return nil, false
+		}
+		var ids []int64
+		for _, e := range out {
+			if id, err := strconv.ParseInt(e.Name, 10, 64); err == nil && id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		owners, err := s.m.pg.GetConversationOwners(ids)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return nil, false
+		}
+		keep = func(name string) bool {
+			id, err := strconv.ParseInt(name, 10, 64)
+			if err != nil {
+				return false
+			}
+			owner, found := owners[id]
+			return found && taskVisibleTo(u, owner)
+		}
+	default:
+		return out, true
+	}
+	filtered := out[:0]
+	for _, e := range out {
+		if keep(e.Name) {
+			filtered = append(filtered, e)
+		}
+	}
+	return filtered, true
+}
+
 type wsEntry struct {
 	Name  string `json:"name"`
 	Path  string `json:"path"`
@@ -127,6 +301,9 @@ type wsEntry struct {
 
 // GET /api/workspace/list?path=<rel>
 func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeWorkspacePath(w, r, r.URL.Query().Get("path"), false) {
+		return
+	}
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
@@ -160,6 +337,10 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 			MTime: info.ModTime().UnixMilli(),
 		})
 	}
+	out, ok = s.wsListFilter(w, r, r.URL.Query().Get("path"), out)
+	if !ok {
+		return
+	}
 	// 目录在前，各自按名称排序。
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Dir != out[j].Dir {
@@ -173,6 +354,9 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 // GET /api/workspace/read?path=<rel> — inline text for view/edit. Binary or oversize
 // files return {binary:true}/{too_large:true} with no content (use download instead).
 func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeWorkspacePath(w, r, r.URL.Query().Get("path"), false) {
+		return
+	}
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
@@ -213,6 +397,9 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if !s.authorizeWorkspacePath(w, r, req.Path, true) {
+		return
+	}
 	abs, ok := s.wsResolve(req.Path)
 	if !ok || abs == filepath.Clean(s.m.dir) {
 		writeErr(w, 400, "非法路径")
@@ -242,6 +429,9 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if !s.authorizeWorkspacePath(w, r, req.Path, true) {
+		return
+	}
 	abs, ok := s.wsResolve(req.Path)
 	if !ok || abs == filepath.Clean(s.m.dir) {
 		writeErr(w, 400, "非法路径")
@@ -257,6 +447,9 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/workspace/delete?path=<rel> — removes a file or a directory tree
 // (confined to the work dir; the root itself can't be deleted).
 func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeWorkspacePath(w, r, r.URL.Query().Get("path"), true) {
+		return
+	}
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
@@ -279,6 +472,9 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/workspace/download?path=<rel> — stream a file as an attachment.
 func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeWorkspacePath(w, r, r.URL.Query().Get("path"), false) {
+		return
+	}
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
@@ -297,6 +493,9 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/workspace/upload?path=<dir> — multipart form field "file" (one or more).
 func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeWorkspacePath(w, r, r.URL.Query().Get("path"), true) {
+		return
+	}
 	dirAbs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")

@@ -425,7 +425,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, "消息不能为空")
 		return
 	}
-	agentMessage, ok := s.prepareChatMentionMessage(w, msg)
+	agentMessage, ok := s.prepareChatMentionMessage(w, r, msg)
 	if !ok {
 		return
 	}

@@ -217,6 +217,12 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	pending, ok := filterInterceptRows(s, w, r, pending, func(p db.InterceptPending) (*string, *int64) {
+		return p.TaskID, p.ConversationID
+	})
+	if !ok {
+		return
+	}
 	if pending == nil {
 		pending = []db.InterceptPending{}
 	}
@@ -240,6 +246,9 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 	}
 	if p == nil {
 		writeErr(w, 404, "not found")
+		return
+	}
+	if !s.authorizeInterceptRow(w, r, p.TaskID, p.ConversationID) {
 		return
 	}
 	writeJSON(w, 200, p)
@@ -302,6 +311,12 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		items, ok := filterInterceptRows(s, w, r, items, func(row db.InterceptApprovalRow) (*string, *int64) {
+			return row.TaskID, row.ConversationID
+		})
+		if !ok {
+			return
+		}
 		if items == nil {
 			items = []db.InterceptApprovalRow{}
 		}
@@ -312,6 +327,16 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 	items, total, err := pg.ListAllInterceptsPage(page, size, filter)
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	// Owner filtering happens after pagination for non-admins, so a page may
+	// come back short and total stays the global count; rows themselves never
+	// leak. (A SQL-level owner filter is the follow-up if paging exactness
+	// matters more than the shared query.)
+	items, ok := filterInterceptRows(s, w, r, items, func(row db.InterceptApprovalRow) (*string, *int64) {
+		return row.TaskID, row.ConversationID
+	})
+	if !ok {
 		return
 	}
 	if items == nil {
@@ -348,6 +373,95 @@ func interceptPageParams(q url.Values) (int, int) {
 		size = 100
 	}
 	return page, size
+}
+
+
+// interceptOwner resolves the owning account of an intercept row from its
+// task ref or conversation id. found=false means unattributed/unknown.
+func interceptOwner(pg *db.DB, taskID *string, conversationID *int64) (string, bool, error) {
+	switch {
+	case taskID != nil && strings.TrimSpace(*taskID) != "":
+		return pg.TaskOwnerForRef(*taskID)
+	case conversationID != nil:
+		owners, err := pg.GetConversationOwners([]int64{*conversationID})
+		if err != nil {
+			return "", false, err
+		}
+		owner, found := owners[*conversationID]
+		return owner, found, nil
+	}
+	return "", false, nil
+}
+
+// authorizeInterceptRow enforces owner isolation on one intercept row
+// (pending/history/detail/execution reads, mirroring decide): admins and
+// actor-less legacy requests pass, the owner passes, everyone else —
+// including for ownerless rows — gets 403. Lookup failure fails closed.
+func (s *Server) authorizeInterceptRow(w http.ResponseWriter, r *http.Request, taskID *string, conversationID *int64) bool {
+	actor, actorOK := authUserFrom(r)
+	if !actorOK || actor.Role == db.RoleAdmin {
+		return true
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return false
+	}
+	owner, found, err := interceptOwner(pg, taskID, conversationID)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	if !canDecideIntercept(actor, actorOK, owner, found) {
+		writeErr(w, http.StatusForbidden, "无权访问其他用户的拦截记录")
+		return false
+	}
+	return true
+}
+
+// filterInterceptRows drops rows the caller may not see from a pending/
+// history list. Owner lookups are cached per task ref / conversation.
+// Returns ok=false after writing 503 on lookup failure (fail closed).
+func filterInterceptRows[T any](s *Server, w http.ResponseWriter, r *http.Request, rows []T, ids func(T) (*string, *int64)) ([]T, bool) {
+	actor, actorOK := authUserFrom(r)
+	if !actorOK || actor.Role == db.RoleAdmin {
+		return rows, true
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return nil, false
+	}
+	cache := map[string]bool{}
+	visible := func(taskID *string, conversationID *int64) (bool, error) {
+		key := ""
+		if taskID != nil && strings.TrimSpace(*taskID) != "" {
+			key = "t:" + strings.TrimSpace(*taskID)
+		} else if conversationID != nil {
+			key = fmt.Sprintf("c:%d", *conversationID)
+		}
+		if v, ok := cache[key]; ok {
+			return v, nil
+		}
+		owner, found, err := interceptOwner(pg, taskID, conversationID)
+		if err != nil {
+			return false, err
+		}
+		v := canDecideIntercept(actor, actorOK, owner, found)
+		cache[key] = v
+		return v, nil
+	}
+	out := make([]T, 0, len(rows))
+	for _, row := range rows {
+		taskID, conversationID := ids(row)
+		v, err := visible(taskID, conversationID)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+			return nil, false
+		}
+		if v {
+			out = append(out, row)
+		}
+	}
+	return out, true
 }
 
 // canDecideIntercept reports whether the actor may approve/reject a pending
@@ -399,17 +513,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
-	owner, found := "", false
-	switch {
-	case pending.TaskID != nil && strings.TrimSpace(*pending.TaskID) != "":
-		owner, found, err = pg.TaskOwnerForRef(*pending.TaskID)
-	case pending.ConversationID != nil:
-		var owners map[int64]string
-		owners, err = pg.GetConversationOwners([]int64{*pending.ConversationID})
-		if err == nil {
-			owner, found = owners[*pending.ConversationID]
-		}
-	}
+	owner, found, err := interceptOwner(pg, pending.TaskID, pending.ConversationID)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
 		return
@@ -579,6 +683,9 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	if !s.authorizeInterceptRow(w, r, detail.TaskID, detail.ConversationID) {
+		return
+	}
 	writeJSON(w, 200, detail)
 }
 
@@ -622,6 +729,9 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeErr(w, 404, "审批记录已被删除或不存在")
+		return
+	}
+	if !s.authorizeInterceptRow(w, r, target.TaskID, target.ConversationID) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"conversation_id": target.ConversationID, "task_id": target.TaskID, "session": target.Session, "seq": target.Seq, "items": activityDTOs(target.Items)})

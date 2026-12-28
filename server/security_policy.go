@@ -263,6 +263,85 @@ func maskedHTTPToolExec(exec json.RawMessage) json.RawMessage {
 	return b
 }
 
+// maskedAssetView is the API/LLM view of an asset row. The auth array holds
+// target credentials (username/password/token) gathered during testing;
+// those secrets are never returned to the browser or injected into a chat
+// snapshot, for any role — the inventory itself is a shared surface, the
+// credentials in it are not. Entry shape and usernames stay visible so the
+// UI can show that credentials exist. The stored row is not mutated.
+func maskedAssetView(a *db.Asset) *db.Asset {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	if len(a.Auth) > 0 {
+		auth := make([]map[string]any, 0, len(a.Auth))
+		for _, entry := range a.Auth {
+			masked := make(map[string]any, len(entry))
+			for k, v := range entry {
+				if isAssetAuthSecretKey(k) {
+					if str, ok := v.(string); ok && str != "" {
+						masked[k] = mcpEnvMask
+						continue
+					}
+					if v != nil {
+						masked[k] = mcpEnvMask
+						continue
+					}
+				}
+				masked[k] = v
+			}
+			auth = append(auth, masked)
+		}
+		cp.Auth = auth
+	}
+	return &cp
+}
+
+func maskedAssetViews(assets []*db.Asset) []*db.Asset {
+	out := make([]*db.Asset, 0, len(assets))
+	for _, a := range assets {
+		out = append(out, maskedAssetView(a))
+	}
+	return out
+}
+
+// isAssetAuthSecretKey reports whether an auth-entry key carries a credential
+// value (password/token/secret/api-key shaped), as opposed to metadata such
+// as type/username/description.
+func isAssetAuthSecretKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	for _, frag := range []string{"password", "passwd", "token", "secret", "api_key", "apikey", "credential", "private_key"} {
+		if strings.Contains(lk, frag) {
+			return true
+		}
+	}
+	return lk == "key" || lk == "auth"
+}
+
+// stripMaskedAssetAuth drops auth entries echoed back with the mask sentinel
+// so the sentinel is never persisted as a credential. Asset auth is
+// union-merged on upsert, so dropping the echoed entry keeps the stored
+// credential intact.
+func stripMaskedAssetAuth(auth []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(auth))
+	for _, entry := range auth {
+		masked := false
+		for k, v := range entry {
+			if isAssetAuthSecretKey(k) {
+				if str, ok := v.(string); ok && str == mcpEnvMask {
+					masked = true
+					break
+				}
+			}
+		}
+		if !masked {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 // maskProxyCredentials hides the userinfo of a proxy URL
 // ("user:pass@host:port", with or without a scheme), keeping the host
 // visible for the edit form.

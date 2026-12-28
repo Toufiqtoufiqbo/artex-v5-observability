@@ -105,6 +105,26 @@ func TestRolePolicyUnit(t *testing.T) {
 		{pgdb.RoleOperator, http.MethodPost, "/api/sync/scopesentry/datasource", false},
 		{pgdb.RoleOperator, http.MethodPost, "/api/sync/scopesentry/sync", true},
 		{pgdb.RoleAdmin, http.MethodPost, "/api/sync/scopesentry/datasource", true},
+		// Global backend log has no owner: admin-only like the audit trail.
+		{pgdb.RoleOperator, http.MethodGet, "/api/logs", false},
+		{pgdb.RoleOperator, http.MethodGet, "/api/logs/stream", false},
+		{pgdb.RoleOperator, http.MethodGet, "/api/logs/history", false},
+		{pgdb.RoleViewer, http.MethodGet, "/api/logs", false},
+		{pgdb.RoleAdmin, http.MethodGet, "/api/logs/stream", true},
+		// Company scope is the authorization input for future tasks:
+		// management is admin-only, reads stay open.
+		{pgdb.RoleOperator, http.MethodPost, "/api/companies", false},
+		{pgdb.RoleOperator, http.MethodPost, "/api/companies/1/scope", false},
+		{pgdb.RoleOperator, http.MethodDelete, "/api/companies/1", false},
+		{pgdb.RoleOperator, http.MethodPost, "/api/companies/reattribute", false},
+		{pgdb.RoleOperator, http.MethodGet, "/api/companies", true},
+		{pgdb.RoleViewer, http.MethodGet, "/api/companies/1", true},
+		{pgdb.RoleAdmin, http.MethodPost, "/api/companies/1/scope", true},
+		// Global asset deletion is admin-only; reads/registration stay open.
+		{pgdb.RoleOperator, http.MethodDelete, "/api/assets", false},
+		{pgdb.RoleOperator, http.MethodGet, "/api/assets", true},
+		{pgdb.RoleOperator, http.MethodPost, "/api/assets", true},
+		{pgdb.RoleAdmin, http.MethodDelete, "/api/assets", true},
 	}
 	for _, tc := range cases {
 		if got := roleAllows(tc.role, tc.method, tc.path); got != tc.want {

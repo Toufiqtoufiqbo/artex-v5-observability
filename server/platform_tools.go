@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
 	actool "github.com/Autumn-27/norma/tool"
@@ -15,6 +19,68 @@ import (
 
 // 平台操作工具(给内置 Auto agent 用):建/改 skill、自定义工具、MCP。都是 host 工具,
 // seed 进 tools 表、默认绑定 auto,经 hostTools 注入。复用现有 db/文件系统逻辑。
+
+// envAllowPlatformTools is the operator opt-in for the LLM-facing platform
+// tools below. They persist host configuration (skills, custom tools, MCP
+// servers) and hard-delete global assets, so a prompt-injected agent must
+// not reach them by default: without this explicit opt-in every call is
+// refused and audited, and the operator uses the admin UI/API instead —
+// the same pattern as ARTEX_ALLOW_LOCAL_SHELL for Bash/custom tools. A
+// human approval queue remains the follow-up if in-agent creation is ever
+// needed without a blanket opt-in.
+const envAllowPlatformTools = "ARTEX_ALLOW_PLATFORM_TOOLS"
+
+func platformToolsAllowed() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(envAllowPlatformTools))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// platformToolGate refuses a platform-tool call unless the operator opted
+// in. Every call — allowed or refused — is audit-logged with the owning
+// account of the calling task/conversation when resolvable.
+func (s *Server) platformToolGate(ctx context.Context, name string) (actool.Result, bool) {
+	if platformToolsAllowed() {
+		s.auditPlatformTool(ctx, name, 200)
+		return actool.Result{}, false
+	}
+	s.auditPlatformTool(ctx, name, 403)
+	return actool.Errorf(fmt.Sprintf("blocked: platform tool %s requires %s=1 (operator opt-in); create or edit skills, custom tools and MCP servers from the admin UI/API instead", name, envAllowPlatformTools)), true
+}
+
+func (s *Server) auditPlatformTool(ctx context.Context, name string, status int) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	actor := "agent"
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		if owner, found, err := s.m.pg.GetTaskOwner(ri.TaskID); err == nil && found && owner != "" {
+			actor = owner
+		}
+	} else if ri.SessionID != "" {
+		if id, err := strconv.ParseInt(ri.SessionID, 10, 64); err == nil && id > 0 {
+			if owners, err := s.m.pg.GetConversationOwners([]int64{id}); err == nil {
+				if owner := owners[id]; owner != "" {
+					actor = owner
+				}
+			}
+		}
+	}
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := s.m.pg.InsertAudit(actx, db.AuditEntry{
+		Actor:  sanitizeAuditField(actor, auditMaxActorRunes),
+		Role:   "agent",
+		Method: "PLATFORM_TOOL",
+		Path:   "/platform-tools/" + name,
+		Status: status,
+	})
+	if err != nil {
+		log.Printf("[audit] platform tool insert failed: %v", err)
+	}
+}
 
 func (s *Server) platformTools() []actool.CoreTool {
 	return []actool.CoreTool{
@@ -49,7 +115,10 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 		objSchema(map[string]any{
 			"host": strParam("要删除的 host：域名/子域名/IP。完全匹配，如 example.com 或 a.example.com 或 1.2.3.4"),
 		}, "host"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if res, blocked := s.platformToolGate(ctx, "delete_assets_by_host"); blocked {
+				return res, nil
+			}
 			as := s.assetStore()
 			if as == nil {
 				return actool.Errorf("资产库未初始化"), nil
@@ -87,7 +156,10 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			"description":  strParam("skill 描述(必填，说明它做什么/何时用)"),
 			"instructions": strParam("Markdown 正文说明(可选)"),
 		}, "name", "description"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if res, blocked := s.platformToolGate(ctx, "create_skill"); blocked {
+				return res, nil
+			}
 			var a struct{ Name, Description, Instructions string }
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
@@ -129,7 +201,10 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			"file":    strParam("相对路径(可选，默认 SKILL.md，如 scripts/run.py)"),
 			"content": strParam("文件完整内容"),
 		}, "name", "content"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if res, blocked := s.platformToolGate(ctx, "update_skill_file"); blocked {
+				return res, nil
+			}
 			var a struct{ Name, File, Content string }
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
@@ -198,7 +273,10 @@ func toDBTool(a customToolToolInput) *db.Tool {
 func (s *Server) toolCreateCustomTool() actool.CoreTool {
 	return wrTool("create_custom_tool", "【重要】当安装一些平台没有的工具时，调用该工具将安装的工具放入平台中，让平台可以调用！创建一个自定义工具(shell/command/script/http)。shell=bash 环境声明，只需 key+description+agents，无需 exec/schema。",
 		customToolSchema("工具 key(小写字母开头，字母/数字/下划线)"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if res, blocked := s.platformToolGate(ctx, "create_custom_tool"); blocked {
+				return res, nil
+			}
 			var a customToolToolInput
 			_ = json.Unmarshal(in, &a)
 			a.Key = strings.TrimSpace(a.Key)
@@ -225,7 +303,10 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 	return wrTool("update_custom_tool", "修改一个已有的自定义工具(按 key)。",
 		customToolSchema("要修改的自定义工具 key"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if res, blocked := s.platformToolGate(ctx, "update_custom_tool"); blocked {
+				return res, nil
+			}
 			var a customToolToolInput
 			_ = json.Unmarshal(in, &a)
 			existing, _ := s.m.pg.GetTool(a.Key)
@@ -295,7 +376,10 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 func (s *Server) toolCreateMCP() actool.CoreTool {
 	return wrTool("create_mcp", "创建一个 MCP 服务器(stdio/http/sse)。创建后其工具需按 agent 可见性授权。",
 		mcpSchema(false),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if res, blocked := s.platformToolGate(ctx, "create_mcp"); blocked {
+				return res, nil
+			}
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
 			a.ID = 0
@@ -318,7 +402,10 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 func (s *Server) toolUpdateMCP() actool.CoreTool {
 	return wrTool("update_mcp", "修改一个已有的 MCP 服务器(按 id)。",
 		mcpSchema(true),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if res, blocked := s.platformToolGate(ctx, "update_mcp"); blocked {
+				return res, nil
+			}
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
 			if a.ID == 0 {

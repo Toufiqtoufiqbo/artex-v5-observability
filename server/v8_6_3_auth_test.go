@@ -27,8 +27,9 @@ func TestExtractTokenMethodScope_v863(t *testing.T) {
 		{"delete query", http.MethodDelete, "", "", tok, "", "", ""},
 		{"put cookie", http.MethodPut, "", tok, "", "", "", ""},
 		{"get cookie", http.MethodGet, "", tok, "", "", "", tok},
-		{"get query", http.MethodGet, "", "", tok, "", "", tok},
-		{"head query", http.MethodHead, "", "", tok, "", "", tok},
+		// ?token= is confined to SSE stream paths; ordinary GETs refuse it.
+		{"get query non-sse", http.MethodGet, "", "", tok, "", "", ""},
+		{"head query non-sse", http.MethodHead, "", "", tok, "", "", ""},
 		{"get bearer", http.MethodGet, "Bearer " + tok, "", "", "", "", tok},
 		{"get none", http.MethodGet, "", "", "", "", "", ""},
 	}
@@ -56,6 +57,24 @@ func TestExtractTokenMethodScope_v863(t *testing.T) {
 				t.Fatalf("got %q want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestExtractTokenQueryConfinedToSSE pins ?token= to the EventSource stream
+// paths: accepted there, refused everywhere else.
+func TestExtractTokenQueryConfinedToSSE(t *testing.T) {
+	const tok = "synthetic.jwt.value"
+	for _, path := range []string{"/api/logs/stream", "/api/update/stream", "/api/exploration/activity/stream", "/api/side-questions/42/events"} {
+		r := httptest.NewRequest(http.MethodGet, "http://artex.local"+path+"?token="+tok, nil)
+		if got := extractToken(r); got != tok {
+			t.Errorf("%s: got %q want token", path, got)
+		}
+	}
+	for _, path := range []string{"/api/tasks", "/api/assets", "/api/logs", "/api/side-questions/42", "/api/side-questions/42/events/extra", "/api/exploration/activity"} {
+		r := httptest.NewRequest(http.MethodGet, "http://artex.local"+path+"?token="+tok, nil)
+		if got := extractToken(r); got != "" {
+			t.Errorf("%s: got %q want empty", path, got)
+		}
 	}
 }
 
