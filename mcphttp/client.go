@@ -99,7 +99,9 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 func newHTTPClient(insecure bool, timeout time.Duration) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if insecure {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 -- operator opt-in
+		// #nosec G402 -- operator opt-in via ARTEX_MCP_INSECURE_HOSTS only;
+		// the TLS 1.2 floor still applies to the unverified connection.
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
 	}
 	destMu.RLock()
 	restricted := destRestricted

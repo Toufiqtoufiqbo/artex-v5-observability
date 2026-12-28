@@ -94,7 +94,7 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 	configured := m.URL != "" && envHasValue(m.Env)
 	resp["configured"] = configured
 	resp["enabled"] = m.Enabled
-	resp["url"] = m.URL
+	resp["url"] = maskSensitiveURL(m.URL) // may embed credentials/token query
 	if m.Tools != nil {
 		resp["tools"] = m.Tools
 	}

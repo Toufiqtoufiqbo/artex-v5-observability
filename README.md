@@ -144,7 +144,7 @@ printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
 docker compose up -d --build
 ```
 
-Open <http://localhost:8787>. The API port is published on all interfaces (the app binds `:8787` inside the container with `ARTEX_ALLOW_NONLOOPBACK_BIND=1`), while the traffic proxy stays on `127.0.0.1:8788`. `./data` and `./skills` are bind-mounted; the container runs as a non-root user (uid 10001), so make sure `./data` is writable by it (on Linux: `sudo chown -R 10001 data`).
+Open <http://localhost:8787>. Both ports are published on loopback only (`127.0.0.1:8787` for the API, `127.0.0.1:8788` for the traffic proxy), matching the app's loopback bind policy — the API is plain HTTP and first-run admin setup is unauthenticated, so it should not be reachable from the LAN before setup. To expose it deliberately, put it behind a TLS reverse proxy and change the compose mapping to `"8787:8787"`. `./data` and `./skills` are bind-mounted; the container runs as a non-root user (uid 10001), so make sure `./data` is writable by it (on Linux: `sudo chown -R 10001 data`).
 
 Use `GOARCH=arm64` and `dist/arm64/artex` on ARM hosts. For multi-architecture release builds, see `build.sh --release`; the Dockerfile only consumes a prebuilt binary under `dist/<arch>/`.
 

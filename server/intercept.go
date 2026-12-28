@@ -350,6 +350,22 @@ func interceptPageParams(q url.Values) (int, int) {
 	return page, size
 }
 
+// canDecideIntercept reports whether the actor may approve/reject a pending
+// intercept owned by owner. Admins may decide any; an operator may decide
+// only their own task's/conversation's pending calls — approving another
+// user's dangerous tool call is exactly the cross-tenant hole this closes.
+// An unattributed pending row (no task/conversation, or owner unknown) is
+// admin-only, mirroring un-owned legacy tasks. actorOK=false means the
+// request carried no authenticated principal (legacy single-user/no-accounts
+// mode, where requireAuth already let it through) and stays allowed, like
+// taskOwnershipMiddleware.
+func canDecideIntercept(u authUser, actorOK bool, owner string, found bool) bool {
+	if !actorOK || u.Role == db.RoleAdmin {
+		return true
+	}
+	return found && taskVisibleTo(u, owner)
+}
+
 func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
@@ -365,6 +381,42 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Decision != "allowed" && req.Decision != "denied" {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
+		return
+	}
+	// Ownership: only the pending call's task/conversation owner (or an
+	// admin) may decide it. Resolve the owner from PostgreSQL, never from
+	// client input; any lookup failure fails closed.
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	pending, err := pg.GetInterceptPending(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if pending == nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	owner, found := "", false
+	switch {
+	case pending.TaskID != nil && strings.TrimSpace(*pending.TaskID) != "":
+		owner, found, err = pg.TaskOwnerForRef(*pending.TaskID)
+	case pending.ConversationID != nil:
+		var owners map[int64]string
+		owners, err = pg.GetConversationOwners([]int64{*pending.ConversationID})
+		if err == nil {
+			owner, found = owners[*pending.ConversationID]
+		}
+	}
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return
+	}
+	actor, actorOK := authUserFrom(r)
+	if !canDecideIntercept(actor, actorOK, owner, found) {
+		writeErr(w, http.StatusForbidden, "无权决定其他用户的拦截")
 		return
 	}
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {

@@ -82,6 +82,29 @@ func TestRolePolicyUnit(t *testing.T) {
 		{pgdb.RoleViewer, http.MethodDelete, "/api/traffic", false},
 		{pgdb.RoleAdmin, http.MethodDelete, "/api/traffic/all", true},
 		{pgdb.RoleAdmin, http.MethodDelete, "/api/traffic", true},
+		// Custom tools execute code/commands on the host: defining, editing,
+		// deleting or dry-running one is operator/admin only, never viewer.
+		{pgdb.RoleViewer, http.MethodPost, "/api/tools/custom", false},
+		{pgdb.RoleViewer, http.MethodPost, "/api/tools/custom/test", false},
+		{pgdb.RoleViewer, http.MethodPut, "/api/tools/custom/x", false},
+		{pgdb.RoleViewer, http.MethodDelete, "/api/tools/custom/x", false},
+		{pgdb.RoleOperator, http.MethodPost, "/api/tools/custom", true},
+		{pgdb.RoleOperator, http.MethodPost, "/api/tools/custom/test", true},
+		// MCP server management is host configuration: admin-only writes,
+		// reads (masked) stay open to every role.
+		{pgdb.RoleOperator, http.MethodPost, "/api/mcp", false},
+		{pgdb.RoleOperator, http.MethodDelete, "/api/mcp/1", false},
+		{pgdb.RoleOperator, http.MethodPost, "/api/mcp/1/refresh", false},
+		{pgdb.RoleViewer, http.MethodPost, "/api/mcp", false},
+		{pgdb.RoleOperator, http.MethodGet, "/api/mcp", true},
+		{pgdb.RoleViewer, http.MethodGet, "/api/mcp", true},
+		{pgdb.RoleViewer, http.MethodGet, "/api/mcp/1/tools", true},
+		{pgdb.RoleAdmin, http.MethodPost, "/api/mcp", true},
+		{pgdb.RoleAdmin, http.MethodDelete, "/api/mcp/1", true},
+		{pgdb.RoleAdmin, http.MethodPost, "/api/mcp/1/refresh", true},
+		{pgdb.RoleOperator, http.MethodPost, "/api/sync/scopesentry/datasource", false},
+		{pgdb.RoleOperator, http.MethodPost, "/api/sync/scopesentry/sync", true},
+		{pgdb.RoleAdmin, http.MethodPost, "/api/sync/scopesentry/datasource", true},
 	}
 	for _, tc := range cases {
 		if got := roleAllows(tc.role, tc.method, tc.path); got != tc.want {
