@@ -1,0 +1,21 @@
+# Keeps the pinned toolchains/actions moving deliberately instead of
+# silently rotting. Actions are referenced by major-version tags; review
+# each bump (or move to full-length commit SHAs) before merging.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

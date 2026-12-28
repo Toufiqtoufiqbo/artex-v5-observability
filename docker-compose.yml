@@ -31,6 +31,21 @@ services:
       ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
       ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
       ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
+      # Operator allowlists / opt-ins from .env. These MUST be listed here:
+      # compose only uses .env for interpolation, so a variable that is set
+      # in .env but absent from this block never reaches the container and
+      # is silently ignored (fail-closed, but confusing). Empty = default.
+      ARTEX_TRUSTED_PROVIDER_HOSTS: ${ARTEX_TRUSTED_PROVIDER_HOSTS:-}
+      ARTEX_CUSTOM_TOOL_HTTP_TEST_HOSTS: ${ARTEX_CUSTOM_TOOL_HTTP_TEST_HOSTS:-}
+      ARTEX_MCP_ALLOWED_HOSTS: ${ARTEX_MCP_ALLOWED_HOSTS:-}
+      ARTEX_MCP_INSECURE_HOSTS: ${ARTEX_MCP_INSECURE_HOSTS:-}
+      ARTEX_TRUSTED_PROXY_PEERS: ${ARTEX_TRUSTED_PROXY_PEERS:-}
+      ARTEX_AUTH_ORIGINS: ${ARTEX_AUTH_ORIGINS:-}
+      ARTEX_ALLOW_PLATFORM_TOOLS: ${ARTEX_ALLOW_PLATFORM_TOOLS:-}
+      ARTEX_ALLOW_LOCAL_SHELL: ${ARTEX_ALLOW_LOCAL_SHELL:-}
+      ARTEX_EGRESS_ALLOWLIST: ${ARTEX_EGRESS_ALLOWLIST:-}
+      ARTEX_DB_STATEMENT_TIMEOUT: ${ARTEX_DB_STATEMENT_TIMEOUT:-}
+      ARTEX_DB_LOCK_TIMEOUT: ${ARTEX_DB_LOCK_TIMEOUT:-}
       # 容器内进程必须监听 0.0.0.0，外面的 "127.0.0.1:8787:8787" / "127.0.0.1:8788:8788"
       # 端口映射才转得进来（容器里的 127.0.0.1 属于另一个网络命名空间，
       # Dockerfile 的 CMD 因此带着 -addr :8787 -proxy :8788）。

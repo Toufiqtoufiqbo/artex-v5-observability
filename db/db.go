@@ -127,7 +127,17 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	// schemaVersion is the version recorded at Open (see schema_version.go);
+	// 0 means unknown (skip-migration against a pre-versioning database).
+	schemaVersion int
+}
+
+// EnsureDatabaseExists creates the DSN's target database if it does not
+// exist yet. Backup restore uses it so restoring into a fresh PostgreSQL
+// does not require a manual CREATE DATABASE first.
+func EnsureDatabaseExists(dsn string) error { return ensureDatabase(dsn) }
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -195,19 +205,32 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	// VIII.6.1 Gate A — migration/runtime privilege separation. With
 	// ARTEX_DB_SKIP_MIGRATION=1 the runtime assumes the schema was already
 	// applied by the authorized migration identity, and skips DDL entirely.
 	if migrationSkippedByEnv() {
+		// Read-only version check: a newer database still refuses startup,
+		// but nothing is written under the runtime identity.
+		if err := d.checkSchemaVersionReadOnly(context.Background()); err != nil {
+			sqlDB.Close()
+			return nil, err
+		}
 		return d, nil
 	}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
 	err = withSchemaMigrationLock(context.Background(), sqlDB, func(conn *sql.Conn) error {
+		// Refuse a newer database before replaying this binary's DDL over it.
+		if err := d.checkSchemaNotTooNew(context.Background()); err != nil {
+			return err
+		}
 		if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
+		}
+		if err := d.recordSchemaVersion(context.Background()); err != nil {
+			return err
 		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)

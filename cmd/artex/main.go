@@ -53,6 +53,20 @@ func main() {
 }
 
 func run() int {
+	// Subcommands run and exit without starting the backend. They dispatch
+	// before flag parsing so their own flags are theirs alone.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "benchmark": // `artex benchmark list|validate|run|compare|report`
+			return benchmark.Run(os.Args[2:])
+		case "diagnostics": // `artex diagnostics summary|run|task|metrics`
+			return cmdDiagnostics(os.Args[2:])
+		case "backup": // `artex backup [-o FILE] [-data DIR] [-db-only]`
+			return cmdBackup(os.Args[2:])
+		case "restore": // `artex restore [-force] -yes ARCHIVE`
+			return cmdRestore(os.Args[2:])
+		}
+	}
 	var (
 		addr    = flag.String("addr", "127.0.0.1:8787", "HTTP listen address (loopback by default; a wider bind needs ARTEX_ALLOW_NONLOOPBACK_BIND=1)")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
@@ -78,17 +92,6 @@ func run() int {
 	if err := validateDataDir(*dataDir, config.BaseDir()); err != nil {
 		fmt.Fprintln(os.Stderr, "startup refused:", err)
 		return 1
-	}
-
-	// Benchmark subcommand (Phase IX.1): `artex benchmark list|validate|run|compare|report`.
-	// Runs the benchmark engine and exits without starting the backend.
-	if len(os.Args) > 1 && os.Args[1] == "benchmark" {
-		return benchmark.Run(os.Args[2:])
-	}
-
-	// Diagnostics subcommand (Phase IX.2.3): `artex diagnostics summary|run|task|metrics`.
-	if len(os.Args) > 1 && os.Args[1] == "diagnostics" {
-		return cmdDiagnostics(os.Args[2:])
 	}
 
 	// Enable process-wide telemetry (Phase IX.2.3) when a dir is configured.

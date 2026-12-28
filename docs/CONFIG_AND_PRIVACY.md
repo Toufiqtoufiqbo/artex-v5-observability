@@ -8,8 +8,21 @@
 | `ARTEX_DB_STATEMENT_TIMEOUT` | Per-statement PostgreSQL timeout (duration like `30s`, plain seconds, or `0` to disable). Default `60s`; a `statement_timeout` already in the DSN wins over the default, this variable wins over both. Schema migration and long archive transactions are exempt. | optional |
 | `ARTEX_DB_LOCK_TIMEOUT` | Per-lock-wait PostgreSQL timeout, same format and precedence as above. Default `30s`. | optional |
 | `ARTEX_TELEMETRY_DIR` | Enables execution telemetry and sets JSONL/events dir | optional |
-| `ARTEX_TRUSTED_PROXY_PEERS` | Reverse-proxy peers (IPs/CIDRs) whose `X-Forwarded-Proto` / `X-Forwarded-Host` are honoured for browser-origin validation. Default `127.0.0.1,::1`; empty trusts none. | optional |
+| `ARTEX_TRUSTED_PROXY_PEERS` | Reverse-proxy peers (IPs/CIDRs) whose `X-Forwarded-Proto` / `X-Forwarded-Host` are honoured for browser-origin validation. Default (unset or empty) `127.0.0.1,::1` — there is currently no spelling for "trust no peer"; set it to the proxy's IP/CIDR when the proxy is not on the same host. | optional |
 | `ARTEX_AUTH_ORIGINS` | Extra browser origins allowed to use cookie auth on state-changing API requests (comma-separated absolute origins). Default empty. | optional |
+| `ARTEX_ALLOW_LOCAL_SHELL` | `1` enables host execution surfaces: Bash tool, custom command/script tools, and MCP **stdio** servers. Default off (fail-closed). Only enable when everyone who can configure tools/MCP is trusted with host code execution; MCP management itself is admin-only. | optional |
+| `ARTEX_ALLOW_PLATFORM_TOOLS` | `1` enables LLM-facing platform tools (`create_mcp`, `create_custom_tool`, `create_skill`, `delete_assets_by_host`, …). Default off so a prompt-injected agent cannot persist host configuration; calls are audit-logged when enabled. | optional |
+| `ARTEX_TRUSTED_PROVIDER_HOSTS` | Hosts (`host` or `host:port`, comma-separated) LLM connection tests may dial. Empty refuses all connection tests; metadata addresses are always refused. | optional |
+| `ARTEX_CUSTOM_TOOL_HTTP_TEST_HOSTS` | Same allowlist for HTTP custom-tool test runs. Empty refuses all test runs. | optional |
+| `ARTEX_MCP_ALLOWED_HOSTS` | Allowlist for remote MCP (http/sse) destinations. | optional |
+| `ARTEX_MCP_INSECURE_HOSTS` | Hosts for which MCP TLS verification may be skipped (self-signed); ignored for other hosts. | optional |
+| `ARTEX_EGRESS_ALLOWLIST` | Egress hosts for the traffic-recording proxy. Empty = deny-all capture (proxied tool requests fail 502). | optional |
+| `ARTEX_ALLOW_NONLOOPBACK_BIND` | `1` permits binding wider than loopback (Docker sets it inside the container; compose still publishes loopback only). Empty-host addresses (`:8787`) are refused regardless — spell the bind (`127.0.0.1:8787`, `0.0.0.0:8787`). | optional |
+
+In Docker, set these in `.env`: `docker-compose.yml` passes them through to
+the `artex` container explicitly. A variable present only in `.env` but not
+in the compose `environment:` block would be silently ignored, so a new
+operator variable must be added to both places.
 
 ## Least privilege
 - Migration role: applies `db/schema.sql` (DDL), used only at setup.
