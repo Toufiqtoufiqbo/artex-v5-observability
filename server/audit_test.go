@@ -316,11 +316,12 @@ func TestAuthEventsAudited(t *testing.T) {
 		t.Fatalf("logout: %d", out.Code)
 	}
 
-	// Disabled account login attempt is recorded as 403.
+	// Disabled account login attempt responds with the generic 401 (no
+	// account-state oracle) and is audited with that same 401.
 	if _, err := pg.UpdateUser(bob.ID, pgdb.UserPatch{Disabled: boolPtr(true)}); err != nil {
 		t.Fatal(err)
 	}
-	if rec := login("bob", "bobpass123"); rec.Code != http.StatusForbidden {
+	if rec := login("bob", "bobpass123"); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("disabled login: %d", rec.Code)
 	}
 
@@ -332,7 +333,7 @@ func TestAuthEventsAudited(t *testing.T) {
 		actor, role, path string
 		status            int
 	}{
-		{"bob", pgdb.RoleViewer, "/api/auth/login", http.StatusForbidden},
+		{"bob", pgdb.RoleViewer, "/api/auth/login", http.StatusUnauthorized},
 		{"bob", pgdb.RoleViewer, "/api/auth/logout", http.StatusOK},
 		{"bob", pgdb.RoleViewer, "/api/auth/login", http.StatusOK},
 		{"ghost", "", "/api/auth/login", http.StatusUnauthorized},

@@ -71,5 +71,7 @@ embeds under `server/webui/dist`.
 - Every change lands through a pull request with `go build ./...`, `go vet ./...`
   and the relevant `go test` packages green.
 - Security fixes never wait for a release train.
-- Database-backed tests must skip cleanly when `ARTEX_PG_DSN` is unset, so the
-  suite stays hermetic on a machine without PostgreSQL.
+- Database-backed tests must skip cleanly when no database is configured
+  (neither `ARTEX_PG_DSN` nor a config file), so the suite stays hermetic on a
+  machine without PostgreSQL. A configured database that cannot be opened is
+  a failure, not a skip — CI must never pass by silently skipping.

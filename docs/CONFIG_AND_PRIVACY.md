@@ -5,6 +5,8 @@
 |---|---|---|
 | `ARTEX_PG_DSN` | PostgreSQL DSN for app runtime (restricted role) | yes for server/benchmarks |
 | `ARTEX_DB_SKIP_MIGRATION` | `1` = skip auto schema application (use when migration already ran) | optional |
+| `ARTEX_DB_STATEMENT_TIMEOUT` | Per-statement PostgreSQL timeout (duration like `30s`, plain seconds, or `0` to disable). Default `60s`; a `statement_timeout` already in the DSN wins over the default, this variable wins over both. Schema migration and long archive transactions are exempt. | optional |
+| `ARTEX_DB_LOCK_TIMEOUT` | Per-lock-wait PostgreSQL timeout, same format and precedence as above. Default `30s`. | optional |
 | `ARTEX_TELEMETRY_DIR` | Enables execution telemetry and sets JSONL/events dir | optional |
 | `ARTEX_TRUSTED_PROXY_PEERS` | Reverse-proxy peers (IPs/CIDRs) whose `X-Forwarded-Proto` / `X-Forwarded-Host` are honoured for browser-origin validation. Default `127.0.0.1,::1`; empty trusts none. | optional |
 | `ARTEX_AUTH_ORIGINS` | Extra browser origins allowed to use cookie auth on state-changing API requests (comma-separated absolute origins). Default empty. | optional |

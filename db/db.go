@@ -74,6 +74,20 @@ func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sq
 		return err
 	}
 	defer conn.Close()
+	// Schema DDL is exempt from the pool timeouts (see timeouts.go): the whole
+	// schema replays in one statement and the advisory-lock wait must outlast
+	// a concurrent instance's migration. Reset before the connection returns
+	// to the pool so runtime queries keep their bounds.
+	if _, err := conn.ExecContext(ctx, `SET statement_timeout = 0`); err != nil {
+		return fmt.Errorf("exempt schema migration from statement timeout: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `SET lock_timeout = 0`); err != nil {
+		return fmt.Errorf("exempt schema migration from lock timeout: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `RESET statement_timeout`)
+		_, _ = conn.ExecContext(context.Background(), `RESET lock_timeout`)
+	}()
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLockKey); err != nil {
 		return fmt.Errorf("advisory lock: %w", err)
 	}
@@ -89,6 +103,15 @@ func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sq
 // mutually exclusive with startup DDL while allowing ordinary runtime queries
 // to continue normally.
 func coordinateWithSchemaMigration(tx *sql.Tx) error {
+	// These are the long, multi-table archive transactions: exempt them from
+	// the pool statement/lock timeouts (see timeouts.go) for this transaction
+	// only, including the advisory-lock wait itself.
+	if _, err := tx.Exec(`SET LOCAL statement_timeout = 0`); err != nil {
+		return fmt.Errorf("exempt archive transaction from statement timeout: %w", err)
+	}
+	if _, err := tx.Exec(`SET LOCAL lock_timeout = 0`); err != nil {
+		return fmt.Errorf("exempt archive transaction from lock timeout: %w", err)
+	}
 	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, schemaMigrationLockKey); err != nil {
 		return fmt.Errorf("coordinate with schema migration: %w", err)
 	}
@@ -147,7 +170,11 @@ func Open(dsn string) (*DB, error) {
 	if err := ensureDatabase(dsn); err != nil {
 		return nil, err
 	}
-	sqlDB, err := sql.Open("pgx", dsn)
+	timedDSN, err := withDBTimeouts(dsn)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := sql.Open("pgx", timedDSN)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +188,10 @@ func Open(dsn string) (*DB, error) {
 	sqlDB.SetMaxIdleConns(maxOpenConns)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
-	if err := sqlDB.Ping(); err != nil {
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	pingErr := sqlDB.PingContext(pingCtx)
+	pingCancel()
+	if err := pingErr; err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}

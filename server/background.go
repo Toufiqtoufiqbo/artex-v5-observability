@@ -1,6 +1,9 @@
 package server
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 // backgroundTasks tracks server-owned goroutines that can still touch
 // PostgreSQL or the traffic store while Manager.Close releases them.
@@ -67,6 +70,34 @@ func (b *backgroundTasks) Shutdown() {
 	b.closed = true
 	b.mu.Unlock()
 	b.wg.Wait()
+}
+
+// ShutdownTimeout is Shutdown bounded by d: it reports whether every routine
+// finished in time. A routine stuck in an unbounded call (the failure mode
+// the DB statement timeout now also guards) must not hang process exit
+// forever; on timeout the caller logs and proceeds, and the join goroutine
+// is left behind with the process. A non-positive d waits unbounded.
+func (b *backgroundTasks) ShutdownTimeout(d time.Duration) bool {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	if d <= 0 {
+		b.wg.Wait()
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		b.wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // activeCount reports registered routines that have not finished. It exists

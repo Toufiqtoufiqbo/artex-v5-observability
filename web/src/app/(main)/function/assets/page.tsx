@@ -602,7 +602,13 @@ export default function AssetsPage() {
             onToggleAll={(ids) => toggleSelectAll(ids)}
           >
             {slice(tabData("service")).map((a) => {
-              const isHttp = a.service_type === "http";
+              // Only http(s) URLs become links: a stored javascript:/data: URL
+              // must never render as a clickable href (stored XSS defence in
+              // depth; the API also rejects non-http schemes at write time).
+              const isHttp =
+                a.service_type === "http" &&
+                !!a.url &&
+                /^https?:\/\//i.test(a.url);
               const svc = a.service_name || (isHttp ? "http" : "") || a.service_type || "";
               let domainCell: React.ReactNode = "—";
               if (isHttp && a.url) {
