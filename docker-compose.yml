@@ -15,11 +15,13 @@ services:
     restart: unless-stopped
 
   artex:
-    # Built from this repository (see README "Docker"). The image only packages
-    # a prebuilt Linux binary at dist/<arch>/artex, so build that first.
+    # Published to GHCR on every release tag (see README "Docker"):
+    # `docker compose pull` fetches it; `docker compose build` builds this
+    # repository locally instead (the image only packages a prebuilt Linux
+    # binary at dist/<arch>/artex, so build that first for a local build).
     build:
       context: .
-    image: artex:${ARTEX_TAG:-local}
+    image: ${ARTEX_IMAGE:-ghcr.io/toufiqtoufiqbo/artex-v5}:${ARTEX_TAG:-latest}
     depends_on:
       postgres:
         condition: service_healthy

@@ -350,10 +350,10 @@ multi-user install.
   `ARTEX_ALLOW_LOCAL_SHELL`, `ARTEX_EGRESS_ALLOWLIST`,
   `ARTEX_DB_STATEMENT_TIMEOUT`, `ARTEX_DB_LOCK_TIMEOUT`). Before this, values
   set in `.env` for these were silently ignored by the container.
-- `ARTEX_TAG` in `.env` only names the locally built image
-  (`artex:${ARTEX_TAG:-local}`); no Docker Hub image is published yet, so
-  `docker compose pull` / `./update.sh` Docker mode cannot fetch a release
-  image until the registry job is configured. Build from the repository as
+- `ARTEX_IMAGE` / `ARTEX_TAG` in `.env` select the image
+  (`ghcr.io/toufiqtoufiqbo/artex-v5:${ARTEX_TAG:-latest}` by default);
+  release tags publish to GHCR, so `docker compose pull` fetches the
+  published image. To run a local build instead, build from the repository as
   in the Docker section above.
 - Shutdown is bounded: `docker compose stop` now completes within the grace
   period instead of hanging until SIGKILL, and the scheduler persists state

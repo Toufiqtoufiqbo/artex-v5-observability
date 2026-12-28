@@ -50,7 +50,7 @@ ARTEX is a self-hosted, LLM multi-agent autonomous penetration-testing platform.
 
 - **Development line:** ARTEX v5 (phases IX.1 – IX.2.4).
 - **Reported verification:** offline detection benchmark 7/7 with TP=4 and FP=0; planning benchmark 8/8 with zero inflation (see [`reports/`](reports/) and [`QUICKSTART.md`](QUICKSTART.md)).
-- **Releases:** tagged GitHub releases are published (5 platform zips + `SHA256SUMS` per release; `v0.1.0` verified end to end). No Docker Hub image is published yet — Docker installs build this repository's image locally (see Docker below).
+- **Releases:** tagged GitHub releases are published (5 platform zips + `SHA256SUMS` per release; `v0.1.0` verified end to end). Docker images are published to GHCR (`ghcr.io/toufiqtoufiqbo/artex-v5`) on every release tag; local builds from this repository also work (see Docker below).
 
 These results are those of the repository's own reports and have not been independently re-verified by the upstream project.
 
