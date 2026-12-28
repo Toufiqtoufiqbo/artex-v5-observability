@@ -236,7 +236,7 @@ func (s *Server) wsListFilter(w http.ResponseWriter, r *http.Request, rel string
 		return out, true
 	}
 	segs := wsSegments(rel)
-	keep := func(name string) bool { return false }
+	var keep func(name string) bool
 	switch {
 	case len(segs) == 0:
 		keep = func(name string) bool { return name == "tasks" || name == "sessions" }
