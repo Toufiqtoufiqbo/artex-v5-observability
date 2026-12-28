@@ -40,7 +40,7 @@ jobs:
           - { goos: windows, goarch: amd64 }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           # Must track go.mod's minimum (1.26.12): every earlier 1.26.x
           # carries the net/http + mime/multipart CVEs the govulncheck gate
