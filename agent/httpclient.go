@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,26 +29,89 @@ const (
 // Session state
 //
 // Two layers, deliberately separate:
-//   - a shared cookie jar: Set-Cookie from any call is replayed automatically on
+//   - a cookie jar: Set-Cookie from any call is replayed automatically on
 //     later calls to the same host, so one login authenticates everything after.
 //   - a per-host header store: lets an agent pin Authorization / X-API-Key once
 //     instead of threading it through every probe.
-// Both are process-wide on purpose: a task is one engagement, one identity.
+//
+// Both layers are keyed by the run that owns them — one task, or one chat
+// conversation — mirroring the per-task scope store (scopecheck.go). A task is
+// one engagement, one identity; two concurrent tasks (possibly different
+// owners) against the same target must never inherit each other's cookies or
+// pinned Authorization. Callers with no task/conversation identity (tests,
+// non-worker paths) share the legacy "" bucket, exactly like the scope store.
 // ---------------------------------------------------------------------------
 
-var (
-	jarOnce   sync.Once
-	jarShared http.CookieJar
+// targetSession is one run's cookie jar + pinned per-host headers.
+type targetSession struct {
+	jar     http.CookieJar
+	headers map[string]map[string]string // host -> header -> value
+}
 
-	sessMu      sync.RWMutex
-	sessHeaders = map[string]map[string]string{} // host -> header -> value
+var (
+	sessMu   sync.RWMutex
+	sessions = map[string]*targetSession{} // owner key -> session
 )
 
-func sessionJar() http.CookieJar {
-	jarOnce.Do(func() {
-		jarShared, _ = cookiejar.New(nil)
-	})
-	return jarShared
+// sessionOwnerKey resolves which run's session a call belongs to from the
+// RunInfo on ctx: task runs key by task id, chat runs by conversation
+// session id, everything else falls into the legacy "" bucket.
+func sessionOwnerKey(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ri := RunInfoFrom(ctx)
+	if ri.TaskID > 0 {
+		return "task:" + strconv.FormatInt(ri.TaskID, 10)
+	}
+	if id := strings.TrimSpace(ri.SessionID); id != "" {
+		return "chat:" + id
+	}
+	return ""
+}
+
+// sessionFor returns (creating on first use) the session for an owner key.
+// Callers must hold sessMu for writing, or use sessionJarFor / the header
+// accessors below which lock correctly.
+func sessionFor(owner string) *targetSession {
+	s, ok := sessions[owner]
+	if !ok {
+		jar, _ := cookiejar.New(nil)
+		s = &targetSession{jar: jar, headers: map[string]map[string]string{}}
+		sessions[owner] = s
+	}
+	return s
+}
+
+func sessionJarFor(ctx context.Context) http.CookieJar {
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	return sessionFor(sessionOwnerKey(ctx)).jar
+}
+
+// ClearTargetSessionForTask drops a task's cookies and pinned headers. It is
+// called when the task's scope is cleared (task done/deleted), so a later
+// task can never inherit a finished engagement's identity.
+func ClearTargetSessionForTask(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	sessMu.Lock()
+	delete(sessions, "task:"+strconv.FormatInt(taskID, 10))
+	sessMu.Unlock()
+}
+
+// ClearTargetSessionForChat drops a conversation's cookies and pinned
+// headers (conversation deleted). sessionID is the chat session id
+// ("conv-<id>") carried in RunInfo.
+func ClearTargetSessionForChat(sessionID string) {
+	id := strings.TrimSpace(sessionID)
+	if id == "" {
+		return
+	}
+	sessMu.Lock()
+	delete(sessions, "chat:"+id)
+	sessMu.Unlock()
 }
 
 func sessionKey(rawURL string) string {
@@ -58,20 +122,35 @@ func sessionKey(rawURL string) string {
 	return strings.ToLower(u.Host)
 }
 
-func setSessionHeaders(host string, h map[string]string) {
+func setSessionHeaders(ctx context.Context, host string, h map[string]string) {
 	sessMu.Lock()
 	defer sessMu.Unlock()
+	s := sessionFor(sessionOwnerKey(ctx))
 	if h == nil {
-		delete(sessHeaders, host)
+		delete(s.headers, host)
 		return
 	}
-	sessHeaders[host] = h
+	s.headers[host] = h
 }
 
-func getSessionHeaders(host string) map[string]string {
+// clearSessionHeaders drops every pinned header of the caller's own session
+// (Session tool "clear" without a host) — never another run's.
+func clearSessionHeaders(ctx context.Context) {
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	if s, ok := sessions[sessionOwnerKey(ctx)]; ok {
+		s.headers = map[string]map[string]string{}
+	}
+}
+
+func getSessionHeaders(ctx context.Context, host string) map[string]string {
 	sessMu.RLock()
 	defer sessMu.RUnlock()
-	src := sessHeaders[host]
+	s, ok := sessions[sessionOwnerKey(ctx)]
+	if !ok {
+		return nil
+	}
+	src := s.headers[host]
 	if len(src) == 0 {
 		return nil
 	}
@@ -95,13 +174,16 @@ func sessionHeaderNames(h map[string]string) []string {
 	return names
 }
 
-// allSessionHostNames maps host → sorted pinned header names (never values).
-func allSessionHostNames() map[string][]string {
+// allSessionHostNames maps host → sorted pinned header names (never values)
+// for the caller's own session only.
+func allSessionHostNames(ctx context.Context) map[string][]string {
 	sessMu.RLock()
 	defer sessMu.RUnlock()
-	out := make(map[string][]string, len(sessHeaders))
-	for k, v := range sessHeaders {
-		out[k] = sessionHeaderNames(v)
+	out := map[string][]string{}
+	if s, ok := sessions[sessionOwnerKey(ctx)]; ok {
+		for k, v := range s.headers {
+			out[k] = sessionHeaderNames(v)
+		}
 	}
 	return out
 }
@@ -147,7 +229,7 @@ type httpResult struct {
 }
 
 // doHTTP is the single transport used by HTTPRequest, the differential oracles
-// and the crawler. Centralising it is what makes the shared session apply
+// and the crawler. Centralising it is what makes the per-run session apply
 // everywhere instead of only to tools that remembered to wire a jar.
 // dialFn is the process dial function used by the transport (VIII.2.2 network
 // boundary accounting). Tests replace it to count attempted connections —
@@ -338,7 +420,7 @@ func doHTTP(ctx context.Context, c httpCall) (*httpResult, error) {
 
 	// Session defaults first (per host), then explicit call headers override them.
 	if !c.NoSessionHeaders {
-		for k, v := range getSessionHeaders(sessionKey(rawURL)) {
+		for k, v := range getSessionHeaders(ctx, sessionKey(rawURL)) {
 			if k == "" {
 				continue
 			}
@@ -388,7 +470,7 @@ func doHTTP(ctx context.Context, c httpCall) (*httpResult, error) {
 	}
 	client := &http.Client{Transport: tr, Timeout: timeout}
 	if !c.NoJar {
-		client.Jar = sessionJar()
+		client.Jar = sessionJarFor(ctx)
 	}
 	if !c.FollowRedirects {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error {

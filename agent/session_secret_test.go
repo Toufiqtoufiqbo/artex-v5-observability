@@ -17,11 +17,11 @@ import (
 
 func TestSessionToolNeverEchoesHeaderValues(t *testing.T) {
 	sessMu.Lock()
-	sessHeaders = map[string]map[string]string{}
+	sessions = map[string]*targetSession{}
 	sessMu.Unlock()
 	t.Cleanup(func() {
 		sessMu.Lock()
-		sessHeaders = map[string]map[string]string{}
+		sessions = map[string]*targetSession{}
 		sessMu.Unlock()
 	})
 
@@ -125,11 +125,11 @@ func TestRedactLoginBody(t *testing.T) {
 // A failed login that quotes a token-shaped message must not become a session.
 func TestLoginDoesNotPinTokenFromFailedLogin(t *testing.T) {
 	sessMu.Lock()
-	sessHeaders = map[string]map[string]string{}
+	sessions = map[string]*targetSession{}
 	sessMu.Unlock()
 	t.Cleanup(func() {
 		sessMu.Lock()
-		sessHeaders = map[string]map[string]string{}
+		sessions = map[string]*targetSession{}
 		sessMu.Unlock()
 	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -152,7 +152,7 @@ func TestLoginDoesNotPinTokenFromFailedLogin(t *testing.T) {
 	if strings.Contains(out, "authenticated=true") {
 		t.Fatalf("a 401 login must not report authenticated: %s", out)
 	}
-	if h := getSessionHeaders(sessionKey(srv.URL)); len(h) > 0 {
+	if h := getSessionHeaders(context.Background(), sessionKey(srv.URL)); len(h) > 0 {
 		t.Fatalf("a failed login pinned a session header: %v", h)
 	}
 }

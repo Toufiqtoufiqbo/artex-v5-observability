@@ -390,8 +390,14 @@ CREATE TABLE IF NOT EXISTS users (
     disabled      BOOLEAN NOT NULL DEFAULT false,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_login_at TIMESTAMPTZ
+    last_login_at TIMESTAMPTZ,
+    token_version BIGINT NOT NULL DEFAULT 0
 );
+-- JWT revocation: bumping token_version invalidates every token issued for
+-- the account before the bump (password/role/disabled change, logout-all).
+-- Additive for existing installs; existing rows start at 0, matching the
+-- version claim absent (0) in tokens issued before this column existed.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version BIGINT NOT NULL DEFAULT 0;
 -- Usernames are unique case-insensitively but keep the operator's chosen case.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(lower(username));
 DROP TRIGGER IF EXISTS trg_users_upd ON users;

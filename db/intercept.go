@@ -266,9 +266,17 @@ func firstAudit(audits []*InterceptAudit) any {
 }
 
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)
-// joined with conversation and rule info.
-func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
-	rows, err := d.Query(approvalRowSelect+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
+// joined with conversation and rule info. A non-empty ownerUsername restricts
+// to rows that account owns (see interceptOwnerCondition), applied in SQL so
+// the limit counts visible rows only.
+func (d *DB) ListAllIntercepts(limit int, ownerUsername string) ([]InterceptApprovalRow, error) {
+	where, args := "", []any{}
+	if strings.TrimSpace(ownerUsername) != "" {
+		args = append(args, strings.TrimSpace(ownerUsername))
+		where = " WHERE " + interceptOwnerCondition(len(args))
+	}
+	args = append(args, limit)
+	rows, err := d.Query(approvalRowSelect+where+` ORDER BY ip.created_at DESC, ip.id DESC LIMIT $`+fmt.Sprint(len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -285,11 +293,39 @@ func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
 }
 
 // InterceptApprovalFilter combines exact status and decision-source filters.
-// Empty fields include all values.
+// Empty fields include all values. OwnerUsername, when set, restricts to rows
+// owned by that account — in SQL, before pagination, so page contents and
+// the total both count only visible rows.
 type InterceptApprovalFilter struct {
 	Status         string
 	DecisionSource string
+	OwnerUsername  string
 }
+
+// interceptOwnerCondition is the SQL form of the server's interceptOwner +
+// taskVisibleTo rule, with the username bound at placeholder $n: a row with
+// a task ref is owned by that task's owner (registry id first, exploration
+// id only when no registry id matches — same precedence as TaskOwnerForRef);
+// otherwise by its conversation's owner. Ownerless/unattributed rows match
+// nobody, so they stay admin-only. Username comparison is case-insensitive
+// and an empty stored owner never matches.
+func interceptOwnerCondition(n int) string {
+	p := "$" + fmt.Sprint(n)
+	return `(
+  (ip.task_id IS NOT NULL AND btrim(ip.task_id) <> '' AND EXISTS (
+     SELECT 1 FROM tasks t
+     WHERE (t.id::text = btrim(ip.task_id)
+            OR (t.exploration_id::text = btrim(ip.task_id)
+                AND NOT EXISTS (SELECT 1 FROM tasks t2 WHERE t2.id::text = btrim(ip.task_id))))
+       AND COALESCE(t.owner_username,'') <> ''
+       AND lower(t.owner_username) = lower(` + p + `)))
+  OR
+  ((ip.task_id IS NULL OR btrim(ip.task_id) = '') AND ip.conversation_id IS NOT NULL AND EXISTS (
+     SELECT 1 FROM conversations c2
+     WHERE c2.id = ip.conversation_id
+       AND COALESCE(c2.owner_username,'') <> ''
+       AND lower(c2.owner_username) = lower(` + p + `)))
+)`}
 
 // ListAllInterceptsPage returns one 1-based page and the total matching count.
 func (d *DB) ListAllInterceptsPage(page, size int, filter InterceptApprovalFilter) ([]InterceptApprovalRow, int, error) {
@@ -342,6 +378,10 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 	add("ip.task_id", taskID)
 	add("ip.status", filter.Status)
 	add(approvalDecisionSource, filter.DecisionSource)
+	if owner := strings.TrimSpace(filter.OwnerUsername); owner != "" {
+		args = append(args, owner)
+		conditions = append(conditions, interceptOwnerCondition(len(args)))
+	}
 	where := ""
 	if len(conditions) > 0 {
 		where = " WHERE " + strings.Join(conditions, " AND ")

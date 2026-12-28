@@ -137,8 +137,19 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 // admin / operator / viewer. The role is resolved from the users table on each
 // request while accounts exist (see requireAuth), so this claim is only the
 // fallback for deployments and tests without an account row.
+//
+// UID + TokenVersion are the revocation binding: while accounts exist, a
+// token is accepted only for the exact account row it was issued to and only
+// while its version still matches users.token_version. Password, role and
+// disabled changes bump the version (db/users.go), as do logout-all and the
+// admin revoke-sessions endpoint, so a stolen 7-day token dies with the
+// first credential change instead of living out its TTL. Tokens issued
+// before this binding existed carry uid=0/tv=0 and stay valid until the
+// account's first bump — upgrading does not log everyone out.
 type authClaims struct {
-	Role string `json:"role,omitempty"`
+	Role         string `json:"role,omitempty"`
+	UID          int64  `json:"uid,omitempty"`
+	TokenVersion int64  `json:"tv,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -148,20 +159,44 @@ func signJWT(key []byte) (string, error) {
 	return signJWTFor(key, "ARTEX", db.RoleAdmin)
 }
 
-// signJWTFor issues a 7-day HS256 token for one named user with a role.
+// signJWTFor issues a 7-day HS256 token for one named user with a role,
+// without the revocation binding (legacy token and tests).
 func signJWTFor(key []byte, username, role string) (string, error) {
+	return signJWTClaims(key, username, role, 0, 0)
+}
+
+// signJWTForUser issues a token bound to one account row and its current
+// token_version; see authClaims.
+func signJWTForUser(key []byte, u *db.User) (string, error) {
+	return signJWTClaims(key, u.Username, u.Role, u.ID, u.TokenVersion)
+}
+
+func signJWTClaims(key []byte, username, role string, uid, tokenVersion int64) (string, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		username = "ARTEX"
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
-		Role: role,
+		Role:         role,
+		UID:          uid,
+		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   username,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}).SignedString(key)
+}
+
+// tokenRevokedFor reports whether claims no longer match the account row:
+// issued to a different row (deleted + recreated username) or superseded by
+// a token_version bump. Pre-binding tokens (uid=0, tv=0) match a row that
+// has never been bumped.
+func tokenRevokedFor(claims *authClaims, u *db.User) bool {
+	if claims.UID != 0 && claims.UID != u.ID {
+		return true
+	}
+	return claims.TokenVersion != u.TokenVersion
 }
 
 // parseJWT validates the signature, algorithm and expiry and returns the claims.
@@ -579,6 +614,46 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	s.writeAudit(r, actor, role, http.StatusOK)
 }
 
+// POST /api/auth/logout-all — revokes every session of the caller's account
+// (token_version bump), including this one, and clears the cookies. This is
+// the "my token may be stolen" button: afterwards only a fresh password
+// login mints a working token. Exempt from requireAuth like the rest of
+// /api/auth/*, so the token is validated here.
+func (s *Server) authLogoutAll(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserOrigin(w, r) {
+		return
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	claims, ok := parseJWT(extractToken(r), s.jwtKey)
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	username := strings.TrimSpace(claims.Subject)
+	if username == "" {
+		username = "ARTEX"
+	}
+	u, err := pg.GetUserByUsername(username)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if u == nil || u.Disabled || tokenRevokedFor(claims, u) {
+		writeErr(w, 401, "用户不存在或已停用")
+		return
+	}
+	if _, err := pg.RevokeUserTokens(u.ID); err != nil {
+		writeErr(w, 500, "保存失败: "+err.Error())
+		return
+	}
+	clearAuthCookies(w)
+	writeJSON(w, 200, map[string]any{"ok": true})
+	s.writeAudit(r, u.Username, u.Role, http.StatusOK)
+}
+
 // requireAuth wraps h with JWT validation, resolves the principal and enforces
 // the role policy (see roleAllows). /api/auth/* and /api/health are exempt.
 //
@@ -613,7 +688,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			}
 		}
 		if s.m != nil && s.m.pg != nil {
-			u, err := resolveAuthAccount(s.m.pg, username)
+			u, err := resolveAuthAccount(s.m.pg, username, claims)
 			if errors.Is(err, errAccountBlocked) {
 				s.writeAudit(r, username, role, http.StatusUnauthorized)
 				writeErr(w, 401, "用户不存在或已停用")
@@ -643,20 +718,22 @@ var errAccountBlocked = errors.New("account missing or disabled")
 // resolveAuthAccount resolves the token's username against the users table.
 //
 //   - Accounts exist and the row is enabled → return that row (authoritative
-//     role/display name).
-//   - Accounts exist and the row is missing or disabled → errAccountBlocked.
+//     role/display name), unless the token was revoked (stale token_version
+//     or issued to a previous row with this username).
+//   - Accounts exist and the row is missing, disabled or revoked →
+//     errAccountBlocked.
 //   - No accounts exist at all → (nil, nil), so callers fall back to the token's
 //     own claims (legacy tokens, and tests whose database has no auth rows).
 //
 // It looks the row up first and only counts when that lookup misses, so the
 // common authenticated request costs one query instead of two.
-func resolveAuthAccount(pg *db.DB, username string) (*db.User, error) {
+func resolveAuthAccount(pg *db.DB, username string, claims *authClaims) (*db.User, error) {
 	u, err := pg.GetUserByUsername(username)
 	if err != nil {
 		return nil, err
 	}
 	if u != nil {
-		if u.Disabled {
+		if u.Disabled || tokenRevokedFor(claims, u) {
 			return nil, errAccountBlocked
 		}
 		return u, nil
@@ -746,7 +823,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	tok, err := signJWTFor(s.jwtKey, u.Username, u.Role)
+	tok, err := signJWTForUser(s.jwtKey, u)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
@@ -783,7 +860,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if u == nil || u.Disabled {
+	if u == nil || u.Disabled || tokenRevokedFor(claims, u) {
 		writeErr(w, 401, "用户不存在或已停用")
 		return
 	}
@@ -815,7 +892,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	// Compare-and-swap so a concurrent password change cannot be silently
 	// overwritten by a check-then-write race.
-	swapped, err := pg.SetUserOwnPassword(u.ID, u.PasswordHash, string(newHash))
+	newVersion, swapped, err := pg.SetUserOwnPassword(u.ID, u.PasswordHash, string(newHash))
 	if err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
@@ -824,6 +901,12 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.writeAudit(r, u.Username, u.Role, http.StatusConflict)
 		writeErr(w, 409, "密码已被并发修改，请重新登录")
 		return
+	}
+	// The change revoked every other session; re-issue this one at the new
+	// version so the user who just proved the old password stays logged in.
+	u.TokenVersion = newVersion
+	if tok, err := signJWTForUser(s.jwtKey, u); err == nil {
+		setAuthCookies(w, r, tok)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 	s.writeAudit(r, u.Username, u.Role, http.StatusOK)
@@ -845,7 +928,7 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 	role := strings.TrimSpace(claims.Role)
 	display := ""
 	if s.m != nil && s.m.pg != nil {
-		u, err := resolveAuthAccount(s.m.pg, username)
+		u, err := resolveAuthAccount(s.m.pg, username, claims)
 		if errors.Is(err, errAccountBlocked) {
 			writeErr(w, 401, "用户不存在或已停用")
 			return
@@ -898,6 +981,16 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	if username == "" {
 		username = "ARTEX"
 	}
+	// Per-account bucket: rotating source IPs does not reset the count for
+	// one targeted account. A request from the account's last known-good
+	// login IP bypasses this bucket (the per-IP bucket above still applies),
+	// so an attacker elsewhere cannot lock the owner out of their own
+	// account — the classic account-lockout DoS.
+	if remain, blocked := s.accountLoginBlocked(username, key); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(int(remain.Seconds())+1))
+		writeErr(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+		return
+	}
 	u, err := pg.GetUserByUsername(username)
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
@@ -908,24 +1001,33 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		// time as a wrong password and does not confirm which accounts exist.
 		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
 		s.recordLoginFailure(key)
+		s.recordAccountLoginFailure(username)
 		s.writeAudit(r, username, "", http.StatusUnauthorized)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
 	if u.Disabled {
-		s.writeAudit(r, u.Username, u.Role, http.StatusForbidden)
-		writeErr(w, 403, "账户已停用")
+		// Indistinguishable from a wrong password (dummy bcrypt + generic
+		// 401 + failure counting): a distinct "disabled" answer is an
+		// account-enumeration oracle.
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
+		s.recordLoginFailure(key)
+		s.recordAccountLoginFailure(username)
+		s.writeAudit(r, u.Username, u.Role, http.StatusUnauthorized)
+		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
 		s.recordLoginFailure(key)
+		s.recordAccountLoginFailure(username)
 		s.writeAudit(r, u.Username, u.Role, http.StatusUnauthorized)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
 	s.clearLoginFailures(key)
+	s.clearAccountLoginFailures(username, key)
 	_ = pg.TouchUserLogin(u.ID)
-	tok, err := signJWTFor(s.jwtKey, u.Username, u.Role)
+	tok, err := signJWTForUser(s.jwtKey, u)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
@@ -982,8 +1084,10 @@ const (
 )
 
 type loginAttempt struct {
-	count int
-	until time.Time
+	count    int
+	until    time.Time
+	lockouts int       // consecutive lockouts (account bucket backoff)
+	lastFail time.Time // last recorded failure (account bucket window)
 }
 
 func loginClientKey(r *http.Request) string {
@@ -1056,4 +1160,105 @@ func (s *Server) clearLoginFailures(key string) {
 	s.authMu.Lock()
 	delete(s.authFails, key)
 	s.authMu.Unlock()
+}
+
+// Per-account login throttling. The per-IP bucket alone is defeated by
+// rotating source addresses against one account (the admin username is
+// guessable), so failures also count against the account name itself,
+// from any source. Design choices against the lockout-DoS this creates:
+//
+//   - Higher threshold than per-IP (10 vs 5) and a short first lockout
+//     (60s), doubling per consecutive lockout up to 10 minutes: a distributed
+//     guessing run slows to a crawl, while a fat-fingered owner waits a
+//     minute, not an hour.
+//   - Attempts during a lockout are rejected without extending it, so the
+//     window always ends on schedule.
+//   - The account's last known-good login IP bypasses the account bucket
+//     (never the per-IP one): an attacker on other addresses cannot keep
+//     the owner locked out from the address they normally log in from. If
+//     the owner's address changes mid-attack they wait out at most the
+//     current window.
+//   - Any successful login resets the bucket and re-anchors the known-good
+//     IP. State is in-memory: a restart clears it, which is acceptable for
+//     a throttle (the per-IP floor and bcrypt cost remain).
+const (
+	accountLoginMaxFailures = 10
+	accountLoginBaseLockout = 60 * time.Second
+	accountLoginMaxLockout  = 10 * time.Minute
+	accountLoginWindow      = 15 * time.Minute
+)
+
+func accountLoginKey(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
+
+// accountLoginBlocked reports whether username is inside an account lockout
+// window for a request from clientKey.
+func (s *Server) accountLoginBlocked(username, clientKey string) (time.Duration, bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	k := accountLoginKey(username)
+	if good, ok := s.accountGoodIPs[k]; ok && good == clientKey {
+		return 0, false
+	}
+	a, ok := s.accountFails[k]
+	if !ok || a.until.IsZero() {
+		return 0, false
+	}
+	if remain := time.Until(a.until); remain > 0 {
+		return remain, true
+	}
+	// Window over: keep count/lockouts for backoff until the failure window
+	// itself goes quiet (see recordAccountLoginFailure).
+	a.until = time.Time{}
+	s.accountFails[k] = a
+	return 0, false
+}
+
+// recordAccountLoginFailure counts one failed attempt against the account
+// and opens a progressively longer lockout at the threshold.
+func (s *Server) recordAccountLoginFailure(username string) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if s.accountFails == nil {
+		s.accountFails = make(map[string]loginAttempt)
+	}
+	k := accountLoginKey(username)
+	now := time.Now()
+	a := s.accountFails[k]
+	if !a.lastFail.IsZero() && now.Sub(a.lastFail) > accountLoginWindow {
+		a = loginAttempt{} // quiet window: forget history and backoff
+	}
+	a.count++
+	a.lastFail = now
+	if a.count >= accountLoginMaxFailures {
+		a.lockouts++
+		d := accountLoginBaseLockout << (a.lockouts - 1)
+		if d > accountLoginMaxLockout || d <= 0 {
+			d = accountLoginMaxLockout
+		}
+		a.until = now.Add(d)
+		a.count = 0
+	}
+	s.accountFails[k] = a
+	if len(s.accountFails) > 4096 {
+		for key, v := range s.accountFails {
+			if now.Sub(v.lastFail) > accountLoginWindow {
+				delete(s.accountFails, key)
+			}
+		}
+	}
+}
+
+// clearAccountLoginFailures resets the account bucket after a successful
+// login and anchors clientKey as the account's known-good address.
+func (s *Server) clearAccountLoginFailures(username, clientKey string) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	k := accountLoginKey(username)
+	delete(s.accountFails, k)
+	if s.accountGoodIPs == nil {
+		s.accountGoodIPs = make(map[string]string)
+	}
+	s.accountGoodIPs[k] = clientKey
 }
