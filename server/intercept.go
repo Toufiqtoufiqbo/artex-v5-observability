@@ -305,8 +305,12 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
-		items, err := pg.ListAllIntercepts(200)
+	// Non-admins are owner-filtered in SQL, before LIMIT/pagination, so
+	// pages and totals count only rows they may see. Admins and actor-less
+	// legacy requests stay unfiltered.
+	filter.OwnerUsername = interceptHistoryOwner(r)
+	if q.Get("page") == "" && q.Get("size") == "" && filter.Status == "" && filter.DecisionSource == "" {
+		items, err := pg.ListAllIntercepts(200, filter.OwnerUsername)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -329,10 +333,9 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Owner filtering happens after pagination for non-admins, so a page may
-	// come back short and total stays the global count; rows themselves never
-	// leak. (A SQL-level owner filter is the follow-up if paging exactness
-	// matters more than the shared query.)
+	// Owner filtering already happened in SQL (filter.OwnerUsername); the
+	// post-filter below stays as defence in depth so a query bug can never
+	// leak another account's rows.
 	items, ok := filterInterceptRows(s, w, r, items, func(row db.InterceptApprovalRow) (*string, *int64) {
 		return row.TaskID, row.ConversationID
 	})
@@ -343,6 +346,16 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		items = []db.InterceptApprovalRow{}
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
+}
+
+// interceptHistoryOwner returns the username history must be restricted to,
+// or "" for admins / actor-less legacy requests (unrestricted).
+func interceptHistoryOwner(r *http.Request) string {
+	actor, actorOK := authUserFrom(r)
+	if !actorOK || actor.Role == db.RoleAdmin {
+		return ""
+	}
+	return actor.Username
 }
 
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {

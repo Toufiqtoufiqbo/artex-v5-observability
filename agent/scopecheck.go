@@ -127,7 +127,12 @@ func ClearTaskScope() { clearScope("") }
 
 // ClearTaskScopeForTask drops the scope of one task (VIII.4.2), so no state
 // can leak into a later task reusing this Worker.
-func ClearTaskScopeForTask(taskID int64) { clearScope(scopeKeyForTask(taskID)) }
+func ClearTaskScopeForTask(taskID int64) {
+	clearScope(scopeKeyForTask(taskID))
+	// The engagement is over: its target-session cookies/pinned headers die
+	// with its scope, so no later task inherits this identity.
+	ClearTargetSessionForTask(taskID)
+}
 
 // SeedTaskScopeFromStore loads a task's declared scope into the in-memory
 // per-task store. Every agent that may send network traffic for the task must

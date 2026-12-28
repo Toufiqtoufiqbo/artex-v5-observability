@@ -331,3 +331,27 @@ func (s *Server) setUserPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
+
+// POST /api/users/{id}/revoke-sessions — admin invalidates every token the
+// account currently holds (token_version bump) without changing its
+// password or role. The account can log in again immediately; stolen or
+// stale sessions cannot.
+func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireAdmin(w, r); !ok {
+		return
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "无效的 id")
+		return
+	}
+	if _, err := pg.RevokeUserTokens(id); err != nil {
+		writeUserErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

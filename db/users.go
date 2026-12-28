@@ -43,18 +43,22 @@ func IsValidRole(role string) bool {
 
 // User is one named account. PasswordHash is never serialised to a client.
 type User struct {
-	ID           int64      `json:"id"`
-	Username     string     `json:"username"`
-	DisplayName  string     `json:"display_name"`
-	PasswordHash string     `json:"-"`
-	Role         string     `json:"role"`
-	Disabled     bool       `json:"disabled"`
+	ID           int64  `json:"id"`
+	Username     string `json:"username"`
+	DisplayName  string `json:"display_name"`
+	PasswordHash string `json:"-"`
+	Role         string `json:"role"`
+	Disabled     bool   `json:"disabled"`
+	// TokenVersion is the JWT revocation counter: tokens carry it as the
+	// "tv" claim and requireAuth refuses any token whose version is stale.
+	// Never serialised — it is session state, not profile data.
+	TokenVersion int64      `json:"-"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 	LastLoginAt  *time.Time `json:"last_login_at,omitempty"`
 }
 
-const userCols = `id, username, display_name, password_hash, role, disabled, created_at, updated_at, last_login_at`
+const userCols = `id, username, display_name, password_hash, role, disabled, token_version, created_at, updated_at, last_login_at`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -236,9 +240,16 @@ func (d *DB) UpdateUser(id int64, patch UserPatch) (*User, error) {
 		}
 	}
 
+	// A role or disabled change revokes outstanding tokens: the account's
+	// existing sessions must not keep acting under the old grant. (Role is
+	// also re-read per request, but a demotion/disable should end sessions,
+	// not silently downgrade them.) Display-name edits do not revoke.
+	revoke := nextRole != cur.Role || nextDisabled != cur.Disabled
 	u, err := scanUser(tx.QueryRow(`
-UPDATE users SET display_name=$2, role=$3, disabled=$4 WHERE id=$1 RETURNING `+userCols,
-		id, nextDisplay, nextRole, nextDisabled))
+UPDATE users SET display_name=$2, role=$3, disabled=$4,
+       token_version = token_version + CASE WHEN $5 THEN 1 ELSE 0 END
+WHERE id=$1 RETURNING `+userCols,
+		id, nextDisplay, nextRole, nextDisabled, revoke))
 	if err != nil {
 		return nil, err
 	}
@@ -248,9 +259,10 @@ UPDATE users SET display_name=$2, role=$3, disabled=$4 WHERE id=$1 RETURNING `+u
 	return u, nil
 }
 
-// SetUserPassword replaces an account's password hash (admin reset).
+// SetUserPassword replaces an account's password hash (admin reset) and
+// revokes every outstanding token for the account.
 func (d *DB) SetUserPassword(id int64, passwordHash string) error {
-	res, err := d.Exec(`UPDATE users SET password_hash=$2 WHERE id=$1`, id, passwordHash)
+	res, err := d.Exec(`UPDATE users SET password_hash=$2, token_version=token_version+1 WHERE id=$1`, id, passwordHash)
 	if err != nil {
 		return err
 	}
@@ -262,14 +274,31 @@ func (d *DB) SetUserPassword(id int64, passwordHash string) error {
 
 // SetUserOwnPassword replaces the password only when the stored hash still
 // matches oldHash — this makes "verify current password then change it" one
-// atomic step instead of a read-then-write race.
-func (d *DB) SetUserOwnPassword(id int64, oldHash, newHash string) (bool, error) {
-	res, err := d.Exec(`UPDATE users SET password_hash=$3 WHERE id=$1 AND password_hash=$2`, id, oldHash, newHash)
-	if err != nil {
-		return false, err
+// atomic step instead of a read-then-write race. It also revokes every other
+// outstanding token (token_version bump) and returns the new version so the
+// caller can re-issue its own session instead of logging itself out.
+func (d *DB) SetUserOwnPassword(id int64, oldHash, newHash string) (newVersion int64, swapped bool, err error) {
+	err = d.QueryRow(`UPDATE users SET password_hash=$3, token_version=token_version+1
+WHERE id=$1 AND password_hash=$2 RETURNING token_version`, id, oldHash, newHash).Scan(&newVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if err != nil {
+		return 0, false, err
+	}
+	return newVersion, true, nil
+}
+
+// RevokeUserTokens bumps the account's token_version, invalidating every
+// token issued so far (logout-all / admin session revocation). Returns the
+// new version.
+func (d *DB) RevokeUserTokens(id int64) (int64, error) {
+	var v int64
+	err := d.QueryRow(`UPDATE users SET token_version=token_version+1 WHERE id=$1 RETURNING token_version`, id).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrUserNotFound
+	}
+	return v, err
 }
 
 // DeleteUser removes an account, refusing to remove the last active admin.

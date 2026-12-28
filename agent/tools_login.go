@@ -14,7 +14,7 @@ import (
 // Login attempts an authentication POST (or GET) and stores the identity with
 // the host. Two identity paths work, both useful in practice:
 //   - the browser-style path: the response sets a cookie → shared jar replayed
-//     by every later HTTPRequest to the same host (see TestSessionCookieJar)
+//     by every later HTTPRequest of the same run to the same host (see TestSessionCookieJar)
 //   - the API-style path: the response returns a token → it is pinned via
 //     setSessionHeaders so every later call sends Authorization
 // The verdict "authenticated" is decided from the response body, and the raw
@@ -131,7 +131,7 @@ func newLoginTool() actool.CoreTool {
 
 		// The credential is only pinned when the login actually succeeded.
 		if authenticated && token != "" {
-			setSessionHeaders(host, map[string]string{"Authorization": "Bearer " + token})
+			setSessionHeaders(ctx, host, map[string]string{"Authorization": "Bearer " + token})
 		}
 
 		// The snippet is redacted, not trimmed: a login response body IS the
@@ -151,7 +151,7 @@ func newLoginTool() actool.CoreTool {
 		} else if token != "" {
 			fmt.Fprintf(&b, "note: the response contained a token-shaped field but the login did not clearly succeed (status %d); it was NOT pinned as a session\n", res.Status)
 		} else {
-			fmt.Fprintf(&b, "note: cookies from this response are stored in the shared session jar for %s\n", host)
+			fmt.Fprintf(&b, "note: cookies from this response are stored in this run's session jar for %s\n", host)
 		}
 		return actool.Text(b.String()), nil
 	})

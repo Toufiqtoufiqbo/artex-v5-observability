@@ -216,8 +216,8 @@ func runHTTPRequest(ctx context.Context, in json.RawMessage, tc *actool.ToolCont
 }
 
 // newSessionTool lets the agent pin authentication for a host once, instead of
-// threading a token through every call. Cookie state is handled by the shared
-// jar automatically; this covers the header-based identities (Bearer, X-API-Key,
+// threading a token through every call. Cookie state is handled by this run's
+// own jar automatically; this covers the header-based identities (Bearer, X-API-Key,
 // basic auth) that a jar cannot capture.
 func newSessionTool() actool.CoreTool {
 	schema := obj(map[string]any{
@@ -248,7 +248,7 @@ func newSessionTool() actool.CoreTool {
 			if len(a.Headers) == 0 {
 				return actool.Errorf("Session set: headers is required"), nil
 			}
-			setSessionHeaders(sessionKey(a.Host), a.Headers)
+			setSessionHeaders(ctx, sessionKey(a.Host), a.Headers)
 			return actool.Text(fmt.Sprintf("session headers pinned for %s: %s", sessionKey(a.Host), headerNames(a.Headers))), nil
 		case "get":
 			if strings.TrimSpace(a.Host) == "" {
@@ -259,21 +259,19 @@ func newSessionTool() actool.CoreTool {
 			// them hands the token to everything that can read a trace later.
 			raw, _ := json.Marshal(map[string]any{
 				"host":         sessionKey(a.Host),
-				"header_names": sessionHeaderNames(getSessionHeaders(sessionKey(a.Host))),
+				"header_names": sessionHeaderNames(getSessionHeaders(ctx, sessionKey(a.Host))),
 				"note":         "header values are secrets and are never echoed back",
 			})
 			return actool.Text(string(raw)), nil
 		case "list":
-			raw, _ := json.Marshal(allSessionHostNames())
+			raw, _ := json.Marshal(allSessionHostNames(ctx))
 			return actool.Text(string(raw)), nil
 		case "clear":
 			if strings.TrimSpace(a.Host) == "" {
-				sessMu.Lock()
-				sessHeaders = map[string]map[string]string{}
-				sessMu.Unlock()
+				clearSessionHeaders(ctx)
 				return actool.Text("all session headers cleared"), nil
 			}
-			setSessionHeaders(sessionKey(a.Host), nil)
+			setSessionHeaders(ctx, sessionKey(a.Host), nil)
 			return actool.Text("session headers cleared for " + sessionKey(a.Host)), nil
 		case "auth_check":
 			// Phase 4 — expiry detection. One request to the host with the pinned
@@ -284,7 +282,7 @@ func newSessionTool() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("Session auth_check: host is required")), nil
 			}
 			host := sessionKey(target)
-			res, err := doHTTP(ctx, httpCall{Method: "GET", URL: target, Headers: getSessionHeaders(host)})
+			res, err := doHTTP(ctx, httpCall{Method: "GET", URL: target, Headers: getSessionHeaders(ctx, host)})
 			if err != nil {
 				return actool.Errorf("Session auth_check: " + err.Error()), nil
 			}

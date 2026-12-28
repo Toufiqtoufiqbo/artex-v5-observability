@@ -209,12 +209,22 @@ func TestUserRoleEnforcementViaMiddleware(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A role change in the database is authoritative for an existing token.
-	if _, err := pg.UpdateUser(bob.ID, pgdb.UserPatch{Role: strPtr(pgdb.RoleOperator)}); err != nil {
+	// A role change revokes existing tokens (token_version bump): the old
+	// token dies instead of silently changing power, and a fresh token
+	// carries the new role.
+	bob2, err := pg.UpdateUser(bob.ID, pgdb.UserPatch{Role: strPtr(pgdb.RoleOperator)})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if code := do(viewTok, http.MethodPost, "/api/tasks"); code != http.StatusNoContent {
-		t.Fatalf("promoted viewer POST: %d", code)
+	if code := do(viewTok, http.MethodPost, "/api/tasks"); code != http.StatusUnauthorized {
+		t.Fatalf("promoted viewer old token: %d, want 401 (revoked)", code)
+	}
+	freshTok, err := signJWTForUser(s.jwtKey, bob2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := do(freshTok, http.MethodPost, "/api/tasks"); code != http.StatusNoContent {
+		t.Fatalf("promoted viewer fresh token POST: %d", code)
 	}
 
 	// Deleting an account cuts its token off too.

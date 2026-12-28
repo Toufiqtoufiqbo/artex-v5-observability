@@ -52,9 +52,12 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
-	// authMu guards the per-client login failure window (brute-force floor).
-	authMu    sync.Mutex
-	authFails map[string]loginAttempt
+	// authMu guards the login failure windows (brute-force floor): per client
+	// IP, per account, and each account's last known-good login IP.
+	authMu         sync.Mutex
+	authFails      map[string]loginAttempt
+	accountFails   map[string]loginAttempt
+	accountGoodIPs map[string]string
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -785,6 +788,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
+	mux.HandleFunc("POST /api/auth/logout-all", s.authLogoutAll)
 	mux.HandleFunc("GET /api/auth/me", s.authMe)
 
 	// Audit trail (admin-only; enforced by roleAllows on /api/audit-log and
@@ -799,6 +803,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/users/{id}", s.updateUser)
 	mux.HandleFunc("DELETE /api/users/{id}", s.deleteUser)
 	mux.HandleFunc("POST /api/users/{id}/set-password", s.setUserPassword)
+	mux.HandleFunc("POST /api/users/{id}/revoke-sessions", s.revokeUserSessions)
 	mux.HandleFunc("POST /api/users/{id}/transfer-tasks", s.transferUserTasks)
 
 	mux.HandleFunc("GET /api/health", s.health)

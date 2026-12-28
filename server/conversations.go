@@ -227,6 +227,7 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	agent.ClearTargetSessionForChat(s.convBusyKey(c.ID))
 	writeJSON(w, 200, map[string]any{"deleted": c.ID})
 }
 
@@ -307,6 +308,9 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	deletedSet := make(map[int64]struct{}, len(deleted))
 	for _, id := range deleted {
 		deletedSet[id] = struct{}{}
+	}
+	for id := range deletedSet {
+		agent.ClearTargetSessionForChat(s.convBusyKey(id))
 	}
 	items := make([]conversationDeleteItem, 0, len(ids))
 	for _, id := range ids {
@@ -635,10 +639,25 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
+	if triggerQueueFull(s.triggerActive[agentKey], len(s.triggerQ[agentKey])) {
+		// Bounded queue: a trigger storm (or a scheduler bug) must not grow
+		// memory / future LLM spend without limit. Dropping the newest fire
+		// is logged; already-queued work still runs.
+		s.queueMu.Unlock()
+		log.Printf("[trigger] queue full for agent %s, dropping fire %q", agentKey, title)
+		return
+	}
 	s.triggerCfg[agentKey] = cfg
 	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
 	s.pumpLocked(agentKey)
 	s.queueMu.Unlock()
+}
+
+// maxTriggerQueuePerAgent caps queued+active trigger fires per agent.
+const maxTriggerQueuePerAgent = 256
+
+func triggerQueueFull(active, queued int) bool {
+	return active+queued >= maxTriggerQueuePerAgent
 }
 
 // pumpLocked launches queued fires for one agent up to its concurrency limit, then

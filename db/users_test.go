@@ -112,11 +112,15 @@ func TestUsersLifecycleAndLastAdminGuard(t *testing.T) {
 	if err := d.SetUserPassword(viewer.ID, "hash-bob-2"); err != nil {
 		t.Fatalf("SetUserPassword: %v", err)
 	}
-	ok, err := d.SetUserOwnPassword(viewer.ID, "hash-bob-2", "hash-bob-3")
+	ver, ok, err := d.SetUserOwnPassword(viewer.ID, "hash-bob-2", "hash-bob-3")
 	if err != nil || !ok {
 		t.Fatalf("SetUserOwnPassword correct old hash: ok=%v err=%v", ok, err)
 	}
-	ok, err = d.SetUserOwnPassword(viewer.ID, "hash-bob-2", "hash-bob-4")
+	// Admin reset above already bumped once; own-password change bumps again.
+	if ver != 2 {
+		t.Fatalf("token_version after two password changes = %d, want 2", ver)
+	}
+	_, ok, err = d.SetUserOwnPassword(viewer.ID, "hash-bob-2", "hash-bob-4")
 	if err != nil || ok {
 		t.Fatalf("SetUserOwnPassword stale old hash must fail: ok=%v err=%v", ok, err)
 	}
