@@ -28,7 +28,7 @@ The script creates the DB + roles, applies `db/schema.sql` with the migration ro
 ```powershell
 $env:ARTEX_PG_DSN = 'postgres://artex_lab_rt@localhost:55432/artex_lab?sslmode=disable'
 $env:ARTEX_TELEMETRY_DIR = 'data/telemetry'     # optional; enables execution telemetry
-go run ./cmd/artex -addr :8787 -data ./data
+go run ./cmd/artex -addr 127.0.0.1:8787 -data ./data
 ```
 
 ## 5. Run the benchmark suites

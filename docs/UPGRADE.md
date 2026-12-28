@@ -6,7 +6,7 @@ PostgreSQL plus the data directory; the binary is stateless.
 ## Before every upgrade
 
 1. Read the release notes (`CHANGELOG` on the GitHub Release).
-2. Back up:
+2. Back up (see [BACKUP_RESTORE.md](BACKUP_RESTORE.md) for the full runbook):
    ```bash
    pg_dump "$ARTEX_PG_DSN" > artex-$(date +%F).sql
    cp -a data data.backup-$(date +%F)     # jwt.key, traffic stores, uploads
@@ -21,10 +21,16 @@ PostgreSQL plus the data directory; the binary is stateless.
    (additive migrations only) unless `ARTEX_DB_SKIP_MIGRATION=1` is set.
 4. Verify `GET /api/health` reports the new version and log in once.
 
-The built-in one-click update (Settings → version card) performs the same steps
-automatically: download, `SHA256SUMS` verify, smoke test, staged swap, restart
-through the start script. It keeps the previous binary as `artex.old` for
-rollback.
+> **One-click update is currently disabled (fail-closed).** The self-update
+> code exists (download, `SHA256SUMS` verify, smoke test, staged swap, restart
+> through the start script, previous binary kept as `artex.old`), but network
+> access for it is never enabled in production builds and it still points at
+> the original upstream repository, which no longer publishes this fork's
+> releases. Do not rely on Settings → version card until a release note says
+> it has been re-pointed at this fork and enabled; upgrade by replacing the
+> binary / image as above. Note also that `SHA256SUMS` is an integrity check
+> against corruption, not a signature: it is published next to the archives it
+> describes, so verify the release through GitHub itself.
 
 ## Docker
 
@@ -237,6 +243,128 @@ Tasks now belong to an account (`tasks.owner_username`).
   attribution stay admin-only — the same rule `llm_records` applies. Admins
   keep the global view. With this, every data surface of the platform is
   owner scoped; there is no remaining global-by-default read.
+
+## Hardening batches 1–4 (after v0.2.0, PRs #33–#36)
+
+These merged after the Level 2 slices above and change behaviour in ways an
+operator will notice. No manual migration step is required beyond the normal
+startup schema application, but read the behaviour changes before upgrading a
+multi-user install.
+
+### Database
+
+- `users.token_version` (integer, default `0`) is added additively. Tokens
+  issued before the upgrade carry no version claim and keep working **until
+  the account's version is first bumped**; after that, only tokens issued at
+  the current version verify.
+- The version is bumped — revoking every outstanding session for that
+  account — on password change/reset, role change, disable, the new
+  `POST /api/auth/logout-all` (revokes all of the caller's sessions, including
+  the current one) and the admin-only
+  `POST /api/users/{id}/revoke-sessions`. Display-name edits do not revoke.
+  A user who changes their own password stays signed in on that device; every
+  other device must log in again.
+- Per-statement / per-lock-wait PostgreSQL timeouts now apply by default
+  (60s / 30s). Override with `ARTEX_DB_STATEMENT_TIMEOUT` /
+  `ARTEX_DB_LOCK_TIMEOUT` (duration like `30s`, plain seconds, or `0` to
+  disable); a `statement_timeout` / `lock_timeout` already in the DSN wins
+  over the default, the env var wins over both. Schema migration and long
+  archive transactions are exempt. If a legitimately long report query starts
+  failing with a statement timeout, raise the env var rather than disabling
+  it globally.
+
+### Roles and isolation
+
+- **MCP server management is admin-only.** Operators can no longer create,
+  edit or delete MCP servers (previously operator was effectively co-admin
+  here). Existing MCP configuration is untouched; ask an admin to change it.
+- **MCP stdio servers require `ARTEX_ALLOW_LOCAL_SHELL=1`** in the server
+  environment — the same opt-in as Bash and custom command/script tools.
+  Without it, stdio MCP servers refuse to spawn (including at startup
+  discovery); remote (http/sse) MCP is unaffected. If your stdio MCP servers
+  stop working after upgrading, this is why: set the variable only if you
+  accept that configured commands run on the host.
+- Owner isolation was extended to workspace files, background logs, intercept
+  pending/history/decide, asset `auth` data and chat mentions: non-admins see
+  only their own, and intercept decisions on another user's tool calls are
+  refused. Admins keep the global view.
+- Per-task target sessions: cookie jars / pinned headers are no longer shared
+  between concurrent tasks (or users) against the same host. A workflow that
+  relied on one task's login being visible to another must log in per task.
+
+### Secrets in API responses
+
+- Stored secrets are now masked everywhere they are echoed: HTTP custom-tool
+  headers/proxy credentials, proxy URLs in settings / LLM profiles / traffic,
+  and MCP `args`/`url` credentials. The UI shows a masked placeholder;
+  **saving a form without touching a masked field keeps the stored value**
+  (merge-on-save), and typing a new value replaces it. API clients that read
+  a secret back out of a `GET` and re-`PUT` it will now write the mask
+  placeholder pattern the server recognises as "unchanged" — but a client
+  that copies the masked value into a *different* record will store a useless
+  mask. Treat secrets as write-only.
+
+### Agent / tool behaviour
+
+- **LLM-facing platform tools are opt-in.** `create_mcp`, `update_mcp`,
+  `create_custom_tool`, `create_skill`, `update_skill_file` and
+  `delete_assets_by_host` are refused unless `ARTEX_ALLOW_PLATFORM_TOOLS=1`
+  is set in the server environment (default off, so a prompt-injected agent
+  cannot persist host configuration). Calls are audit-logged when enabled.
+  Use the admin UI/API instead, or opt in deliberately.
+- HTTP custom tools are scope-checked against the task scope, credentials are
+  stripped on cross-host redirects, and proxy dials go through the guarded
+  dialer. A custom tool that called hosts outside the task scope will now be
+  refused; add the host to the scope explicitly.
+- Asset URLs are scheme-validated on write (stored-XSS fix): `javascript:` and
+  other non-http(s) asset URLs are rejected.
+
+### Authentication and browser policy
+
+- **Disabled-account login now answers a generic `401`**, indistinguishable
+  from a wrong password (previously a distinct `403` acted as an account
+  enumeration/timing oracle). Automation that keyed on `403` for disabled
+  accounts must treat `401` as "cannot sign in".
+- Login throttling is per-account as well as per-IP, with a known-good-IP
+  bypass so an attacker cannot lock the legitimate user out from elsewhere.
+- `?token=` authentication is restricted to SSE paths; other `GET`/`HEAD`
+  endpoints require the cookie or `Authorization: Bearer`. Clients that put
+  the token in arbitrary URLs must switch to the header.
+- CORS is tightened to the dev UI plus explicit origins: an arbitrary
+  loopback origin (any port/scheme) no longer receives credentialed CORS.
+  A genuinely cross-origin frontend must be listed in `ARTEX_AUTH_ORIGINS`.
+
+### Docker / compose
+
+- **Compose now publishes on loopback only** (`127.0.0.1:8787`,
+  `127.0.0.1:8788`). If you relied on reaching the API from the LAN, it will
+  stop answering after upgrading — deliberately: the API is plain HTTP and
+  first-run admin setup is unauthenticated. Expose it only behind a TLS
+  reverse proxy, then change the mapping to `"8787:8787"` (and set
+  `ARTEX_TRUSTED_PROXY_PEERS` to the proxy if it is not on the same host).
+- The compose `artex` service passes the operator env vars from `.env`
+  through to the container (`ARTEX_TRUSTED_PROVIDER_HOSTS`,
+  `ARTEX_CUSTOM_TOOL_HTTP_TEST_HOSTS`, `ARTEX_MCP_ALLOWED_HOSTS`,
+  `ARTEX_MCP_INSECURE_HOSTS`, `ARTEX_TRUSTED_PROXY_PEERS`,
+  `ARTEX_AUTH_ORIGINS`, `ARTEX_ALLOW_PLATFORM_TOOLS`,
+  `ARTEX_ALLOW_LOCAL_SHELL`, `ARTEX_EGRESS_ALLOWLIST`,
+  `ARTEX_DB_STATEMENT_TIMEOUT`, `ARTEX_DB_LOCK_TIMEOUT`). Before this, values
+  set in `.env` for these were silently ignored by the container.
+- `ARTEX_IMAGE` / `ARTEX_TAG` in `.env` select the image
+  (`ghcr.io/toufiqtoufiqbo/artex-v5:${ARTEX_TAG:-latest}` by default);
+  release tags publish to GHCR, so `docker compose pull` fetches the
+  published image. To run a local build instead, build from the repository as
+  in the Docker section above.
+- Shutdown is bounded: `docker compose stop` now completes within the grace
+  period instead of hanging until SIGKILL, and the scheduler persists state
+  before firing (with a trigger-queue cap), so a restart no longer replays
+  duplicate LLM runs.
+
+### Reliability notes for developers
+
+- DB-backed tests skip cleanly without a DSN (`go test ./...` is green
+  without PostgreSQL); a configured-but-broken DSN still fails. CI package
+  matrices cover all packages, not just the original five.
 
 ## Rollback
 

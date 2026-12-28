@@ -1154,7 +1154,15 @@ func (s *Server) Handler() http.Handler {
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "artex", "version": BuildVersion})
+	body := map[string]any{"ok": true, "service": "artex", "version": BuildVersion}
+	// Schema version recorded at startup (0/omitted when unknown, e.g.
+	// skip-migration against a pre-versioning database).
+	if s.m != nil && s.m.PG() != nil {
+		if v := s.m.PG().SchemaVersion(); v > 0 {
+			body["schema_version"] = v
+		}
+	}
+	writeJSON(w, 200, body)
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {

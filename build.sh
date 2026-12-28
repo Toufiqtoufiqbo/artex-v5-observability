@@ -184,6 +184,13 @@ package_binary() {
   cp -R skills "$package_root/"
   cp config.example.json "$package_root/"
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
+  # AGPL-3.0 distribution: the archive must carry the licence and the
+  # attribution/independence notices, not just the binary.
+  for f in LICENSE NOTICE NOTICE.md; do
+    if [ -f "$f" ]; then cp "$f" "$package_root/"; fi
+  done
+  if [ -f docs/UPGRADE.md ]; then cp docs/UPGRADE.md "$package_root/"; fi
+  if [ -f docs/BACKUP_RESTORE.md ]; then cp docs/BACKUP_RESTORE.md "$package_root/"; fi
   (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
   rm -rf "$package_root"
   ok "Release 压缩包：$archive"
@@ -232,10 +239,12 @@ build_target() {
 write_checksums() {
   [ "$ARTEX_PACKAGE" = "1" ] || return 0
   checksum_file="$ARTEX_PACKAGE_DIR/SHA256SUMS"
+  # Only this version's archives: a bare *.zip glob would fold stale zips
+  # from previous local builds into the published SHA256SUMS.
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$ARTEX_PACKAGE_DIR" && for archive in *.zip; do sha256sum "$archive"; done > "$(basename "$checksum_file")")
+    (cd "$ARTEX_PACKAGE_DIR" && for archive in "artex-${ARTEX_BUILD_VERSION}"-*.zip; do sha256sum "$archive"; done > "$(basename "$checksum_file")")
   elif command -v shasum >/dev/null 2>&1; then
-    (cd "$ARTEX_PACKAGE_DIR" && for archive in *.zip; do shasum -a 256 "$archive"; done > "$(basename "$checksum_file")")
+    (cd "$ARTEX_PACKAGE_DIR" && for archive in "artex-${ARTEX_BUILD_VERSION}"-*.zip; do shasum -a 256 "$archive"; done > "$(basename "$checksum_file")")
   else
     warn "未检测到 sha256sum 或 shasum，跳过 SHA256SUMS"
     return 0

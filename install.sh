@@ -41,6 +41,7 @@ install_docker(){
     sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" .env
     sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${key}|" .env
     rm -f .env.bak
+    chmod 600 .env
     ok "已生成 .env（POSTGRES_PASSWORD 已设置）"
   else
     info "沿用已存在的 .env"
@@ -61,7 +62,9 @@ install_local(){
     2)
       ensure_docker
       local pw; pw="$(ask 'Postgres 密码（回车随机）' "$(rand)")"
-      docker run -d --name artex-pg -p 5432:5432 \
+      # Loopback only: publishing Postgres on all interfaces would expose
+      # it to the LAN with a password the operator may not have chosen.
+      docker run -d --name artex-pg -p 127.0.0.1:5432:5432 \
         -e POSTGRES_USER=artex -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artex \
         -v artex-pg:/var/lib/postgresql/data postgres:16-alpine
       DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=artex DB_PASS="$pw" DB_NAME=artex DB_SSL=disable ;;
@@ -87,6 +90,7 @@ install_local(){
   }
 }
 JSON
+  chmod 600 config.json
   ok "已生成 config.json"
 
   # go 环境检查

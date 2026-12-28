@@ -50,13 +50,13 @@ ARTEX is a self-hosted, LLM multi-agent autonomous penetration-testing platform.
 
 - **Development line:** ARTEX v5 (phases IX.1 – IX.2.4).
 - **Reported verification:** offline detection benchmark 7/7 with TP=4 and FP=0; planning benchmark 8/8 with zero inflation (see [`reports/`](reports/) and [`QUICKSTART.md`](QUICKSTART.md)).
-- **Releases:** no tagged GitHub release is published yet; build from source or with `build.sh`.
+- **Releases:** tagged GitHub releases are published (5 platform zips + `SHA256SUMS` per release; `v0.1.0` verified end to end). Docker images are published to GHCR (`ghcr.io/toufiqtoufiqbo/artex-v5`) on every release tag; local builds from this repository also work (see Docker below).
 
 These results are those of the repository's own reports and have not been independently re-verified by the upstream project.
 
 ## Requirements
 
-- **Go 1.26+** (the module targets Go 1.26.3)
+- **Go 1.26.12+** (the module minimum; earlier 1.26.x carries reachable net/http + mime/multipart CVEs)
 - **PostgreSQL 16+** (the verified lab guide uses 18.x)
 - **Node.js 20+** — only when rebuilding the web UI
 - Optional: an Anthropic- or OpenAI-compatible LLM endpoint and API key
@@ -79,10 +79,10 @@ powershell -ExecutionPolicy Bypass -File scripts/setup_lab.ps1 `
   -PgPort 55432 -PgUser postgres
 
 $env:ARTEX_PG_DSN = 'postgres://artex_lab_rt@localhost:55432/artex_lab?sslmode=disable'
-go run ./cmd/artex -addr :8787 -data ./data
+go run ./cmd/artex -addr 127.0.0.1:8787 -data ./data
 ```
 
-Open <http://localhost:8787>. Add `-proxy :8788` if you also want the HTTP traffic-recording proxy.
+Open <http://localhost:8787>. Add `-proxy 127.0.0.1:8788` if you also want the HTTP traffic-recording proxy. (Empty-host binds like `:8787` are refused by the bind policy; spell the host. A wider bind needs `ARTEX_ALLOW_NONLOOPBACK_BIND=1` and should sit behind a TLS reverse proxy.)
 
 On Linux/macOS, create the database and roles yourself, apply `db/schema.sql` with a migration role, grant DML to the runtime role, then use the same `ARTEX_PG_DSN` and run command.
 
@@ -147,6 +147,12 @@ docker compose up -d --build
 Open <http://localhost:8787>. Both ports are published on loopback only (`127.0.0.1:8787` for the API, `127.0.0.1:8788` for the traffic proxy), matching the app's loopback bind policy — the API is plain HTTP and first-run admin setup is unauthenticated, so it should not be reachable from the LAN before setup. To expose it deliberately, put it behind a TLS reverse proxy and change the compose mapping to `"8787:8787"`. `./data` and `./skills` are bind-mounted; the container runs as a non-root user (uid 10001), so make sure `./data` is writable by it (on Linux: `sudo chown -R 10001 data`).
 
 Use `GOARCH=arm64` and `dist/arm64/artex` on ARM hosts. For multi-architecture release builds, see `build.sh --release`; the Dockerfile only consumes a prebuilt binary under `dist/<arch>/`.
+
+Operator settings go in `.env` (copy `.env.example`); compose passes the
+documented `ARTEX_*` variables through to the container — see
+[docs/CONFIG_AND_PRIVACY.md](docs/CONFIG_AND_PRIVACY.md). Upgrading an
+existing install: [docs/UPGRADE.md](docs/UPGRADE.md). Backing up / restoring:
+[docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md).
 
 ## Repository layout
 
