@@ -50,6 +50,15 @@ Thumbs.db
 
 # Docker compose environment file
 .env
+.env.*
+!.env.example
+
+# key / credential material: never committed
+*.key
+*.pem
+credentials*.json
+secrets*.json
+id_rsa*
 
 # per-run event exports
 *-events.csv

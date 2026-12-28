@@ -209,7 +209,9 @@ func authUserFrom(r *http.Request) (authUser, bool) {
 
 // roleAllows enforces the role policy on a non-exempt API path:
 //   - viewer   is read-only: only GET/HEAD.
-//   - operator may do everything except user management.
+//   - operator may do everything except user management, the audit trail,
+//     traffic deletion, and MCP server management (host configuration:
+//     a stdio MCP row is a local command, a remote one holds credentials).
 //   - admin    may do everything.
 //
 // An unknown role is denied outright.
@@ -218,9 +220,9 @@ func roleAllows(role, method, path string) bool {
 	case db.RoleAdmin:
 		return true
 	case db.RoleOperator:
-		return !isAdminOnlyPath(path) && !isTrafficDelete(method, path)
+		return !isAdminOnlyPath(path) && !isTrafficDelete(method, path) && !isMCPManagement(method, path)
 	case db.RoleViewer:
-		if isAdminOnlyPath(path) || isTrafficDelete(method, path) {
+		if isAdminOnlyPath(path) || isTrafficDelete(method, path) || isMCPManagement(method, path) {
 			return false
 		}
 		return method == http.MethodGet || method == http.MethodHead
@@ -237,6 +239,27 @@ func isTrafficDelete(method, path string) bool {
 		return false
 	}
 	return path == "/api/traffic" || strings.HasPrefix(path, "/api/traffic/")
+}
+
+// isMCPManagement reports whether the request creates, updates, deletes or
+// re-discovers an MCP server. Reads (list, cached tools) stay available to
+// every role — the payload is masked (see maskedMCPServer) — but writing
+// host configuration is admin-only, so an operator can run tasks with the
+// configured servers without being able to redefine them.
+func isMCPManagement(method, path string) bool {
+	switch {
+	case method == http.MethodPost && path == "/api/mcp":
+		return true
+	case method == http.MethodDelete && strings.HasPrefix(path, "/api/mcp/"):
+		return true
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/mcp/") && strings.HasSuffix(path, "/refresh"):
+		return true
+	case method == http.MethodPost && path == "/api/sync/scopesentry/datasource":
+		// Writes the ScopeSentry MCP row (URL + API key): MCP management
+		// by another name. Running a sync stays operator-allowed.
+		return true
+	}
+	return false
 }
 
 // isAdminOnlyPath reports whether path belongs to an admin-only surface:

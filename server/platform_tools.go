@@ -211,6 +211,7 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
 				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
 			}
+			a.Exec = mergeMaskedToolExec(nil, a.Exec)
 			if exist, _ := s.m.pg.GetTool(a.Key); exist != nil {
 				return actool.Errorf("该 key 已存在: " + a.Key), nil
 			}
@@ -237,6 +238,7 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
 				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
 			}
+			a.Exec = mergeMaskedToolExec(existing.Exec, a.Exec)
 			if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -331,6 +333,8 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 				for _, existing := range all {
 					if existing.ID == a.ID {
 						a.Env = mergeMaskedMCPEnv(existing.Env, a.Env)
+						a.Args = mergeMaskedMCPArgs(existing.Args, a.Args)
+						a.URL = mergeMaskedURL(existing.URL, a.URL)
 						break
 					}
 				}

@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/norma/mcp"
@@ -24,6 +25,14 @@ type mcpClient interface {
 func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	switch m.Transport {
 	case "stdio":
+		// A stdio MCP server is an arbitrary local command: it inherits the
+		// same operator opt-in as Bash and custom command/script tools
+		// (Gate E3). Without ARTEX_ALLOW_LOCAL_SHELL=1 it never spawns —
+		// not on create/discover, not on refresh, not at startup, not at
+		// agent assembly — whoever configured the row.
+		if !agent.LocalShellAllowed() {
+			return nil, fmt.Errorf("blocked: MCP stdio servers require ARTEX_ALLOW_LOCAL_SHELL=1")
+		}
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio 传输缺少命令")
 		}

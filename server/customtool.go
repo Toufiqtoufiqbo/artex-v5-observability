@@ -79,6 +79,8 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// A mask sentinel is never a real credential: drop it on create.
+	req.Exec = mergeMaskedToolExec(nil, req.Exec)
 	if exist, _ := pg.GetTool(req.Key); exist != nil {
 		writeErr(w, 409, "该 key 已存在(内置或自定义工具)")
 		return
@@ -130,6 +132,9 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// The edit form round-trips masked header values; restore the stored
+	// secrets instead of overwriting them with the sentinel.
+	req.Exec = mergeMaskedToolExec(existing.Exec, req.Exec)
 	if err := pg.UpdateCustomTool(&db.Tool{
 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,

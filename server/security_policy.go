@@ -160,13 +160,18 @@ func operatorMCPInsecure(m *db.MCPServer) bool {
 
 // maskedMCPServer is the API view of an MCP row. Env keys stay visible so the
 // edit form can show which headers are configured, but values are replaced by
-// a fixed sentinel. Insecure reflects the operator's effective setting.
+// a fixed sentinel. Args and URL get the same treatment: args routinely carry
+// --api-key values (and the seeded browser MCP persists the proxy address in
+// --proxy-server), and a remote URL may embed credentials or a token query
+// parameter. Insecure reflects the operator's effective setting.
 func maskedMCPServer(m *db.MCPServer) *db.MCPServer {
 	if m == nil {
 		return nil
 	}
 	cp := *m
 	cp.Insecure = operatorMCPInsecure(m)
+	cp.Args = maskMCPArgs(m.Args)
+	cp.URL = maskSensitiveURL(m.URL)
 	cp.Env = json.RawMessage(`{}`)
 	var kv map[string]string
 	if json.Unmarshal(m.Env, &kv) == nil && len(kv) > 0 {
@@ -199,6 +204,385 @@ func mergeMaskedMCPEnv(existing, incoming json.RawMessage) json.RawMessage {
 			continue
 		}
 		out[k] = v
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return incoming
+	}
+	return b
+}
+
+// maskedToolView is the API view of a tool row. An http custom tool's exec
+// spec carries request headers (typically an API key or bearer token) and
+// may carry proxy credentials, so — exactly like MCP env values — those
+// secrets are never returned to the browser, not even to a read-only viewer
+// listing tools. Header names stay visible so the edit form shows what is
+// configured; mergeMaskedToolExec restores the stored values on save.
+func maskedToolView(t *db.Tool) *db.Tool {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	if cp.Kind == "http" {
+		cp.Exec = maskedHTTPToolExec(cp.Exec)
+	}
+	return &cp
+}
+
+func maskedHTTPToolExec(exec json.RawMessage) json.RawMessage {
+	var spec map[string]json.RawMessage
+	if json.Unmarshal(exec, &spec) != nil || spec == nil {
+		// Fail closed: an unparseable exec spec could still embed a secret.
+		return json.RawMessage(`{}`)
+	}
+	if raw, ok := spec["headers"]; ok {
+		var headers map[string]string
+		if json.Unmarshal(raw, &headers) != nil {
+			spec["headers"] = json.RawMessage(`{}`)
+		} else {
+			for k := range headers {
+				headers[k] = mcpEnvMask
+			}
+			if b, err := json.Marshal(headers); err == nil {
+				spec["headers"] = b
+			}
+		}
+	}
+	if raw, ok := spec["proxy"]; ok {
+		var proxy string
+		if json.Unmarshal(raw, &proxy) == nil && proxy != "" {
+			if b, err := json.Marshal(maskProxyCredentials(proxy)); err == nil {
+				spec["proxy"] = b
+			}
+		}
+	}
+	b, err := json.Marshal(spec)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return b
+}
+
+// maskProxyCredentials hides the userinfo of a proxy URL
+// ("user:pass@host:port", with or without a scheme), keeping the host
+// visible for the edit form.
+func maskProxyCredentials(proxy string) string {
+	prefix, rest := "", proxy
+	if i := strings.Index(proxy, "://"); i >= 0 {
+		prefix, rest = proxy[:i+3], proxy[i+3:]
+	}
+	at := strings.LastIndex(rest, "@")
+	if at < 0 {
+		return proxy
+	}
+	userinfo := rest[:at]
+	if i := strings.Index(userinfo, ":"); i >= 0 {
+		userinfo = userinfo[:i+1] + mcpEnvMask
+	} else {
+		userinfo = mcpEnvMask
+	}
+	return prefix + userinfo + rest[at:]
+}
+
+// mergeMaskedToolExec is the write-side counterpart of maskedToolView: a
+// header value (or proxy credential) echoed back as the mask sentinel keeps
+// the stored secret, a genuinely new value overwrites it, and a mask with
+// no stored counterpart is dropped so the sentinel itself is never stored
+// as a credential. Non-http exec specs have no headers/proxy keys and pass
+// through unchanged.
+func mergeMaskedToolExec(existing, incoming json.RawMessage) json.RawMessage {
+	var in map[string]json.RawMessage
+	if json.Unmarshal(incoming, &in) != nil || in == nil {
+		return incoming
+	}
+	var old map[string]json.RawMessage
+	_ = json.Unmarshal(existing, &old)
+	changed := false
+	if raw, ok := in["headers"]; ok {
+		var headers map[string]string
+		if json.Unmarshal(raw, &headers) == nil {
+			var oldHeaders map[string]string
+			if old != nil {
+				_ = json.Unmarshal(old["headers"], &oldHeaders)
+			}
+			for k, v := range headers {
+				if v != mcpEnvMask {
+					continue
+				}
+				changed = true
+				if stored, ok := oldHeaders[k]; ok {
+					headers[k] = stored
+				} else {
+					delete(headers, k)
+				}
+			}
+			if changed {
+				if b, err := json.Marshal(headers); err == nil {
+					in["headers"] = b
+				}
+			}
+		}
+	}
+	if raw, ok := in["proxy"]; ok {
+		var proxy string
+		if json.Unmarshal(raw, &proxy) == nil && strings.Contains(proxy, mcpEnvMask) {
+			changed = true
+			restored := ""
+			if old != nil {
+				_ = json.Unmarshal(old["proxy"], &restored)
+			}
+			if b, err := json.Marshal(restored); err == nil {
+				in["proxy"] = b
+			}
+		}
+	}
+	if !changed {
+		return incoming
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return incoming
+	}
+	return b
+}
+
+// ---- proxy / URL / MCP-args secret masking (sibling leaks of /api/tools) ----
+//
+// Proxy URLs are documented to carry optional user:pass credentials, yet they
+// were returned raw by GET /api/settings, /api/llm, /api/llm/profiles and
+// /api/traffic — all readable by a viewer. The mask/merge pair below follows
+// the MCP-env pattern: reads show the sentinel, a save that echoes the
+// sentinel keeps the stored secret, a genuinely new value overwrites it, and
+// a sentinel with no stored counterpart is dropped so it is never persisted
+// as a credential.
+
+// splitURLUserinfo splits "scheme://userinfo@rest" (scheme optional) into its
+// parts. ok=false when there is no userinfo.
+func splitURLUserinfo(raw string) (prefix, userinfo, rest string, ok bool) {
+	rest = raw
+	if i := strings.Index(raw, "://"); i >= 0 {
+		prefix, rest = raw[:i+3], raw[i+3:]
+	}
+	at := strings.LastIndex(rest, "@")
+	if at < 0 {
+		return "", "", "", false
+	}
+	// An "@" in the path/query is not userinfo.
+	if slash := strings.IndexAny(rest, "/?#"); slash >= 0 && slash < at {
+		return "", "", "", false
+	}
+	return prefix, rest[:at], rest[at:], true
+}
+
+// mergeMaskedProxy is the write-side counterpart of maskProxyCredentials.
+func mergeMaskedProxy(existing, incoming string) string {
+	if !strings.Contains(incoming, mcpEnvMask) {
+		return incoming
+	}
+	if incoming == maskProxyCredentials(existing) {
+		return existing
+	}
+	prefix, userinfo, rest, ok := splitURLUserinfo(incoming)
+	if !ok {
+		// Mask somewhere unexpected: keep the stored value rather than
+		// persisting the sentinel.
+		return existing
+	}
+	_, oldUserinfo, _, oldOK := splitURLUserinfo(existing)
+	switch {
+	case userinfo == mcpEnvMask:
+		if !oldOK {
+			return prefix + strings.TrimPrefix(rest, "@")
+		}
+		return prefix + oldUserinfo + rest
+	case strings.HasSuffix(userinfo, ":"+mcpEnvMask):
+		user := strings.TrimSuffix(userinfo, ":"+mcpEnvMask)
+		if oldOK {
+			if i := strings.Index(oldUserinfo, ":"); i >= 0 {
+				return prefix + user + ":" + oldUserinfo[i+1:] + rest
+			}
+		}
+		return prefix + user + rest
+	default:
+		return existing
+	}
+}
+
+// sensitiveQueryKey reports whether a URL query parameter name looks like it
+// carries a credential.
+func sensitiveQueryKey(key string) bool {
+	k := strings.ToLower(key)
+	for _, marker := range []string{"api_key", "apikey", "api-key", "token", "secret", "password", "passwd", "auth", "credential"} {
+		if strings.Contains(k, marker) {
+			return true
+		}
+	}
+	return k == "key"
+}
+
+// maskSensitiveURL hides URL userinfo credentials and sensitive query values,
+// keeping scheme/host/path and parameter names visible for the edit form.
+func maskSensitiveURL(raw string) string {
+	out := maskProxyCredentials(raw)
+	q := strings.Index(out, "?")
+	if q < 0 {
+		return out
+	}
+	base, query := out[:q], out[q+1:]
+	frag := ""
+	if i := strings.Index(query, "#"); i >= 0 {
+		query, frag = query[:i], query[i:]
+	}
+	pairs := strings.Split(query, "&")
+	for i, pair := range pairs {
+		k, v, hasEq := strings.Cut(pair, "=")
+		if hasEq && v != "" && sensitiveQueryKey(k) {
+			pairs[i] = k + "=" + mcpEnvMask
+		}
+	}
+	return base + "?" + strings.Join(pairs, "&") + frag
+}
+
+// mergeMaskedURL is the write-side counterpart of maskSensitiveURL: masked
+// query values are restored by parameter name from the stored URL, masked
+// userinfo via mergeMaskedProxy.
+func mergeMaskedURL(existing, incoming string) string {
+	if !strings.Contains(incoming, mcpEnvMask) {
+		return incoming
+	}
+	if incoming == maskSensitiveURL(existing) {
+		return existing
+	}
+	out := incoming
+	if q := strings.Index(out, "?"); q >= 0 {
+		base, query := out[:q], out[q+1:]
+		frag := ""
+		if i := strings.Index(query, "#"); i >= 0 {
+			query, frag = query[:i], query[i:]
+		}
+		stored := map[string]string{}
+		if eq := strings.Index(existing, "?"); eq >= 0 {
+			for _, pair := range strings.Split(existing[eq+1:], "&") {
+				if k, v, hasEq := strings.Cut(pair, "="); hasEq {
+					stored[k] = strings.SplitN(v, "#", 2)[0]
+				}
+			}
+		}
+		pairs := []string{}
+		for _, pair := range strings.Split(query, "&") {
+			k, v, hasEq := strings.Cut(pair, "=")
+			if hasEq && v == mcpEnvMask && sensitiveQueryKey(k) {
+				if sv, ok := stored[k]; ok {
+					pairs = append(pairs, k+"="+sv)
+				}
+				continue // no stored counterpart: drop, never persist sentinel
+			}
+			pairs = append(pairs, pair)
+		}
+		out = base
+		if len(pairs) > 0 {
+			out += "?" + strings.Join(pairs, "&")
+		}
+		out += frag
+	}
+	return mergeMaskedProxy(existing, out)
+}
+
+// sensitiveArgName reports whether a CLI flag / env-style key name looks like
+// it carries a credential (--api-key, --token, FOO_SECRET, ...).
+func sensitiveArgName(name string) bool {
+	n := strings.ToLower(strings.TrimLeft(name, "-"))
+	for _, marker := range []string{"api-key", "apikey", "api_key", "token", "secret", "password", "passwd", "credential", "private-key", "auth"} {
+		if strings.Contains(n, marker) {
+			return true
+		}
+	}
+	return strings.HasSuffix(n, "_key") || n == "key"
+}
+
+// maskArgSlice masks credential-bearing values in an MCP stdio args list:
+// --flag=value and --flag value for sensitive flags, KEY=value env style,
+// "Header: value" pairs, and credentials embedded in any URL argument
+// (e.g. --proxy-server http://user:pass@host).
+func maskArgSlice(args []string) []string {
+	out := make([]string, len(args))
+	maskNext := false
+	for i, arg := range args {
+		switch {
+		case maskNext:
+			out[i] = mcpEnvMask
+			maskNext = false
+		case strings.HasPrefix(arg, "-"):
+			name, value, hasEq := strings.Cut(arg, "=")
+			switch {
+			case hasEq && sensitiveArgName(name):
+				out[i] = name + "=" + mcpEnvMask
+			case hasEq && strings.Contains(value, "://"):
+				out[i] = name + "=" + maskSensitiveURL(value)
+			case !hasEq && sensitiveArgName(name):
+				out[i] = arg
+				maskNext = true
+			default:
+				out[i] = arg
+			}
+		default:
+			if k, _, hasEq := strings.Cut(arg, "="); hasEq && sensitiveArgName(k) && !strings.Contains(k, " ") {
+				out[i] = k + "=" + mcpEnvMask
+			} else if name, _, hasColon := strings.Cut(arg, ":"); hasColon && sensitiveArgName(strings.TrimSpace(name)) && !strings.Contains(arg, "://") {
+				out[i] = name + ": " + mcpEnvMask
+			} else if strings.Contains(arg, "://") {
+				out[i] = maskSensitiveURL(arg)
+			} else {
+				out[i] = arg
+			}
+		}
+	}
+	return out
+}
+
+// maskMCPArgs is maskArgSlice over the JSON-encoded args column. An
+// unparseable args value fails closed to an empty list.
+func maskMCPArgs(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var args []string
+	if json.Unmarshal(raw, &args) != nil {
+		return json.RawMessage(`[]`)
+	}
+	b, err := json.Marshal(maskArgSlice(args))
+	if err != nil {
+		return json.RawMessage(`[]`)
+	}
+	return b
+}
+
+// mergeMaskedMCPArgs restores stored secrets for args echoed back masked
+// (matched by position against the masked form of the stored args). A masked
+// arg with no stored counterpart is dropped so the sentinel is never stored.
+func mergeMaskedMCPArgs(existing, incoming json.RawMessage) json.RawMessage {
+	var in []string
+	if json.Unmarshal(incoming, &in) != nil {
+		return incoming
+	}
+	var old []string
+	_ = json.Unmarshal(existing, &old)
+	maskedOld := maskArgSlice(old)
+	out := make([]string, 0, len(in))
+	changed := false
+	for i, arg := range in {
+		if !strings.Contains(arg, mcpEnvMask) {
+			out = append(out, arg)
+			continue
+		}
+		changed = true
+		if i < len(old) && arg == maskedOld[i] {
+			out = append(out, old[i])
+		}
+		// else: drop — a sentinel must never be persisted as a credential.
+	}
+	if !changed {
+		return incoming
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
