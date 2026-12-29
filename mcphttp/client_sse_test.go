@@ -105,3 +105,62 @@ func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
 		t.Fatalf("Call() = %q, %v", got, err)
 	}
 }
+
+// A server that accepts the SSE GET but never announces an endpoint must
+// not hang NewSSE past the caller's context (batch 6: the stream used
+// context.Background() and readSSEEndpoint had no deadline).
+func TestLegacySSEHandshakeRespectsContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewSSE(ctx, "hang", srv.URL+"/sse", nil, false)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected handshake error from hanging SSE server")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("NewSSE hung past caller context on silent SSE server")
+	}
+}
+
+// A newline-free endless line must hit the line cap, not grow memory.
+func TestLegacySSEEndpointLineCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		chunk := strings.Repeat("x", 64<<10)
+		for i := 0; i < 64; i++ { // 4 MiB, no newline
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				return
+			}
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewSSE(ctx, "flood", srv.URL+"/sse", nil, false)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "too long") {
+			t.Fatalf("expected line-too-long error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("NewSSE did not enforce SSE line cap")
+	}
+}

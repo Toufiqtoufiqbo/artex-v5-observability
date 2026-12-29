@@ -129,3 +129,34 @@ func TestProviderDoesNotRetryExplicitQuota429(t *testing.T) {
 		t.Fatalf("explicit quota request retried %d times, want exactly one request", got)
 	}
 }
+
+// An endless 429 body is read only up to the cap; quota classification
+// still sees the marker in the first bytes.
+func TestQuotaAwareTransportCaps429Body(t *testing.T) {
+	t.Parallel()
+	big := `{"code":"insufficient_quota"}` + strings.Repeat("x", 4<<20)
+	transport := quotaAwareTransport{base: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Status:     http.StatusText(http.StatusTooManyRequests),
+			Body:       io.NopCloser(strings.NewReader(big)),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("quota marker not classified: %d", resp.StatusCode)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	if len(got) > provider429BodyMax {
+		t.Fatalf("429 body not capped: %d bytes", len(got))
+	}
+}

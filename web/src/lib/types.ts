@@ -1306,6 +1306,23 @@ export interface AssetInterceptRule {
   updated_at: string;
 }
 
+// PlatformApproval: LLM 平台工具(create/update MCP/自定义工具/skill、按 host 删资产)
+// 的人工审批队列行。params 由后端脱敏后返回(密钥类字段打码)。
+export interface PlatformApproval {
+  id: number;
+  tool: string;
+  owner: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  params: Record<string, any>;
+  status: "pending" | "approved" | "executed" | "failed" | "rejected" | "expired";
+  result: string;
+  decided_by: string;
+  created_at: string;
+  expires_at: string;
+  decided_at?: string;
+  executed_at?: string;
+}
+
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
   id: number;

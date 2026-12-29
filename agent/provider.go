@@ -36,9 +36,11 @@ type Config struct {
 	BaseURL string
 	APIKey  string
 	Model   string
-	// Proxy routes all LLM requests through the given proxy URL (http/https/socks5,
-	// optionally with user:pass@ credentials). Empty means direct — it does NOT
-	// fall back to the standard *_PROXY environment variables.
+	// Proxy is REFUSED at provider construction: with a proxy the TCP dial
+	// goes to the proxy, so pinned provider egress cannot be enforced
+	// (VIII.4.6 Gate B DENY). The field remains so existing config fails
+	// loudly with that reason instead of silently dialing direct. Empty
+	// means direct — never the standard *_PROXY environment variables.
 	Proxy string
 	// RatePerSecond / RatePerMinute cap the shared request rate across ALL agents
 	// using the provider (0 = that window unlimited).
@@ -142,7 +144,7 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	ARTEX_LLM_PROVIDER = anthropic|openai (default: inferred from keys)
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
 //	ARTEX_LLM_BASE_URL = endpoint        (optional)
-//	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
+//	ARTEX_LLM_PROXY    = refused if set   (pinned egress DENY, see Config.Proxy)
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
 func FromEnv() (Config, bool) {
 	prov := os.Getenv("ARTEX_LLM_PROVIDER")
@@ -380,7 +382,10 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
 	}
-	body, readErr := io.ReadAll(resp.Body)
+	// Bounded read: quota markers and retry hints live in the first
+	// bytes; an endless 429 body from a broken/compromised gateway must
+	// not OOM the process (the client has no overall timeout either).
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, provider429BodyMax))
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
@@ -418,6 +423,10 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	return resp, nil
 }
+
+// provider429BodyMax caps how much of a 429 body is read for quota
+// classification and retry hints.
+const provider429BodyMax = 64 << 10
 
 // maxProviderRetryWait bounds how long a 429 hint may block a provider call.
 // Google's free-tier per-minute limit answers with ~45s; anything longer is
@@ -464,7 +473,7 @@ func requestBodySnapshot(req *http.Request) string {
 		return ""
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(rc)
+	b, err := io.ReadAll(io.LimitReader(rc, 8<<20))
 	if err != nil {
 		return ""
 	}

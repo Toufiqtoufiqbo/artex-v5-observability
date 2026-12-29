@@ -21,7 +21,10 @@ import (
 // refuses startup (and backup restore refuses such archives). Restore a
 // backup taken before the upgrade instead of forcing the old binary onto a
 // newer schema.
-const CurrentSchemaVersion = 1
+// Version history: 1 = explicit versioning + llm_records/llm_usage in
+// schema.sql; 2 = platform_tool_approvals queue (params can carry secrets,
+// so an older binary must not run against a database holding them).
+const CurrentSchemaVersion = 2
 
 // ErrSchemaTooNew marks a database/archive whose recorded schema version is
 // newer than this binary supports.
@@ -119,37 +122,6 @@ func (d *DB) recordSchemaVersion(ctx context.Context) error {
 		// Unreachable after checkSchemaNotTooNew under the same lock; keep
 		// the guard so this function is safe on its own.
 		return fmt.Errorf("%w: database is at schema version %d, this binary supports up to %d",
-			ErrSchemaTooNew, *recorded, CurrentSchemaVersion)
-	case schemaAdopt:
-		if _, err := d.ExecContext(ctx,
-			`INSERT INTO schema_version(id, version) VALUES (1, $1) ON CONFLICT (id) DO NOTHING`,
-			CurrentSchemaVersion); err != nil {
-			return fmt.Errorf("record schema version: %w", err)
-		}
-		log.Printf("[schema] version %d recorded (first versioned start; existing install adopted)", CurrentSchemaVersion)
-	case schemaUpgrade:
-		if _, err := d.ExecContext(ctx,
-			`UPDATE schema_version SET version = $1, applied_at = now() WHERE id = 1`,
-			CurrentSchemaVersion); err != nil {
-			return fmt.Errorf("bump schema version: %w", err)
-		}
-		log.Printf("[schema] upgraded %d -> %d", *recorded, CurrentSchemaVersion)
-	default:
-		log.Printf("[schema] version %d (current)", CurrentSchemaVersion)
-	}
-	d.schemaVersion = CurrentSchemaVersion
-	return nil
-}
-
-// checkSchemaVersionReadOnly for that path.
-func (d *DB) checkAndRecordSchemaVersion(ctx context.Context) error {
-	recorded, err := readSchemaVersion(ctx, d)
-	if err != nil {
-		return fmt.Errorf("read schema version: %w", err)
-	}
-	switch decideSchemaVersion(recorded, CurrentSchemaVersion) {
-	case schemaTooNew:
-		return fmt.Errorf("%w: database is at schema version %d, this binary supports up to %d — upgrade the binary or restore a backup taken before the schema upgrade",
 			ErrSchemaTooNew, *recorded, CurrentSchemaVersion)
 	case schemaAdopt:
 		if _, err := d.ExecContext(ctx,

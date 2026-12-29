@@ -101,3 +101,24 @@ func TestCaptureEmptyWhenNoHTTPHappened(t *testing.T) {
 		t.Fatal("unused capture should be empty")
 	}
 }
+
+// The capture mirror is capped; the stream itself keeps flowing.
+func TestCaptureTeeCapsBody(t *testing.T) {
+	_, c := NewCapture(context.Background())
+	big := strings.Repeat("y", maxCaptureBodyBytes+1<<20)
+	body := c.TeeResponse(200, io.NopCloser(strings.NewReader(big)))
+	got, err := io.ReadAll(body)
+	if err != nil || len(got) != len(big) {
+		t.Fatalf("stream altered: %d bytes err=%v", len(got), err)
+	}
+	attempts := c.Attempts()
+	if len(attempts) != 1 {
+		t.Fatalf("attempts %d", len(attempts))
+	}
+	if len(attempts[0].Body) > maxCaptureBodyBytes+64 {
+		t.Fatalf("capture not capped: %d bytes", len(attempts[0].Body))
+	}
+	if !strings.Contains(attempts[0].Body, "capture truncated") {
+		t.Fatal("truncation marker missing")
+	}
+}

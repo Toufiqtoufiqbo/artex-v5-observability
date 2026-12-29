@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,5 +39,38 @@ func TestPostgresDSNPrecedence(t *testing.T) {
 	t.Setenv("ARTEX_CONFIG", cfgPath)
 	if got, _, err := PostgresDSN(); err != nil || got != "postgres://full/dsn" {
 		t.Fatalf("file dsn verbatim, got %q err %v", got, err)
+	}
+}
+
+func TestLoadEMalformedConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("ARTEX_CONFIG", cfgPath)
+	t.Setenv("ARTEX_PG_DSN", "")
+
+	// Missing file: zero config, no error; DSN error says "not found".
+	if _, err := LoadE(); err != nil {
+		t.Fatalf("missing file LoadE: %v", err)
+	}
+
+	// Malformed JSON: parse error naming the path, from both LoadE and
+	// PostgresDSN (not the misleading "no database config" message).
+	os.WriteFile(cfgPath, []byte(`{"database": {"host": "h",}}`), 0o644)
+	if _, err := LoadE(); err == nil {
+		t.Fatal("malformed config should error")
+	}
+	if _, _, err := PostgresDSN(); err == nil || !strings.Contains(err.Error(), "parse config") {
+		t.Fatalf("PostgresDSN malformed: %v", err)
+	}
+
+	// Unknown (typo'd) key is reported instead of silently ignored.
+	os.WriteFile(cfgPath, []byte(`{"databse": {"host": "h"}}`), 0o644)
+	if _, err := LoadE(); err == nil {
+		t.Fatal("unknown key should error")
+	}
+
+	// Load() still falls back to zero (defaults) without panicking.
+	if got := Load(); got.Database.Host != "" {
+		t.Fatalf("Load fallback: %+v", got)
 	}
 }

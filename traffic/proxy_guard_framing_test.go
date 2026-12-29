@@ -83,15 +83,6 @@ func (b *framingBackend) requests() int {
 	return b.count
 }
 
-func waitFramingDone(t *testing.T, b *framingBackend) {
-	t.Helper()
-	select {
-	case <-b.done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("backend connection did not close")
-	}
-}
-
 func newFramingGuard(t *testing.T, backendAddr string) *proxyGuard {
 	t.Helper()
 	guard, err := newProxyGuard("127.0.0.1:0", backendAddr, "run-token", true, nil)

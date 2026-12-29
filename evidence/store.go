@@ -317,15 +317,48 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 	})
 }
 
+// Evidence body caps (batch 6): prepare loads each body into memory and
+// ScrubSecrets copies it several times over, so an unbounded captured
+// body (a target returning gigabytes during capture) OOMs the process
+// when bound as finding evidence. Oversize evidence is refused with an
+// explicit error instead of being truncated — a truncated snapshot would
+// fail its own integrity hashes anyway.
+const (
+	maxEvidenceBodyBytes  = 32 << 20  // per request/response body
+	maxEvidenceTotalBytes = 128 << 20 // per prepare call, all refs
+	maxEvidenceRefs       = 256
+)
+
+// readEvidenceBody reads one evidence body with the cap enforced twice:
+// the declared length (cheap pre-check, no read at all) and a LimitReader
+// (authoritative if the declaration lies).
+func readEvidenceBody(r io.Reader, declaredLen int64) ([]byte, error) {
+	if declaredLen > maxEvidenceBodyBytes {
+		return nil, fmt.Errorf("evidence body too large: %d bytes exceeds %d byte cap; bind a smaller exchange or raise the cap in evidence/store.go", declaredLen, maxEvidenceBodyBytes)
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxEvidenceBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxEvidenceBodyBytes {
+		return nil, fmt.Errorf("evidence body too large: exceeds %d byte cap; bind a smaller exchange or raise the cap in evidence/store.go", maxEvidenceBodyBytes)
+	}
+	return b, nil
+}
+
 func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {
 	refs, err := db.NormalizeTrafficRefs(refs)
 	if err != nil {
 		return nil, err
 	}
+	if len(refs) > maxEvidenceRefs {
+		return nil, fmt.Errorf("too many evidence refs: %d exceeds %d cap", len(refs), maxEvidenceRefs)
+	}
 	out := make([]db.PreparedTrafficEvidence, 0, len(refs))
 	if len(refs) == 0 {
 		return out, nil
 	}
+	var totalBytes int64
 	ids := make([]string, len(refs))
 	byID := map[string]db.TrafficRef{}
 	for i, ref := range refs {
@@ -337,11 +370,15 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 		// secret-shaped content is redacted, and hashes/lengths are recomputed on
 		// the scrubbed bytes so checkSnapshotBody and TrafficSnapshotID still
 		// verify exactly what was stored.
-		reqRaw, rerr := io.ReadAll(e.Request)
+		totalBytes += e.ReqLen + e.RespLen
+		if totalBytes > maxEvidenceTotalBytes {
+			return fmt.Errorf("evidence total too large: exceeds %d byte cap across %d refs", maxEvidenceTotalBytes, len(refs))
+		}
+		reqRaw, rerr := readEvidenceBody(e.Request, e.ReqLen)
 		if rerr != nil {
 			return rerr
 		}
-		respRaw, rerr := io.ReadAll(e.Response)
+		respRaw, rerr := readEvidenceBody(e.Response, e.RespLen)
 		if rerr != nil {
 			return rerr
 		}

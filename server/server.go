@@ -45,7 +45,9 @@ type Server struct {
 	ctx    context.Context
 
 	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into the protected base dir (never the browsable data dir)
+	// platformApprovals overrides the approval-queue store in tests; nil = DB.
+	platformApprovals platformApprovalStore
+	jwtKey            []byte // HS256 signing key loaded from / generated into the protected base dir (never the browsable data dir)
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -1125,6 +1127,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/pending", s.interceptListPending)
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
+	// Platform-tool approval queue (LLM create/update MCP/custom/skill):
+	// approve is admin-only in the handler; owners see/cancel their own.
+	mux.HandleFunc("GET /api/platform-approvals", s.platformApprovalsList)
+	mux.HandleFunc("GET /api/platform-approvals/{id}", s.platformApprovalsGet)
+	mux.HandleFunc("POST /api/platform-approvals/{id}/decide", s.platformApprovalsDecide)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
@@ -3784,23 +3791,32 @@ func (s *Server) settingsPayload() map[string]any {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
 	trafficDegraded, trafficErr := s.m.TrafficCaptureDegraded()
+	// Capture on + sealed-empty egress = every captured request 502s.
+	// Surface it in the payload, not only in the server log (batch 6).
+	egressSealedEmpty := s.m.traffic != nil && s.m.traffic.EgressSealedEmpty()
+	egressWarning := ""
+	if egressSealedEmpty && s.m.TrafficEnabled() {
+		egressWarning = "traffic_capture is on but the recording proxy egress allowlist is empty (deny-all): captured tool requests fail with 502 until ARTEX_EGRESS_ALLOWLIST is set at startup"
+	}
 	return map[string]any{
-		"traffic_capture":           s.m.TrafficEnabled(),
-		"traffic_capture_requested": s.m.TrafficCaptureRequested(),
-		"traffic_capture_degraded":  trafficDegraded,
-		"traffic_capture_error":     trafficErr,
-		"agent_traffic_binding":     s.m.pg.GetBool(settingAgentTrafficBinding, true),
-		"llm_record":                s.m.LLMRecordEnabled(),
-		"web_search_enabled":        on,
-		"web_search_backend":        backend,
-		"brave_key_set":             strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":            strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":          maskProxyCredentials(proxy),             // credentials never leave the server; merge-on-save restores them                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":              maskProxyCredentials(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
-		"python_interpreter":        strings.TrimSpace(pyStored),             // 用户/自动设的值(空=用运行时检测)
-		"workers":                   s.m.Workers(),                           // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled":  concOn,                                  // 任务并发上限开关(默认关)
-		"task_concurrency_limit":    concLimit,                               // 同时运行任务上限(开启后默认5)
+		"traffic_egress_sealed_empty": egressSealedEmpty,
+		"traffic_egress_warning":      egressWarning,
+		"traffic_capture":             s.m.TrafficEnabled(),
+		"traffic_capture_requested":   s.m.TrafficCaptureRequested(),
+		"traffic_capture_degraded":    trafficDegraded,
+		"traffic_capture_error":       trafficErr,
+		"agent_traffic_binding":       s.m.pg.GetBool(settingAgentTrafficBinding, true),
+		"llm_record":                  s.m.LLMRecordEnabled(),
+		"web_search_enabled":          on,
+		"web_search_backend":          backend,
+		"brave_key_set":               strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":              strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":            maskProxyCredentials(proxy),             // credentials never leave the server; merge-on-save restores them                       // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":                maskProxyCredentials(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"python_interpreter":          strings.TrimSpace(pyStored),             // 用户/自动设的值(空=用运行时检测)
+		"workers":                     s.m.Workers(),                           // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"task_concurrency_enabled":    concOn,                                  // 任务并发上限开关(默认关)
+		"task_concurrency_limit":      concLimit,                               // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),

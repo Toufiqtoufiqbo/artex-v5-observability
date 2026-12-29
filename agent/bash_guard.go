@@ -7,8 +7,8 @@ import (
 	"regexp"
 	"strings"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // ---------------------------------------------------------------------------
@@ -86,8 +86,14 @@ func (g *bashGuardTool) Call(ctx context.Context, in json.RawMessage, tc *actool
 	var a struct {
 		Command string `json:"command"`
 	}
-	_ = json.Unmarshal(in, &a)
-	if a.Command != "" && bashNetworkCommand(a.Command) {
+	// Fail closed: input the guard cannot parse must not delegate
+	// unchecked. Today the inner Bash tool rejects the same inputs, but
+	// the guard is a generic wrapper — a future inner tool with a
+	// different input shape would turn silent delegation into a bypass.
+	if err := json.Unmarshal(in, &a); err != nil || strings.TrimSpace(a.Command) == "" {
+		return actool.Errorf("Bash: invalid input (expected {\"command\": \"...\"})"), nil
+	}
+	if bashNetworkCommand(a.Command) {
 		return actool.Errorf("Bash: network-capable commands are blocked during autonomous tasks (VIII.4.2/VIII.4.4 containment)"), nil
 	}
 	return g.CoreTool.Call(ctx, in, tc)
@@ -137,7 +143,7 @@ func (f *fakeBashTool) Prompt() string      { return "" }
 func (f *fakeBashTool) InputSchema() map[string]any {
 	return map[string]any{"type": "object"}
 }
-func (f *fakeBashTool) IsReadOnly(json.RawMessage) bool       { return false }
+func (f *fakeBashTool) IsReadOnly(json.RawMessage) bool        { return false }
 func (f *fakeBashTool) IsConcurrencySafe(json.RawMessage) bool { return true }
 func (f *fakeBashTool) CheckPermissions(context.Context, json.RawMessage, permission.Context) permission.Decision {
 	return permission.Allowed()

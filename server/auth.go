@@ -217,12 +217,6 @@ func parseJWT(tokenStr string, key []byte) (*authClaims, bool) {
 	return c, true
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-func verifyJWT(tokenStr string, key []byte) bool {
-	_, ok := parseJWT(tokenStr, key)
-	return ok
-}
-
 // authUser is the authenticated principal carried through request context.
 type authUser struct {
 	Username string

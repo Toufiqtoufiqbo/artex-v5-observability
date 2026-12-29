@@ -431,6 +431,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
 	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
 	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
+	if m.trafficOn && m.traffic != nil && m.traffic.EgressSealedEmpty() {
+		// Persisted capture-on + no operator allowlist: warn at boot too,
+		// not only when the toggle is flipped (batch 6).
+		log.Printf("[evidence] WARNING: traffic_capture is persisted ON but the recording proxy has an empty egress allowlist (deny-all). Captured tool requests will fail with 502 until ARTEX_EGRESS_ALLOWLIST is set at startup.")
+	}
 	// LLM 录制开关（默认关）。录制器每次调用时读取此标志。
 	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
 	// Load persisted web-search config (default: off, ddgs).
